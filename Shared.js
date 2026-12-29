@@ -50,3 +50,32 @@ function safePercent(part, total) {
   if (pct > 100) return 100
   return pct
 }
+
+// The name to show for a window's app id. Exact desktop-entry matches only: a
+// guess can name the wrong app.
+function appLabel(appId, entries) {
+  var id = String(appId || "").trim()
+  if (id === "") return ""
+  // Browser web apps: "brave-web.whatsapp.com__-Default". Their launchers may
+  // carry another browser's prefix for the same site.
+  var web = id.match(/^(?:brave|chrome|chromium|msedge|vivaldi|opera)-([^_\/]+\.[^_\/]+)(__?.*)$/i)
+  var wanted = [id.toLowerCase()]
+  if (web) wanted.push(("chrome-" + web[1] + web[2]).toLowerCase())
+  // Omarchy's own terminal windows are shared by several launchers.
+  var shared = id.indexOf("org.omarchy.") === 0
+  var name = ""
+  var ambiguous = false
+  for (var i = 0; entries && i < entries.length; i++) {
+    var entry = entries[i]
+    if (!entry || !entry.name) continue
+    if (String(entry.id || "").toLowerCase() === wanted[0]) return String(entry.name)
+    if (shared || wanted.indexOf(String(entry.startupClass || "").toLowerCase()) < 0) continue
+    if (name !== "" && name !== String(entry.name)) ambiguous = true
+    name = String(entry.name)
+  }
+  if (name !== "" && !ambiguous) return name
+  if (web) return web[1].replace(/^(www|web|app)\./i, "")
+  var base = /^(org|com|net|io|dev|app|me|de|xyz|be|tv|page)\.[^.]+\../i.test(id) ? id.split(".").pop() : id
+  var label = base.replace(/[-_]+/g, " ").trim() || id
+  return label.charAt(0).toUpperCase() + label.slice(1)
+}

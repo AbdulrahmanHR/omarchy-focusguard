@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "afkTimeoutSeconds": 180,
-  "minDwellSeconds": 4,
+  "minDwellSeconds": 3,
   "enforcementMode": "enforce",
   "playBank": {
     "enabled": true,
@@ -24,35 +24,35 @@
   },
   "categories": [
     {
-      "name": "Productivity > Study & Research",
+      "name": "Focus > Study & Research",
       "group": "work",
       "priority": 120,
       "appRegex": "",
       "titleRegex": "(?i)\\b(exam|midterm|final|revision|review|chapter|lecture|tutorial|course|lesson|study|studying|syllabus|past paper|homework|assignment|solution|explained|proof|calculus|algebra|physics|chemistry|biology|math|algorithms|data structures|operating system|networking|database|statistics|probability|documentation|docs|github|stackoverflow|leetcode|arxiv|scholar|coursera|udemy|khan academy|3blue1brown|crash course|mdn|wikipedia|notion|obsidian|overleaf|anki|moodle|canvas|blackboard|google classroom)\\b"
     },
     {
-      "name": "Productivity > Coding",
+      "name": "Focus > Coding",
       "group": "work",
       "priority": 100,
       "appRegex": "(?i)^(code|code-oss|codium|cursor|zed|neovide|jetbrains-.*|kitty|alacritty|foot|ghostty|wezterm|nvim|vim|emacs)$",
       "titleRegex": ""
     },
     {
-      "name": "Productivity > Notes & Reading",
+      "name": "Focus > Notes & Reading",
       "group": "work",
       "priority": 95,
       "appRegex": "(?i)^(obsidian|anki|zathura|evince|okular|libreoffice.*|org\\.pwmt\\.zathura|calibre|xournalpp|logseq)$",
       "titleRegex": ""
     },
     {
-      "name": "Play > Gaming",
+      "name": "Leisure > Gaming",
       "group": "play",
       "priority": 90,
       "appRegex": "(?i)^(steam|steam_app_.*|lutris|heroic|minecraft.*|retroarch|gamescope|bottles|prism.*|dolphin-emu|pcsx2|rpcs3|yuzu|ryujinx|factorio|terraria|hollow_knight.*)$",
       "titleRegex": "(?i)(steam|minecraft|valorant|counter-strike|dota|elden ring)"
     },
     {
-      "name": "Play > Video",
+      "name": "Leisure > Video",
       "group": "play",
       "priority": 80,
       "ambiguous": true,
@@ -60,7 +60,7 @@
       "titleRegex": "(?i)(youtube|twitch|netflix|prime video|disney\\+|crunchyroll|aniwatch|kick)"
     },
     {
-      "name": "Play > Social",
+      "name": "Leisure > Social",
       "group": "play",
       "priority": 75,
       "ambiguous": true,
@@ -81,7 +81,7 @@
       "name": "Gaming Limit",
       "enabled": true,
       "matchType": "category",
-      "pattern": "^Play > Gaming$",
+      "pattern": "^Leisure > Gaming$",
       "mode": "timer",
       "dailyMinutes": 45,
       "usePlayBank": true,
@@ -93,7 +93,7 @@
       "name": "Study Hours Gaming Block",
       "enabled": false,
       "matchType": "category",
-      "pattern": "^Play > Gaming$",
+      "pattern": "^Leisure > Gaming$",
       "mode": "block",
       "dailyMinutes": 0,
       "usePlayBank": false,
@@ -109,7 +109,7 @@
       "name": "Video Reminder",
       "enabled": true,
       "matchType": "category",
-      "pattern": "^Play > Video$",
+      "pattern": "^Leisure > Video$",
       "mode": "remind",
       "dailyMinutes": 30,
       "usePlayBank": false,
@@ -121,7 +121,7 @@
       "name": "Social Media Limit",
       "enabled": true,
       "matchType": "category",
-      "pattern": "^Play > Social$",
+      "pattern": "^Leisure > Social$",
       "mode": "timer",
       "dailyMinutes": 20,
       "usePlayBank": false,

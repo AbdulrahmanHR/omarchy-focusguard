@@ -5,6 +5,24 @@ All notable changes to FocusGuard (`abdo.focusguard`) will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-29
+
+### Added
+- Keyboard control in the bar popup: arrows or `hjkl` move, `Enter` / `Space` activates.
+
+### Changed
+- Productivity is now called **Focus** and Play is now called **Leisure**, in the popup, Dashboard, CLI, and categories. Saved history, categories, and limit rules are renamed automatically; `focus` and `leisure` work as override names, and the old names still do.
+- A window has to stay in front for 3 seconds by default (was 4) before it counts.
+- Rebuilt the bar popup from Omarchy's own controls. It leads with the leisure time left, uses only theme colors and corners, shows app names instead of window ids, and has one Dashboard button.
+- Study session and Enforce limits are now labeled on/off switches that say what they do.
+
+### Fixed
+- Private windows in Brave and other Chromium browsers are now recognized. Their titles do not say "Incognito", so page titles were being stored. A window that opened on a new private tab stays hidden until it closes. A link opened directly in a new private window can still be missed until a new tab is opened in it.
+- Switching to or from a window whose title keeps changing, such as a terminal with a spinner, is no longer missed.
+- Minutes on the bar no longer freeze while you stay in one window; totals are re-sent once a minute while focus or leisure time is counting.
+- Opening the popup now refreshes today's totals.
+- Hiding the minutes with a right-click is saved and survives a shell restart.
+
 ## [1.2.0] - 2026-12-29
 
 ### Added

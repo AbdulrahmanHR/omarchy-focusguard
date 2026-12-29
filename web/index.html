@@ -84,29 +84,29 @@
         <!-- 5 KPI Cards -->
         <div class="kpi-grid">
           <article class="kpi-card">
-            <div class="kpi-label">Productivity</div>
+            <div class="kpi-label">Focus</div>
             <div class="kpi-value text-green" id="kpi-work">0m</div>
             <div class="kpi-sub" id="kpi-work-sub">Focused work &amp; study</div>
           </article>
           <article class="kpi-card">
-            <div class="kpi-label">Play</div>
+            <div class="kpi-label">Leisure</div>
             <div class="kpi-value text-red" id="kpi-play">0m</div>
             <div class="kpi-sub" id="kpi-play-sub">Gaming, video &amp; social</div>
           </article>
           <article class="kpi-card">
-            <div class="kpi-label">Productivity %</div>
+            <div class="kpi-label">Focus %</div>
             <div class="kpi-value text-accent" id="kpi-pct">0%</div>
-            <div class="kpi-sub" id="kpi-pct-sub">Share of Work + Play</div>
+            <div class="kpi-sub" id="kpi-pct-sub">Share of Focus + Leisure</div>
           </article>
           <article class="kpi-card">
-            <div class="kpi-label">Play Bank</div>
+            <div class="kpi-label">Leisure Bank</div>
             <div class="kpi-value text-yellow" id="kpi-playbank">0m</div>
             <div class="kpi-sub" id="kpi-playbank-sub">Remaining today</div>
           </article>
           <article class="kpi-card">
             <div class="kpi-label">Longest Focus Streak</div>
             <div class="kpi-value" id="kpi-streak">0m</div>
-            <div class="kpi-sub" id="kpi-streak-sub">Uninterrupted productivity</div>
+            <div class="kpi-sub" id="kpi-streak-sub">Uninterrupted focus</div>
           </article>
         </div>
 
@@ -118,8 +118,8 @@
               <p class="card-desc">Every tracked window span from 00:00 to 24:00 — hover any block for details</p>
             </div>
             <div class="legend-inline">
-              <span class="legend-item"><i class="dot dot-work"></i>Productivity</span>
-              <span class="legend-item"><i class="dot dot-play"></i>Play</span>
+              <span class="legend-item"><i class="dot dot-work"></i>Focus</span>
+              <span class="legend-item"><i class="dot dot-play"></i>Leisure</span>
               <span class="legend-item"><i class="dot dot-neutral"></i>Neutral</span>
               <span class="legend-item"><i class="dot dot-afk"></i>AFK</span>
             </div>
@@ -131,12 +131,12 @@
         <article class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title" id="trend-title">Daily Trend (Productivity vs Play)</h2>
+              <h2 class="card-title" id="trend-title">Daily Trend (Focus vs Leisure)</h2>
               <p class="card-desc" id="trend-desc">Hours per day across the selected range</p>
             </div>
             <div class="legend-inline">
-              <span class="legend-item"><i class="dot dot-work"></i>Productivity</span>
-              <span class="legend-item"><i class="dot dot-play"></i>Play</span>
+              <span class="legend-item"><i class="dot dot-work"></i>Focus</span>
+              <span class="legend-item"><i class="dot dot-play"></i>Leisure</span>
             </div>
           </div>
           <div id="trend-container" class="chart-box trend-box"></div>
@@ -186,7 +186,7 @@
             <div class="card-header">
               <div>
                 <h2 class="card-title">24-Hour Focus Heatmap</h2>
-                <p class="card-desc">Productivity percentage by hour of day (00–23)</p>
+                <p class="card-desc">Focus percentage by hour of day (00–23)</p>
               </div>
             </div>
             <div id="heatmap-container" class="heatmap-grid"></div>
@@ -202,7 +202,7 @@
             <div class="card-header">
               <div>
                 <h2 class="card-title">Distraction Triggers</h2>
-                <p class="card-desc">Apps &amp; titles that most often interrupt a Productivity streak</p>
+                <p class="card-desc">Apps &amp; titles that most often interrupt a Focus streak</p>
               </div>
             </div>
             <div id="triggers-container" class="ranked-list"></div>
@@ -250,11 +250,11 @@
           <!-- Top Learned Words -->
           <div class="two-col-grid ml-words-grid">
             <div class="subcard">
-              <h3 class="subcard-title text-green">Top Learned Productivity Words</h3>
+              <h3 class="subcard-title text-green">Top Learned Focus Words</h3>
               <div id="ml-work-words" class="chip-list"></div>
             </div>
             <div class="subcard">
-              <h3 class="subcard-title text-red">Top Learned Play Words</h3>
+              <h3 class="subcard-title text-red">Top Learned Leisure Words</h3>
               <div id="ml-play-words" class="chip-list"></div>
             </div>
           </div>
@@ -300,7 +300,7 @@
             <div class="mode-cards">
               <button type="button" class="mode-card" id="mode-enforce-btn" data-mode="enforce">
                 <div class="mode-card-title">Enforce Blocks</div>
-                <div class="mode-card-desc">Actively enforce hard blocks and close windows when timer or Play Bank runs out.</div>
+                <div class="mode-card-desc">Actively enforce hard blocks and close windows when timer or Leisure Bank runs out.</div>
               </button>
               <button type="button" class="mode-card" id="mode-remind-btn" data-mode="remind">
                 <div class="mode-card-title">Reminders Only</div>
@@ -311,7 +311,7 @@
               <label class="field" for="dwell-seconds">
                 <span>Ignore brief pass-overs (seconds)</span>
                 <div class="dwell-row">
-                  <input type="number" id="dwell-seconds" class="input dwell-input" min="0" max="60" step="1" value="4">
+                  <input type="number" id="dwell-seconds" class="input dwell-input" min="0" max="60" step="1" value="3">
                   <button type="submit" class="btn btn-primary btn-sm">Save</button>
                 </div>
               </label>
@@ -331,7 +331,7 @@
             <div class="card-header">
               <div>
                 <h2 class="card-title">Study Keywords</h2>
-                <p class="card-desc">Plain words (courses, exams, Arabic terms) that immediately count any window title as Productivity</p>
+                <p class="card-desc">Plain words (courses, exams, Arabic terms) that immediately count any window title as Focus</p>
               </div>
             </div>
             <form id="keyword-form" class="inline-form">
@@ -342,28 +342,28 @@
           </article>
         </div>
 
-        <!-- Play Bank Controls -->
+        <!-- Leisure Bank Controls -->
         <article class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">Play Bank Settings</h2>
-              <p class="card-desc">Earn Play minutes from Productivity hours, or set a fixed daily allowance</p>
+              <h2 class="card-title">Leisure Bank Settings</h2>
+              <p class="card-desc">Earn Leisure minutes from Focus hours, or set a fixed daily allowance</p>
             </div>
             <label class="switch-label">
               <input type="checkbox" id="pb-enabled">
-              <span>Play Bank Enabled</span>
+              <span>Leisure Bank Enabled</span>
             </label>
           </div>
           <form id="playbank-form" class="form-grid">
             <label class="field">
               <span>Mode</span>
               <select id="pb-mode" class="input">
-                <option value="ratio">Ratio (Earn per work hour)</option>
+                <option value="ratio">Ratio (Earn per focus hour)</option>
                 <option value="fixed">Fixed Daily Allowance</option>
               </select>
             </label>
             <label class="field">
-              <span>Earn Minutes / Work Hour</span>
+              <span>Earn Minutes / Focus Hour</span>
               <input type="number" id="pb-earn" class="input" min="0" max="120" step="1">
             </label>
             <label class="field">
@@ -379,7 +379,7 @@
               <input type="number" id="pb-fixed" class="input" min="0" max="720" step="1">
             </label>
             <div class="field field-actions">
-              <button type="submit" class="btn btn-primary">Save Play Bank</button>
+              <button type="submit" class="btn btn-primary">Save Leisure Bank</button>
             </div>
           </form>
         </article>
@@ -407,12 +407,12 @@
                   <option value="category">Category Regex</option>
                   <option value="app">App Regex</option>
                   <option value="title">Title Regex</option>
-                  <option value="group">Group (work/play/neutral)</option>
+                  <option value="group">Group (focus/leisure/neutral)</option>
                 </select>
               </label>
               <label class="field">
                 <span>Pattern</span>
-                <input type="text" id="new-rule-pattern" class="input" placeholder="e.g. ^Play > Video$" required>
+                <input type="text" id="new-rule-pattern" class="input" placeholder="e.g. ^Leisure > Video$" required>
               </label>
               <label class="field">
                 <span>Mode</span>
@@ -436,7 +436,7 @@
               </label>
               <label class="field checkbox-field">
                 <input type="checkbox" id="new-rule-playbank">
-                <span>Use Play Bank</span>
+                <span>Use Leisure Bank</span>
               </label>
             </div>
             <div class="form-footer">
@@ -467,13 +467,13 @@
             <div class="form-grid">
               <label class="field">
                 <span>Category Name</span>
-                <input type="text" id="new-cat-name" class="input" placeholder="e.g. Productivity > Design" required>
+                <input type="text" id="new-cat-name" class="input" placeholder="e.g. Focus > Design" required>
               </label>
               <label class="field">
                 <span>Group</span>
                 <select id="new-cat-group" class="input">
-                  <option value="work">Productivity (work)</option>
-                  <option value="play">Play</option>
+                  <option value="work">Focus</option>
+                  <option value="play">Leisure</option>
                   <option value="neutral">Neutral</option>
                 </select>
               </label>

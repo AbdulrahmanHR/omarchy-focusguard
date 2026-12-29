@@ -76,6 +76,11 @@ Item {
     }
   }
 
+  // Asks for the current totals without building a full snapshot.
+  function refresh() {
+    sendCommand({ cmd: "ping" })
+  }
+
   function requestSnapshot(range) {
     var r = String(range || "today")
     if (r === "7d") r = "week"
@@ -90,7 +95,8 @@ Item {
 
   function setOverride(group) {
     var g = String(group || "auto").toLowerCase()
-    if (g === "productivity") g = "work"
+    if (g === "productivity" || g === "focus") g = "work"
+    if (g === "leisure") g = "play"
     if (g !== "work" && g !== "play" && g !== "neutral" && g !== "auto") g = "auto"
     sendCommand({ cmd: "override", group: g })
   }
@@ -334,7 +340,8 @@ Item {
 
     function override(g: string): string {
       var normalized = String(g || "auto").toLowerCase()
-      if (normalized === "productivity") normalized = "work"
+      if (normalized === "productivity" || normalized === "focus") normalized = "work"
+      if (normalized === "leisure") normalized = "play"
       if (normalized !== "work" && normalized !== "play" && normalized !== "neutral" && normalized !== "auto") {
         normalized = "auto"
       }

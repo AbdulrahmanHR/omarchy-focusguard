@@ -7,7 +7,7 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
 - `manifest.json` — Omarchy plugin metadata (`service` + `bar-widget`, `keepLoaded: true`) and SemVer `version`.
 - `default-config.json` — Default user configuration copied to `~/.config/focusguard/config.json` on first run.
 - `Service.qml` — Always-loaded Quickshell service. Spawns `bin/focusguard-daemon.py`, bridges Wayland `IdleMonitor` (`respectInhibitors: true`) and `FileView` config hot-reload, and exposes `Commons.ShellIpc` target `focusguard` (`status`, `mode`, `override`, `study`, `dashboard`).
-- `Panel.qml` — Bar widget and tabbed popup UI. Reads shared state from `Service.qml` via `Shared.js` and requests snapshots only when opened, switching range, or mutating rules.
+- `Panel.qml` — Bar widget and popup, built from `qs.Ui` controls with one cursor shared by keyboard and mouse. Reads shared state from `Service.qml` via `Shared.js` and asks for fresh totals when opened. Rules, charts, and settings belong in the Dashboard.
 - `Shared.js` — `.pragma library` singleton holding the active `Service.qml` instance and pure formatting/markup-neutralization helpers.
 - `i18n/en.json` — Translation catalog consumed by `Commons.Translations` in `Panel.qml`.
 - `bin/focusguard_core.py` — Pure stdlib core: config loading/saving, private-window ingress redaction (`redact_title_if_private`), priority regex `Classifier`, `PlayBank`, `LimitEvaluator`, and SQLite WAL `ActivityStore` (`~/.local/share/focusguard/activity.db`) with AW JSON/CSV export.
@@ -24,7 +24,7 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
 - **Commands (`Service.qml` → daemon `stdin`):**
   - `ping`, `afk` (`afk: bool`), `snapshot` (`range: "today"|"week"`)
   - `set_enforcement` (`mode: "enforce"|"remind"`)
-  - `override` / `set_override` (`group: "work"|"play"|"neutral"|"auto"` — `"productivity"` is normalized to `"work"`)
+  - `override` / `set_override` (`group: "work"|"play"|"neutral"|"auto"` — `"focus"` / `"productivity"` mean `"work"`, `"leisure"` means `"play"`; the UI says Focus and Leisure, the code keeps `work` / `play`)
   - `app_override` (`app`, `group`, `minutes`)
   - `snooze` (`ruleId`, `minutes`), `toggle_rule` (`ruleId`, optional `enabled`), `set_rule_mode` (`ruleId`, `mode`), `add_rule` (`rule` or `app`/`mode`/`dailyMinutes`), `delete_rule` (`ruleId`)
   - `export` (`format: "aw-json"|"csv"`, `range`, optional `out`), `reload`
@@ -43,7 +43,7 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
 1. **Python 3 stdlib only:** Never add `pip` / third-party runtime dependencies in `bin/`.
 2. **Offline, zero-CDN `web/`:** No external fonts, scripts, stylesheets, or network calls. Never use `innerHTML` or `window.confirm` in `web/app.js`—construct DOM/SVG nodes via `createElement` / `createElementNS` and use inline 2-click confirmations.
 3. **Zero idle CPU / no polling:**
-   - `focusguard-daemon.py` must sleep in `selectors.DefaultSelector.select(timeout)` using dynamic next-wakeup deadlines (pending `minDwellSeconds` commit, limit warning/block, app override expiry, or reconnect), never fixed tick polling.
+   - `focusguard-daemon.py` must sleep in `selectors.DefaultSelector.select(timeout)` using dynamic next-wakeup deadlines (pending `minDwellSeconds` commit, limit warning/block, app override expiry, reconnect, or the 60s totals refresh while `work` / `play` time is counting), never fixed tick polling.
    - `Panel.qml` must not introduce background `Timer` loops.
    - `focusguard-dashboard.py` runs only on demand and exits automatically after 45s without a `/api/heartbeat`.
 4. **QML safety & Omarchy conventions (`Panel.qml`):**
@@ -68,5 +68,12 @@ Run all applicable checks from the plugin root before committing:
 python3 -m unittest discover -s tests -v
 node --check web/app.js
 omarchy plugin validate /home/abdo/.config/omarchy/plugins/abdo.focusguard
-omarchy agent look plugin abdo.focusguard
+omarchy agent look plugin /home/abdo/.config/omarchy/plugins/abdo.focusguard
+```
+
+None of these load or show the popup. The plugin is `keepLoaded`, so the running bar keeps the old QML until the shell restarts. After any QML or `i18n/` change (never while the screen is locked):
+
+```bash
+omarchy restart shell
+omarchy-shell abdo.focusguard toggle   # open the popup, screenshot it, look at it
 ```

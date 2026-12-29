@@ -61,34 +61,34 @@ class TestClassifier(unittest.TestCase):
 
     def test_youtube_lecture_and_exam_beats_video_and_gaming(self) -> None:
         cat, grp = self.clf.classify("firefox", "MIT 6.006 Lecture 1 - YouTube")
-        self.assertEqual(cat, "Productivity > Study & Research")
+        self.assertEqual(cat, "Focus > Study & Research")
         self.assertEqual(grp, "work")
 
         cat2, grp2 = self.clf.classify("chromium", "Python Tutorial for Beginners - YouTube")
-        self.assertEqual(cat2, "Productivity > Study & Research")
+        self.assertEqual(cat2, "Focus > Study & Research")
         self.assertEqual(grp2, "work")
 
         cat3, grp3 = self.clf.classify("brave-browser", "Calculus 2 Final Exam Revision - YouTube")
-        self.assertEqual(cat3, "Productivity > Study & Research")
+        self.assertEqual(cat3, "Focus > Study & Research")
         self.assertEqual(grp3, "work")
 
         cat4, grp4 = self.clf.classify("brave-browser", "3Blue1Brown Essence of Linear Algebra - YouTube")
-        self.assertEqual(cat4, "Productivity > Study & Research")
+        self.assertEqual(cat4, "Focus > Study & Research")
         self.assertEqual(grp4, "work")
 
     def test_youtube_gaming_and_video(self) -> None:
         cat_game, grp_game = self.clf.classify("firefox", "Minecraft Hardcore Episode 12 - YouTube")
-        self.assertEqual(cat_game, "Play > Gaming")
+        self.assertEqual(cat_game, "Leisure > Gaming")
         self.assertEqual(grp_game, "play")
 
         cat_vid, grp_vid = self.clf.classify("firefox", "Funny Cats Compilation - YouTube")
-        self.assertEqual(cat_vid, "Play > Video")
+        self.assertEqual(cat_vid, "Leisure > Video")
         self.assertEqual(grp_vid, "play")
 
     def test_coding_notes_social_communication_and_fallback(self) -> None:
-        self.assertEqual(self.clf.classify("kitty", "bash"), ("Productivity > Coding", "work"))
-        self.assertEqual(self.clf.classify("obsidian", "Vault"), ("Productivity > Notes & Reading", "work"))
-        self.assertEqual(self.clf.classify("firefox", "r/linux - Reddit"), ("Play > Social", "play"))
+        self.assertEqual(self.clf.classify("kitty", "bash"), ("Focus > Coding", "work"))
+        self.assertEqual(self.clf.classify("obsidian", "Vault"), ("Focus > Notes & Reading", "work"))
+        self.assertEqual(self.clf.classify("firefox", "r/linux - Reddit"), ("Leisure > Social", "play"))
         self.assertEqual(self.clf.classify("discord", "General"), ("Communication", "neutral"))
         self.assertEqual(self.clf.classify("mystery-app", "Untitled"), ("Uncategorized", "neutral"))
 
@@ -99,11 +99,11 @@ class TestClassifier(unittest.TestCase):
         self.assertIsNone(normalize_group("unknown"))
 
         cat, grp = self.clf.classify("firefox", "Funny Cats - YouTube", override_group="work")
-        self.assertEqual(cat, "Play > Video")
+        self.assertEqual(cat, "Leisure > Video")
         self.assertEqual(grp, "work")
 
         cat2, grp2 = self.clf.classify("firefox", "Funny Cats - YouTube", override_group="productivity")
-        self.assertEqual(cat2, "Play > Video")
+        self.assertEqual(cat2, "Leisure > Video")
         self.assertEqual(grp2, "work")
 
     def test_study_keywords_highest_priority(self) -> None:
@@ -111,19 +111,19 @@ class TestClassifier(unittest.TestCase):
             self.cfg["categories"],
             study_keywords=["CS301", "مراجعة", "  "],
         )
-        # Beats Play > Video on YouTube
+        # Beats Leisure > Video on YouTube
         cat, grp = clf.classify("brave-browser", "CS301 Week 4 Walkthrough - YouTube")
-        self.assertEqual(cat, "Productivity > Study & Research")
+        self.assertEqual(cat, "Focus > Study & Research")
         self.assertEqual(grp, "work")
 
         # Case-insensitive & non-English substring
         cat2, grp2 = clf.classify("brave-browser", "مراجعة الفصل الأول - YouTube")
-        self.assertEqual(cat2, "Productivity > Study & Research")
+        self.assertEqual(cat2, "Focus > Study & Research")
         self.assertEqual(grp2, "work")
 
-        # Even beats Play > Gaming regex when keyword matches
+        # Even beats Leisure > Gaming regex when keyword matches
         cat3, grp3 = clf.classify("brave-browser", "cs301 Minecraft Agent Demo - YouTube")
-        self.assertEqual(cat3, "Productivity > Study & Research")
+        self.assertEqual(cat3, "Focus > Study & Research")
         self.assertEqual(grp3, "work")
 
 
@@ -168,8 +168,8 @@ class TestActivityStore(unittest.TestCase):
     def test_queries_and_exports(self) -> None:
         day_start = dt.datetime(2026, 5, 10, 9, 0, 0).timestamp()
         self.store.record_span(day_start, day_start + 1800, "code", "main.py", "Work > Coding", "work", False)
-        self.store.record_span(day_start + 1800, day_start + 2400, "steam", "Steam", "Play > Gaming", "play", False)
-        self.store.record_span(day_start + 2400, day_start + 2700, "steam", "Steam", "Play > Gaming", "play", True)
+        self.store.record_span(day_start + 1800, day_start + 2400, "steam", "Steam", "Leisure > Gaming", "play", False)
+        self.store.record_span(day_start + 2400, day_start + 2700, "steam", "Steam", "Leisure > Gaming", "play", True)
 
         summary = self.store.query_summary(day_start, day_start + 3600)
         self.assertEqual(summary["workSec"], 1800)
@@ -280,7 +280,7 @@ class TestLimitEvaluator(unittest.TestCase):
             "name": "Gaming Limit",
             "enabled": True,
             "matchType": "category",
-            "pattern": "^Play > Gaming$",
+            "pattern": "^Leisure > Gaming$",
             "mode": "timer",
             "dailyMinutes": 45,
             "usePlayBank": True,
@@ -292,7 +292,7 @@ class TestLimitEvaluator(unittest.TestCase):
             "name": "Video Reminder",
             "enabled": True,
             "matchType": "category",
-            "pattern": "^Play > Video$",
+            "pattern": "^Leisure > Video$",
             "mode": "remind",
             "dailyMinutes": 30,
             "usePlayBank": False,
@@ -304,7 +304,7 @@ class TestLimitEvaluator(unittest.TestCase):
             "name": "Study Block",
             "enabled": True,
             "matchType": "category",
-            "pattern": "^Play > Gaming$",
+            "pattern": "^Leisure > Gaming$",
             "mode": "block",
             "dailyMinutes": 0,
             "usePlayBank": False,
@@ -318,7 +318,7 @@ class TestLimitEvaluator(unittest.TestCase):
             rules=[self.gaming_timer],
             app="steam",
             title="Steam",
-            category="Play > Gaming",
+            category="Leisure > Gaming",
             group_name="play",
             now_dt=self.now,
             rule_used_sec={"gaming-timer": 35 * 60},
@@ -335,7 +335,7 @@ class TestLimitEvaluator(unittest.TestCase):
             rules=[self.gaming_timer],
             app="steam",
             title="Steam",
-            category="Play > Gaming",
+            category="Leisure > Gaming",
             group_name="play",
             now_dt=self.now,
             rule_used_sec={"gaming-timer": 41 * 60},
@@ -353,7 +353,7 @@ class TestLimitEvaluator(unittest.TestCase):
             rules=[self.gaming_timer],
             app="steam",
             title="Steam",
-            category="Play > Gaming",
+            category="Leisure > Gaming",
             group_name="play",
             now_dt=self.now,
             rule_used_sec={"gaming-timer": 45 * 60 - 45},
@@ -370,7 +370,7 @@ class TestLimitEvaluator(unittest.TestCase):
             rules=[self.gaming_timer],
             app="steam",
             title="Steam",
-            category="Play > Gaming",
+            category="Leisure > Gaming",
             group_name="play",
             now_dt=self.now,
             rule_used_sec={"gaming-timer": 50 * 60},
@@ -385,7 +385,7 @@ class TestLimitEvaluator(unittest.TestCase):
             rules=[self.gaming_timer],
             app="steam",
             title="Steam",
-            category="Play > Gaming",
+            category="Leisure > Gaming",
             group_name="play",
             now_dt=self.now,
             rule_used_sec={"gaming-timer": 50 * 60},
@@ -401,7 +401,7 @@ class TestLimitEvaluator(unittest.TestCase):
             rules=[self.gaming_timer],
             app="steam",
             title="Steam",
-            category="Play > Gaming",
+            category="Leisure > Gaming",
             group_name="play",
             now_dt=self.now,
             rule_used_sec={"gaming-timer": 50 * 60},
@@ -418,7 +418,7 @@ class TestLimitEvaluator(unittest.TestCase):
             rules=[self.video_remind],
             app="firefox",
             title="Cats - YouTube",
-            category="Play > Video",
+            category="Leisure > Video",
             group_name="play",
             now_dt=self.now,
             rule_used_sec={"video-remind": 40 * 60},
@@ -433,7 +433,7 @@ class TestLimitEvaluator(unittest.TestCase):
             rules=[self.gaming_block],
             app="steam",
             title="Steam",
-            category="Play > Gaming",
+            category="Leisure > Gaming",
             group_name="play",
             now_dt=self.now,
             rule_used_sec={},
@@ -451,9 +451,50 @@ class TestConfigBootstrap(unittest.TestCase):
             cfg = ensure_config(cfg_path, PLUGIN_DIR / "default-config.json")
             self.assertTrue(cfg_path.exists())
             self.assertEqual(cfg["schemaVersion"], 1)
-            self.assertEqual(cfg["minDwellSeconds"], 4)
+            self.assertEqual(cfg["minDwellSeconds"], 3)
             self.assertEqual(cfg["enforcementMode"], "enforce")
             self.assertEqual(cfg["studyKeywords"], [])
+
+
+class TestLegacyCategoryRename(unittest.TestCase):
+    def test_config_rules_and_history_are_renamed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            old = {
+                "categories": [{"name": "Productivity > Coding"}, {"name": "Play > Gaming"}, {"name": "Playlists"}],
+                "limits": [
+                    {"id": "a", "matchType": "category", "pattern": "^Play > Gaming$"},
+                    {"id": "b", "matchType": "title", "pattern": "Play > Me"},
+                    {"id": "c", "matchType": "category", "pattern": "^(Play > Video|Play > Social)$"},
+                    {"id": "d", "matchType": "category", "pattern": r"(?i)\bplay\s*>|^(Play|Productivity) > |Playlists"},
+                ],
+            }
+            cfg_path.write_text(json.dumps(old), encoding="utf-8")
+            ensure_config(cfg_path, PLUGIN_DIR / "default-config.json")
+            saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual([c["name"] for c in saved["categories"]], ["Focus > Coding", "Leisure > Gaming", "Playlists"])
+            self.assertEqual(
+                [r["pattern"] for r in saved["limits"]],
+                ["^Leisure > Gaming$", "Play > Me", "^((?:Leisure|Play) > Video|(?:Leisure|Play) > Social)$",
+                 r"(?i)\b(?:Leisure|Play)\s*>|^((?:Leisure|Play)|(?:Focus|Productivity)) > |Playlists"],
+            )
+
+            # Later loads leave rules alone, whatever the user calls a category.
+            saved["categories"].append({"name": "Role Play > Board"})
+            saved["limits"].append({"id": "e", "matchType": "category", "pattern": "^Role Play > Board$"})
+            cfg_path.write_text(json.dumps(saved), encoding="utf-8")
+            again = ensure_config(cfg_path, PLUGIN_DIR / "default-config.json")
+            self.assertEqual(again["limits"], saved["limits"])
+
+            db_path = Path(tmp) / "activity.db"
+            with ActivityStore(db_path) as store:
+                store.record_span(1000, 1100, "steam", "Steam", "Play > Gaming", "play", False)
+                store.record_span(2000, 2100, "code", "a.py", "Productivity > Coding", "work", False)
+                store.conn.execute("PRAGMA user_version = 0;")
+                store.conn.commit()
+            with ActivityStore(db_path) as store:
+                names = [r[0] for r in store.conn.execute("SELECT category FROM spans ORDER BY start_ts")]
+            self.assertEqual(names, ["Leisure > Gaming", "Focus > Coding"])
 
 
 class TestDaemonAppOverride(unittest.TestCase):
@@ -476,17 +517,17 @@ class TestDaemonAppOverride(unittest.TestCase):
     def test_app_override_persists_across_tabs_alttab_expires_and_clears(self) -> None:
         emitted = []
         with mock.patch.object(self.daemon_mod, "_emit", side_effect=emitted.append):
-            # Start on Brave watching YouTube (normally Play > Video)
+            # Start on Brave watching YouTube (normally Leisure > Video)
             self.daemon._handle_hypr_line("activewindowv2>>abc1")
             self.daemon._handle_hypr_line("activewindow>>brave-browser,Funny Cats - YouTube")
-            self.assertEqual(self.daemon.active_category, "Play > Video")
+            self.assertEqual(self.daemon.active_category, "Leisure > Video")
             self.assertEqual(self.daemon.active_group, "play")
 
             # Start a 60m Study Session via app_override with "productivity" alias
             self.daemon._handle_command(
                 {"cmd": "app_override", "app": "brave-browser", "group": "productivity", "minutes": 60}
             )
-            self.assertEqual(self.daemon.active_category, "Productivity > Study Session")
+            self.assertEqual(self.daemon.active_category, "Focus > Study Session")
             self.assertEqual(self.daemon.active_group, "work")
             status_msg = [m for m in emitted if m.get("event") == "status"][-1]
             self.assertEqual(status_msg["active"]["appOverride"]["group"], "work")
@@ -494,19 +535,19 @@ class TestDaemonAppOverride(unittest.TestCase):
 
             # Switch YouTube tab title inside Brave -> stays Study Session
             self.daemon._handle_hypr_line("windowtitlev2>>abc1,Random Vlog - YouTube")
-            self.assertEqual(self.daemon.active_category, "Productivity > Study Session")
+            self.assertEqual(self.daemon.active_category, "Focus > Study Session")
             self.assertEqual(self.daemon.active_group, "work")
 
             # Alt-Tab away to kitty -> kitty is classified normally (no appOverride)
             self.daemon._handle_hypr_line("activewindowv2>>def2")
             self.daemon._handle_hypr_line("activewindow>>kitty,bash")
-            self.assertEqual(self.daemon.active_category, "Productivity > Coding")
+            self.assertEqual(self.daemon.active_category, "Focus > Coding")
             self.assertEqual(self.daemon.active_group, "work")
 
             # Alt-Tab back to Brave -> still Study Session!
             self.daemon._handle_hypr_line("activewindowv2>>abc1")
             self.daemon._handle_hypr_line("activewindow>>brave-browser,Another Video - YouTube")
-            self.assertEqual(self.daemon.active_category, "Productivity > Study Session")
+            self.assertEqual(self.daemon.active_category, "Focus > Study Session")
             self.assertEqual(self.daemon.active_group, "work")
 
             # _evaluate_limits schedules wakeup for app_override expiry
@@ -516,10 +557,10 @@ class TestDaemonAppOverride(unittest.TestCase):
             self.assertIsNotNone(wakeup)
             self.assertAlmostEqual(wakeup, 12.0, delta=0.5)
 
-            # Once expired, _evaluate_limits reverts Brave back to Play > Video
+            # Once expired, _evaluate_limits reverts Brave back to Leisure > Video
             self.daemon._evaluate_limits(now + 15.0)
             self.assertNotIn("brave-browser", self.daemon.app_overrides)
-            self.assertEqual(self.daemon.active_category, "Play > Video")
+            self.assertEqual(self.daemon.active_category, "Leisure > Video")
             self.assertEqual(self.daemon.active_group, "play")
             self.daemon._emit_status(now + 15.0)
             status_after_exp = [m for m in emitted if m.get("event") == "status"][-1]
@@ -529,12 +570,12 @@ class TestDaemonAppOverride(unittest.TestCase):
             self.daemon._handle_command(
                 {"cmd": "app_override", "app": "brave-browser", "group": "work", "minutes": 30}
             )
-            self.assertEqual(self.daemon.active_category, "Productivity > Study Session")
+            self.assertEqual(self.daemon.active_category, "Focus > Study Session")
             self.daemon._handle_command(
                 {"cmd": "app_override", "app": "brave-browser", "group": "auto", "minutes": 0}
             )
             self.assertNotIn("brave-browser", self.daemon.app_overrides)
-            self.assertEqual(self.daemon.active_category, "Play > Video")
+            self.assertEqual(self.daemon.active_category, "Leisure > Video")
             self.assertEqual(self.daemon.active_group, "play")
 
 
@@ -593,7 +634,7 @@ class TestPersonalClassifier(unittest.TestCase):
         self.assertGreaterEqual(pred_conf, 0.72)
         self.assertAlmostEqual(sum(pred_probs.values()), 1.0, places=3)
 
-        # Classifier overrides ambiguous Play > Video when ML is confident
+        # Classifier overrides ambiguous Leisure > Video when ML is confident
         cat, grp, src, ml_grp, ml_conf = self.clf.classify_detailed(
             "brave-browser",
             "الدكتور أحمد شرح الكيمياء العضوية - YouTube",
@@ -601,7 +642,7 @@ class TestPersonalClassifier(unittest.TestCase):
             hour=10,
             ml_config=self.cfg["ml"],
         )
-        self.assertEqual(cat, "Productivity > AI Learned")
+        self.assertEqual(cat, "Focus > AI Learned")
         self.assertEqual(grp, "work")
         self.assertEqual(src, "ml")
         self.assertEqual(ml_grp, "work")
@@ -615,7 +656,7 @@ class TestPersonalClassifier(unittest.TestCase):
             hour=21,
             ml_config=self.cfg["ml"],
         )
-        self.assertEqual(cat_code, "Productivity > Coding")
+        self.assertEqual(cat_code, "Focus > Coding")
         self.assertEqual(grp_code, "work")
         self.assertEqual(src_code, "rule")
 
@@ -660,20 +701,20 @@ class TestAnalyticsAndRelabel(unittest.TestCase):
         day1_morning = dt.datetime(2026, 5, 10, 10, 0, 0).timestamp()
 
         # Day 1: 30m coding
-        self.store.record_span(day1_morning, day1_morning + 1800, "code", "app.py", "Productivity > Coding", "work", False)
+        self.store.record_span(day1_morning, day1_morning + 1800, "code", "app.py", "Focus > Coding", "work", False)
 
         # Day 2: 20m coding -> distracted by YouTube (10m) -> 15m coding (active streak)
-        self.store.record_span(day2_morning, day2_morning + 1200, "code", "main.py", "Productivity > Coding", "work", False)
+        self.store.record_span(day2_morning, day2_morning + 1200, "code", "main.py", "Focus > Coding", "work", False)
         self.store.record_span(
             day2_morning + 1200,
             day2_morning + 1800,
             "brave-browser",
             "Random Vlog - YouTube",
-            "Play > Video",
+            "Leisure > Video",
             "play",
             False,
         )
-        self.store.record_span(day2_morning + 1800, day2_morning + 2700, "code", "main.py", "Productivity > Coding", "work", False)
+        self.store.record_span(day2_morning + 1800, day2_morning + 2700, "code", "main.py", "Focus > Coding", "work", False)
         now_ts = day2_morning + 2710
 
         # query_timeline
@@ -722,7 +763,7 @@ class TestAnalyticsAndRelabel(unittest.TestCase):
 
         timeline_after = self.store.query_timeline(day2_morning, now_ts)
         self.assertEqual(timeline_after[1]["group"], "work")
-        self.assertEqual(timeline_after[1]["category"], "Productivity > AI Learned")
+        self.assertEqual(timeline_after[1]["category"], "Focus > AI Learned")
 
 
 class TestDaemonDwellDebounce(unittest.TestCase):
@@ -743,7 +784,7 @@ class TestDaemonDwellDebounce(unittest.TestCase):
                 "name": "Gaming Block",
                 "enabled": True,
                 "matchType": "category",
-                "pattern": "^Play > Gaming$",
+                "pattern": "^Leisure > Gaming$",
                 "mode": "block",
                 "dailyMinutes": 0,
                 "usePlayBank": False,
@@ -814,7 +855,7 @@ class TestDaemonDwellDebounce(unittest.TestCase):
             self.assertEqual(self.daemon.active_app, "steam")
             self.assertEqual(self.daemon.active_title, "Steam")
             self.assertEqual(self.daemon.active_address, "addr-steam")
-            self.assertEqual(self.daemon.active_category, "Play > Gaming")
+            self.assertEqual(self.daemon.active_category, "Leisure > Gaming")
             self.assertEqual(self.daemon.span_start_ts, base + 22.0)
 
             # Previous VS Code span was flushed ending at pending["seenAt"] (base + 22.0)
@@ -829,6 +870,27 @@ class TestDaemonDwellDebounce(unittest.TestCase):
             mock_close.assert_called_once_with("addr-steam", None)
             mock_notify.assert_called_once()
 
+    def test_spinning_titles_do_not_hide_a_window_switch(self) -> None:
+        base = 1_700_000_000.0
+        with mock.patch.object(self.daemon_mod, "_emit"), mock.patch.object(
+            self.daemon_mod, "_query_initial_title", return_value=""
+        ):
+            for leaving, entering in ((True, False), (False, True)):
+                with self.subTest(leaving=leaving):
+                    self.daemon.pending_window = None
+                    self.daemon.active_app, self.daemon.active_title = "foot", "spin"
+                    self.daemon.active_address = "aa"
+                    self.daemon.span_start_ts = base
+                    self.daemon._handle_hypr_line("activewindow>>code,main.py", now_ts=base + 5.0)
+                    self.daemon._handle_hypr_line("activewindowv2>>bb", now_ts=base + 5.0)
+                    for i in range(12):
+                        now = base + 6.0 + i
+                        addr = "aa" if leaving else "bb"
+                        self.daemon._handle_hypr_line(f"windowtitlev2>>{addr},spin {i}", now_ts=now)
+                        self.daemon._commit_pending_window(now)
+                    self.assertEqual(self.daemon.active_app, "code")
+                    self.assertEqual(self.daemon.active_address, "bb")
+
     def test_afk_discards_pending_window(self) -> None:
         base = 1_700_000_000.0
         self.daemon.active_app = "code"
@@ -842,6 +904,18 @@ class TestDaemonDwellDebounce(unittest.TestCase):
             self.daemon._handle_command({"cmd": "afk", "afk": True})
             self.assertIsNone(self.daemon.pending_window)
             self.assertTrue(self.daemon.is_afk)
+
+    def test_status_refreshes_only_while_time_is_counting(self) -> None:
+        self.daemon.is_afk = False
+        self.daemon.active_group = "play"
+        self.daemon.last_status_ts = 1000.0
+        self.assertEqual(self.daemon._next_status_wakeup(1010.0), 50.0)
+        self.assertEqual(self.daemon._next_status_wakeup(1100.0), 0.0)
+        self.daemon.active_group = "neutral"
+        self.assertIsNone(self.daemon._next_status_wakeup(1010.0))
+        self.daemon.active_group = "work"
+        self.daemon.is_afk = True
+        self.assertIsNone(self.daemon._next_status_wakeup(1010.0))
 
 
 class TestClearHistory(unittest.TestCase):
@@ -860,9 +934,9 @@ class TestClearHistory(unittest.TestCase):
         today_pm = dt.datetime(2026, 5, 11, 15, 0, 0).timestamp()
         now_ts = dt.datetime(2026, 5, 11, 16, 0, 0).timestamp()
 
-        self.store.record_span(yesterday, yesterday + 600, "code", "old.py", "Productivity > Coding", "work", False)
-        self.store.record_span(today_am, today_am + 600, "code", "a.py", "Productivity > Coding", "work", False)
-        self.store.record_span(today_pm, today_pm + 300, "steam", "Steam", "Play > Gaming", "play", False)
+        self.store.record_span(yesterday, yesterday + 600, "code", "old.py", "Focus > Coding", "work", False)
+        self.store.record_span(today_am, today_am + 600, "code", "a.py", "Focus > Coding", "work", False)
+        self.store.record_span(today_pm, today_pm + 300, "steam", "Steam", "Leisure > Gaming", "play", False)
 
         # Clear today only -> removes 2 spans, keeps yesterday's 1 span
         deleted_today = self.store.clear_history("today", now_ts=now_ts)
@@ -982,6 +1056,93 @@ class TestPrivateWindowRedaction(unittest.TestCase):
             daemon.selector.close()
             daemon.store.close()
 
+    def test_private_window_stays_redacted_after_its_first_title(self) -> None:
+        for dwell in (0, 3):
+            with self.subTest(dwell=dwell):
+                daemon_mod = _load_daemon_module()
+                daemon = daemon_mod.FocusGuardDaemon(
+                    config_path=self.cfg_path, db_path=Path(self.tmp.name) / f"d{dwell}.db"
+                )
+                daemon.config["minDwellSeconds"] = dwell
+                opened_as = {"aa": "New Private Tab - Brave", "bb": "GitHub - Brave"}
+                base = 1_700_000_000.0
+                try:
+                    with mock.patch.object(daemon_mod, "_emit"), mock.patch.object(
+                        daemon_mod, "_query_initial_title", side_effect=lambda a: opened_as.get(a, "")
+                    ):
+                        steps = [
+                            ("activewindow>>brave-browser,Secret Page - Brave", "activewindowv2>>aa", PRIVATE_WINDOW_TITLE),
+                            ("windowtitlev2>>aa,Other Secret - Brave", None, PRIVATE_WINDOW_TITLE),
+                            ("activewindow>>brave-browser,GitHub - Brave", "activewindowv2>>bb", "GitHub - Brave"),
+                            ("activewindow>>brave-browser,Secret Page - Brave", "activewindowv2>>aa", PRIVATE_WINDOW_TITLE),
+                            ("activewindow>>kitty,bash", "activewindowv2>>cc", "bash"),
+                        ]
+                        now = base
+                        daemon.span_start_ts = base
+                        for first, second, expected in steps:
+                            now += 10.0
+                            daemon._handle_hypr_line(first, now_ts=now)
+                            if second:
+                                daemon._handle_hypr_line(second, now_ts=now)
+                            daemon._commit_pending_window(now + 5.0)
+                            self.assertEqual(daemon.active_title, expected)
+                        daemon._flush_span(now + 20.0)
+                        titles = [r[0] for r in daemon.store.conn.execute("SELECT title FROM spans")]
+                        self.assertIn(PRIVATE_WINDOW_TITLE, titles)
+                        self.assertFalse([t for t in titles if "Secret" in t])
+                        daemon._handle_hypr_line("closewindow>>aa", now_ts=now + 21.0)
+                        self.assertNotIn("aa", daemon.private_windows)
+                finally:
+                    daemon.selector.close()
+                    daemon.store.close()
+
+    def test_private_window_edge_cases(self) -> None:
+        daemon_mod = _load_daemon_module()
+        daemon = daemon_mod.FocusGuardDaemon(config_path=self.cfg_path, db_path=self.db_path)
+        opened_as = {"nn": "GitHub - Brave", "pp": "New Private Tab - Brave"}
+        answers = {"ok": True}
+        lookup = lambda a: opened_as.get(a) if answers["ok"] else None  # noqa: E731
+        try:
+            with mock.patch.object(daemon_mod, "_emit"), mock.patch.object(
+                daemon_mod, "_query_initial_title", side_effect=lookup
+            ):
+                # Reading about private windows hides that title, not the window.
+                self.assertEqual(daemon._redact("brave-browser", "Open a private window - Brave", "nn"), PRIVATE_WINDOW_TITLE)
+                self.assertEqual(daemon._redact("brave-browser", "News - Brave", "nn"), "News - Brave")
+                daemon._redact("brave-browser", "new incognito window not opening - Google Search - Brave", "nn")
+                self.assertEqual(daemon._redact("brave-browser", "News - Brave", "nn"), "News - Brave")
+                self.assertTrue(is_private_window("mullvad-browser", "New Private Tab"))
+                # A failed lookup is retried instead of remembered as "not private".
+                answers["ok"] = False
+                daemon._redact("brave-browser", "Secret - Brave", "pp")
+                self.assertNotIn("pp", daemon.private_windows)
+                answers["ok"] = True
+                self.assertEqual(daemon._redact("brave-browser", "Secret - Brave", "pp"), PRIVATE_WINDOW_TITLE)
+                # Turning the setting on hides the title already on screen.
+                daemon.active_app, daemon.active_title, daemon.active_address = "brave-browser", "Secret - Brave", "pp"
+                daemon._redact_current()
+                self.assertEqual(daemon.active_title, PRIVATE_WINDOW_TITLE)
+                # Normal -> private -> normal within the dwell time keeps the right address.
+                base = 1_700_000_000.0
+                daemon.config["minDwellSeconds"] = 3
+                daemon.active_title, daemon.active_address = "GitHub - Brave", "nn"
+                for i, line in enumerate((
+                    "activewindow>>brave-browser,Secret - Brave", "activewindowv2>>pp",
+                    "activewindow>>brave-browser,News - Brave", "activewindowv2>>nn",
+                )):
+                    daemon._handle_hypr_line(line, now_ts=base + i * 0.2)
+                self.assertEqual(daemon.pending_window["address"], "nn")
+                self.assertEqual(daemon.pending_window["title"], "News - Brave")
+        finally:
+            daemon.selector.close()
+            daemon.store.close()
+
+    def test_bad_config_lists_fall_back_to_defaults(self) -> None:
+        self.cfg_path.write_text(json.dumps({"categories": 5, "limits": None}), encoding="utf-8")
+        cfg = ensure_config(self.cfg_path, PLUGIN_DIR / "default-config.json")
+        self.assertEqual(cfg["categories"], self.cfg["categories"])
+        self.assertIsInstance(cfg["limits"], list)
+
     def test_query_insights_excludes_private_window_from_review_queue(self) -> None:
         store = ActivityStore(self.db_path)
         try:
@@ -1000,7 +1161,7 @@ class TestPrivateWindowRedaction(unittest.TestCase):
                 now_ts - 60,
                 "brave-browser",
                 "Funny Cats - YouTube",
-                "Play > Video",
+                "Leisure > Video",
                 "play",
                 False,
             )

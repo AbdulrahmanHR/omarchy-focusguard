@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Layouts
 import Quickshell
 import qs.Commons
 import qs.Commons as Commons
@@ -28,33 +27,21 @@ Panel {
   readonly property var fg: (shellApi && typeof shellApi.serviceFor === "function"
     ? shellApi.serviceFor(pluginId) : null) || sharedService
 
-  // Theme & semantic colors
+  // Theme colors only, so the popup follows every Omarchy theme. Red stays
+  // reserved for "blocked" and "nothing left".
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
-  readonly property color accent: Commons.Color.accent
-  readonly property color warningColor: Commons.Color.warning
-  readonly property color workAccent: "#a6e3a1"
-  readonly property color playAccent: root.urgent
-  readonly property color dim: Util.alpha(foreground, 0.68)
-  readonly property color mutedText: Util.alpha(foreground, 0.50)
-  readonly property color cardFill: Util.alpha(foreground, 0.045)
-  readonly property color cardBorder: Util.alpha(foreground, 0.09)
-  readonly property color subtleFill: Util.alpha(foreground, 0.06)
-  readonly property color subtleBorder: Util.alpha(foreground, 0.11)
+  readonly property color workTint: Commons.Color.accent
+  readonly property color playTint: Commons.Color.warning
+  readonly property color dim: Qt.darker(foreground, 1.4)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-
-  readonly property int cardRadius: Math.max(Style.cornerRadius, Style.space(8))
-  readonly property int pillRadius: Math.max(Style.cornerRadius, Style.space(6))
-  readonly property int cardPad: Style.space(11)
 
   // Material Design Nerd Font glyphs
   readonly property string iconGlyph: "󰓾"
   readonly property string dashboardGlyph: "󰊓"
-  readonly property string alertGlyph: "󰀦"
 
-  // Bar label visibility (initialized from widget setting; right-click toggles)
-  property bool minutesVisible: Boolean(setting("showMinutes", true))
-  onSettingsChanged: minutesVisible = Boolean(setting("showMinutes", true))
+  // Right-click on the bar icon flips this and saves it with the widget.
+  readonly property bool minutesVisible: Boolean(setting("showMinutes", true))
 
   // Live service bindings
   readonly property bool daemonReady: fg ? Boolean(fg.daemonReady) : false
@@ -71,32 +58,21 @@ Panel {
     : ({ level: "none", ruleId: "", ruleName: "", remainingSec: 0 })
 
   readonly property string alertLevel: String(alertInfo.level || "none")
-  readonly property bool isAlerting: alertLevel === "warn" || alertLevel === "blocked"
-  readonly property color alertTint: alertLevel === "blocked" ? root.urgent : root.warningColor
+  readonly property bool isAlerting: daemonReady && (alertLevel === "warn" || alertLevel === "blocked")
+  readonly property color alertTint: alertLevel === "blocked" ? root.urgent : root.playTint
 
   readonly property int workSec: Math.max(0, Number(todayInfo.workSec || 0))
   readonly property int playSec: Math.max(0, Number(todayInfo.playSec || 0))
   readonly property int trackedFocusSec: workSec + playSec
   readonly property int workSharePct: Shared.safePercent(workSec, trackedFocusSec)
   readonly property real workRatio: trackedFocusSec > 0 ? Math.max(0, Math.min(1, workSec / trackedFocusSec)) : 0
-  readonly property real playRatio: trackedFocusSec > 0 ? Math.max(0, Math.min(1, playSec / trackedFocusSec)) : 0
 
   readonly property bool playBankEnabled: todayInfo.playBankEnabled !== false
   readonly property int playBankRemSec: Math.max(0, Number(todayInfo.playBankRemainingSec || 0))
-  readonly property int playBankEarnedSec: Math.max(0, Number(todayInfo.playBankEarnedSec || 0))
-  readonly property real playBankRatio: playBankEarnedSec > 0
-    ? Math.max(0, Math.min(1, playBankRemSec / playBankEarnedSec))
-    : (playBankRemSec > 0 ? 1 : 0)
-  readonly property color playBankTint: {
-    if (!playBankEnabled) return root.dim
-    if (playBankRemSec <= 0) return root.urgent
-    if (playBankEarnedSec > 0 && playBankRatio < 0.2) return root.warningColor
-    return root.foreground
-  }
+  readonly property bool playBankEmpty: daemonReady && playBankEnabled && playBankRemSec <= 0
 
   readonly property string activeAppName: String(activeInfo.app || "").trim()
   readonly property string activeWindowTitle: String(activeInfo.title || "").trim()
-  readonly property string activeCategory: String(activeInfo.category || "").trim()
   readonly property string activeGroup: String(activeInfo.group || "neutral").toLowerCase()
   readonly property string activeOverride: String(activeInfo.override || "auto").toLowerCase()
   readonly property bool hasActiveApp: daemonReady && !isAfk && activeAppName !== ""
@@ -114,10 +90,21 @@ Panel {
     ? strings.t("panel.mode.remind")
     : strings.t("panel.mode.enforce")
 
-  readonly property string headerSubtitle: {
+  readonly property string activeAppLabel: friendlyAppName(activeAppName)
+
+  readonly property string heroTitle: {
+    if (!daemonReady) return strings.t("panel.title")
+    if (playBankEmpty) return strings.t("hero.playEmpty")
+    if (playBankEnabled) return strings.t("hero.playLeft").arg(Shared.formatDuration(playBankRemSec))
+    if (trackedFocusSec > 0) return strings.t("hero.productive").arg(Commons.I18n.formatNumber(workSharePct))
+    return strings.t("panel.title")
+  }
+  readonly property string heroMeta: {
     if (!daemonReady) return strings.t("panel.offline")
-    if (isAfk) return strings.t("panel.afk")
-    return modeBadgeText
+    if (trackedFocusSec <= 0) return strings.t("summary.empty")
+    return playBankEnabled
+      ? strings.t("hero.productive").arg(Commons.I18n.formatNumber(workSharePct))
+      : ""
   }
 
   readonly property string barLabel: {
@@ -139,8 +126,8 @@ Panel {
         .arg(workStr)
         .arg(playStr)
     }
-    var app = Shared.neutralizeMarkup(activeAppName || strings.t("panel.noActiveWindow"))
-    var cat = Shared.neutralizeMarkup(activeCategory || strings.t("focus.uncategorized"))
+    var app = Shared.neutralizeMarkup(activeAppLabel || strings.t("panel.noActiveWindow"))
+    var cat = groupLabel(activeGroup)
     return strings.t("bar.tooltip.active")
       .arg(modeBadgeText)
       .arg(app)
@@ -149,11 +136,29 @@ Panel {
       .arg(playStr)
   }
 
+  function friendlyAppName(appId) {
+    return Shared.appLabel(appId, DesktopEntries.applications.values)
+  }
+
   function groupTint(group) {
-    var g = String(group || "neutral").toLowerCase()
-    if (g === "work" || g === "productivity") return root.workAccent
-    if (g === "play") return root.playAccent
+    if (group === "work" || group === "productivity") return root.workTint
+    if (group === "play") return root.playTint
     return root.dim
+  }
+
+  function groupLabel(group) {
+    if (group === "work" || group === "productivity") return strings.t("group.work")
+    if (group === "play") return strings.t("group.play")
+    return strings.t("group.neutral")
+  }
+
+  function toggleMinutes() {
+    var shellRef = root.shellApi
+    if (!shellRef || typeof shellRef.updateEntryInline !== "function") return
+    var next = {}
+    for (var key in root.settings) if (key !== "id") next[key] = root.settings[key]
+    next.showMinutes = !root.minutesVisible
+    shellRef.updateEntryInline(root.moduleName, next)
   }
 
   function launchDashboard() {
@@ -161,80 +166,128 @@ Panel {
     root.close()
   }
 
-  component PillToggle: Rectangle {
-    id: pillRoot
-    property var items: []
-    property string currentKey: ""
-    property real itemFontSize: Style.font.caption
-    property int itemHeight: Style.space(24)
-    property bool compact: false
-    signal chosen(string key)
+  function snooze() {
+    if (root.fg) root.fg.snoozeRule(root.alertInfo.ruleId, 5)
+  }
 
-    implicitHeight: itemHeight + Style.space(4)
-    implicitWidth: pillRow.implicitWidth + Style.space(4)
-    radius: root.pillRadius
-    color: root.subtleFill
-    border.width: 1
-    border.color: root.subtleBorder
+  function chooseGroup(key) {
+    if (root.fg && root.hasActiveApp) root.fg.setOverride(key)
+  }
 
-    RowLayout {
-      id: pillRow
-      anchors.fill: parent
-      anchors.margins: Style.space(2)
+  function toggleStudy() {
+    if (!root.fg || !root.hasActiveApp) return
+    if (root.hasStudySession) {
+      root.fg.setAppOverride(root.activeAppName, "auto", 0)
+      return
+    }
+    // A choice made for this one window would win over the session, so clear
+    // it, but only once the session protects the window from its limits.
+    root.fg.setAppOverride(root.activeAppName, "productivity", 60)
+    root.fg.setOverride("auto")
+  }
+
+  function toggleEnforcement() {
+    if (root.fg) root.fg.setEnforcement(root.enforcementMode === "remind" ? "enforce" : "remind")
+  }
+
+  // One cursor shared by keyboard and mouse.
+  readonly property var groupKeys: ["work", "play", "auto"]
+  readonly property string chosenGroup: activeOverride === "productivity" ? "work" : activeOverride
+  property bool cursorActive: false
+  property string cursorTarget: "dashboard"
+  property int groupCursor: 0
+  readonly property var cursorTargets: {
+    var targets = ["dashboard"]
+    if (isAlerting) targets.push("snooze")
+    if (hasActiveApp) targets.push("group", "study")
+    if (daemonReady) targets.push("enforce")
+    return targets
+  }
+  onCursorTargetsChanged: if (cursorTargets.indexOf(cursorTarget) < 0) cursorTarget = "dashboard"
+
+  function cursorOn(target) { return cursorActive && cursorTarget === target }
+
+  function pointAt(target) {
+    cursorTarget = target
+    cursorActive = true
+  }
+
+  function moveCursor(dx, dy) {
+    if (!cursorActive) { cursorActive = true; return }
+    if (dy !== 0) {
+      var next = cursorTargets.indexOf(cursorTarget) + dy
+      cursorTarget = cursorTargets[Math.max(0, Math.min(cursorTargets.length - 1, next))]
+      if (cursorTarget === "group") groupCursor = Math.max(0, groupKeys.indexOf(chosenGroup))
+    } else if (cursorTarget === "group") {
+      groupCursor = Math.max(0, Math.min(groupKeys.length - 1, groupCursor + dx))
+    }
+  }
+
+  function activateCursor() {
+    if (!cursorActive) return
+    if (cursorTarget === "dashboard") launchDashboard()
+    else if (cursorTarget === "snooze") snooze()
+    else if (cursorTarget === "group") chooseGroup(groupKeys[groupCursor])
+    else if (cursorTarget === "study") toggleStudy()
+    else if (cursorTarget === "enforce") toggleEnforcement()
+  }
+
+  component Label: Text {
+    textFormat: Text.PlainText
+    color: root.foreground
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.body
+    elide: Text.ElideRight
+  }
+
+  // A labeled on/off row; the whole row is the click target.
+  component SwitchRow: CursorSurface {
+    id: switchRow
+    property string target: ""
+    property string title: ""
+    property string hint: ""
+    property bool checked: false
+    signal toggled()
+
+    width: parent ? parent.width : implicitWidth
+    implicitHeight: switchLabels.implicitHeight + Style.space(12)
+    foreground: root.foreground
+    hasCursor: root.cursorOn(target)
+
+    Column {
+      id: switchLabels
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(8)
+      anchors.right: rowSwitch.left
+      anchors.rightMargin: Style.space(12)
+      anchors.verticalCenter: parent.verticalCenter
       spacing: Style.space(2)
 
-      Repeater {
-        model: pillRoot.items
-
-        Rectangle {
-          id: segItem
-          required property var modelData
-          readonly property bool isSelected: String(modelData.key) === pillRoot.currentKey
-          readonly property color itemTint: modelData.tint ? modelData.tint : root.foreground
-
-          Layout.fillWidth: !pillRoot.compact
-          Layout.preferredHeight: pillRoot.itemHeight
-          implicitWidth: segText.implicitWidth + Style.space(pillRoot.compact ? 14 : 10)
-          radius: Math.max(Style.space(4), pillRoot.radius - Style.space(2))
-          color: segMouse.pressed
-            ? Util.alpha(root.foreground, 0.20)
-            : (isSelected
-                ? Util.alpha(itemTint, 0.16)
-                : (segMouse.containsMouse ? Util.alpha(root.foreground, 0.08) : "transparent"))
-          border.width: isSelected ? 1 : 0
-          border.color: isSelected ? Util.alpha(itemTint, 0.35) : "transparent"
-
-          Behavior on color {
-            ColorAnimation { duration: Style.duration(150) }
-          }
-
-          Text {
-            id: segText
-            anchors.centerIn: parent
-            width: Math.min(implicitWidth, Math.max(0, parent.width - Style.space(6)))
-            horizontalAlignment: Text.AlignHCenter
-            textFormat: Text.PlainText
-            elide: Text.ElideRight
-            text: String(modelData.label || "")
-            color: isSelected ? itemTint : root.dim
-            font.family: root.fontFamily
-            font.pixelSize: pillRoot.itemFontSize
-            font.bold: isSelected
-
-            Behavior on color {
-              ColorAnimation { duration: Style.duration(150) }
-            }
-          }
-
-          MouseArea {
-            id: segMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: pillRoot.chosen(String(modelData.key))
-          }
-        }
+      Label { width: parent.width; text: switchRow.title }
+      Label {
+        width: parent.width
+        text: switchRow.hint
+        color: root.dim
+        font.pixelSize: Style.font.bodySmall
       }
+    }
+
+    ToggleSwitch {
+      id: rowSwitch
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      interactive: false
+      checked: switchRow.checked
+      foreground: root.foreground
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onContainsMouseChanged: if (containsMouse) root.pointAt(switchRow.target)
+      onClicked: switchRow.toggled()
     }
   }
 
@@ -243,7 +296,9 @@ Panel {
 
   onOpenedChanged: {
     if (!opened) return
-    if (fg) fg.requestSnapshot("today")
+    cursorActive = false
+    cursorTarget = "dashboard"
+    if (fg) fg.refresh()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
@@ -261,7 +316,7 @@ Panel {
     tooltipText: root.barTooltip
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) {
-        root.minutesVisible = !root.minutesVisible
+        root.toggleMinutes()
       } else {
         root.toggle()
       }
@@ -275,7 +330,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(340))
+    contentWidth: panel.fittedContentWidth(Style.space(360))
     contentHeight: panel.fittedContentHeight(column.implicitHeight)
 
     PanelKeyCatcher {
@@ -283,528 +338,243 @@ Panel {
       anchors.fill: parent
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
+      onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
+      onActivateRequested: root.activateCursor()
 
       Column {
         id: column
         anchors.left: parent.left
         anchors.right: parent.right
-        spacing: Style.space(10)
+        spacing: Style.space(12)
 
-        // ---------- 1. Compact Header ----------
-        RowLayout {
-          width: parent.width
-          spacing: Style.space(8)
-
-          Text {
-            textFormat: Text.PlainText
-            text: root.iconGlyph
-            color: root.isAlerting ? root.urgent : (root.daemonReady ? root.workAccent : root.dim)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.title
-            opacity: root.daemonReady ? 1.0 : 0.55
-          }
-
-          ColumnLayout {
-            Layout.fillWidth: true
-            spacing: Style.space(1)
-
-            Text {
-              Layout.fillWidth: true
-              textFormat: Text.PlainText
-              elide: Text.ElideRight
-              text: strings.t("panel.title")
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.subtitle
-              font.bold: true
-            }
-
-            Text {
-              Layout.fillWidth: true
-              textFormat: Text.PlainText
-              elide: Text.ElideRight
-              text: root.headerSubtitle
-              color: !root.daemonReady
-                ? root.urgent
-                : (root.isAfk ? root.warningColor : root.mutedText)
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
+        PanelHero {
+          foreground: root.playBankEmpty ? root.urgent : root.foreground
+          fontFamily: root.fontFamily
+          title: root.heroTitle
+          meta: root.heroMeta
+          iconOpacity: root.daemonReady ? 1.0 : 0.5
+          iconComponent: Component {
+            Label {
+              text: root.iconGlyph
+              color: root.isAlerting ? root.alertTint : root.foreground
+              font.pixelSize: Style.font.display
             }
           }
-
-          Button {
-            iconText: root.dashboardGlyph
-            iconSize: Style.font.bodySmall
-            text: strings.t("panel.dashboard")
-            fontSize: Style.font.caption
-            foreground: root.accent
-            bordered: true
-            horizontalPadding: Style.space(8)
-            verticalPadding: Style.space(4)
-            tooltipText: Shared.neutralizeMarkup(strings.t("panel.openDashboard"))
-            onClicked: root.launchDashboard()
+          trailingControl: Component {
+            Button {
+              iconText: root.dashboardGlyph
+              text: strings.t("panel.dashboard")
+              fontFamily: root.fontFamily
+              fontSize: Style.font.bodySmall
+              foreground: root.foreground
+              bordered: true
+              hasCursor: root.cursorOn("dashboard")
+              onHovered: function(on) { if (on) root.pointAt("dashboard") }
+              onClicked: root.launchDashboard()
+            }
           }
         }
 
-        // ---------- 2. Alert Banner (conditional) ----------
+        // Limit running out, or already reached
         Rectangle {
           visible: root.isAlerting
           width: parent.width
-          implicitHeight: alertRow.implicitHeight + Style.space(14)
-          height: visible ? implicitHeight : 0
-          radius: root.cardRadius
+          implicitHeight: snoozeButton.implicitHeight + Style.space(12)
+          radius: Style.cornerRadius
           color: Util.alpha(root.alertTint, 0.14)
           border.width: 1
           border.color: Util.alpha(root.alertTint, 0.45)
 
-          RowLayout {
-            id: alertRow
+          Label {
             anchors.left: parent.left
-            anchors.right: parent.right
+            anchors.leftMargin: Style.space(10)
+            anchors.right: snoozeButton.left
+            anchors.rightMargin: Style.space(8)
             anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.space(8)
-            spacing: Style.space(8)
+            font.bold: true
+            text: root.alertLevel === "blocked"
+              ? strings.t("alert.blocked").arg(root.alertInfo.ruleName || strings.t("alert.limit"))
+              : strings.t("alert.warn")
+                  .arg(root.alertInfo.ruleName || strings.t("alert.limit"))
+                  .arg(Shared.formatDuration(root.alertInfo.remainingSec))
+          }
 
-            Text {
-              textFormat: Text.PlainText
-              text: root.alertGlyph
-              color: root.alertTint
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.subtitle
-            }
-
-            Text {
-              Layout.fillWidth: true
-              textFormat: Text.PlainText
-              elide: Text.ElideRight
-              text: root.alertLevel === "blocked"
-                ? strings.t("alert.blocked").arg(root.alertInfo.ruleName || strings.t("alert.limit"))
-                : strings.t("alert.warn")
-                    .arg(root.alertInfo.ruleName || strings.t("alert.limit"))
-                    .arg(Shared.formatDuration(root.alertInfo.remainingSec))
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              font.bold: true
-            }
-
-            Button {
-              text: strings.t("alert.snooze5")
-              fontSize: Style.font.caption
-              foreground: root.alertTint
-              bordered: true
-              horizontalPadding: Style.space(8)
-              verticalPadding: Style.space(3)
-              onClicked: {
-                if (root.fg) root.fg.snoozeRule(root.alertInfo.ruleId, 5)
-              }
-            }
+          Button {
+            id: snoozeButton
+            anchors.right: parent.right
+            anchors.rightMargin: Style.space(6)
+            anchors.verticalCenter: parent.verticalCenter
+            text: strings.t("alert.snooze5")
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            foreground: root.foreground
+            bordered: true
+            hasCursor: root.cursorOn("snooze")
+            onHovered: function(on) { if (on) root.pointAt("snooze") }
+            onClicked: root.snooze()
           }
         }
 
-        // ---------- 3. Today Summary Card ----------
-        Rectangle {
+        // Focus and leisure time so far today
+        Column {
+          visible: root.trackedFocusSec > 0
           width: parent.width
-          implicitHeight: summaryCol.implicitHeight + root.cardPad * 2
-          height: implicitHeight
-          radius: root.cardRadius
-          color: root.cardFill
-          border.width: 1
-          border.color: root.cardBorder
+          spacing: Style.space(6)
 
-          Column {
-            id: summaryCol
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.margins: root.cardPad
-            spacing: Style.space(9)
+          Item {
+            id: balance
+            readonly property real gap: root.workSec > 0 && root.playSec > 0 ? Style.space(2) : 0
+            readonly property real barRadius: Style.cornerRadius > 0 ? height / 2 : 0
+            width: parent.width
+            height: Style.space(6)
 
-            // Big Productivity % (left) + Play Bank remaining (right)
-            RowLayout {
-              width: parent.width
-              spacing: Style.space(8)
-
-              ColumnLayout {
-                Layout.fillWidth: true
-                spacing: Style.space(1)
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: root.trackedFocusSec > 0
-                    ? Commons.I18n.formatNumber(root.workSharePct) + "%"
-                    : "—"
-                  color: root.trackedFocusSec > 0 ? root.workAccent : root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.title
-                  font.bold: true
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: strings.t("summary.productive")
-                  color: root.mutedText
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                }
-              }
-
-              ColumnLayout {
-                Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
-                spacing: Style.space(1)
-
-                Text {
-                  Layout.alignment: Qt.AlignRight
-                  textFormat: Text.PlainText
-                  text: root.playBankEnabled
-                    ? Shared.formatDuration(root.playBankRemSec)
-                    : strings.t("summary.playBankOff")
-                  color: root.playBankTint
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.title
-                  font.bold: true
-                }
-
-                Text {
-                  Layout.alignment: Qt.AlignRight
-                  textFormat: Text.PlainText
-                  text: strings.t("summary.playBank")
-                  color: root.mutedText
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                }
-              }
-            }
-
-            // Rounded dual-color Productivity vs Play bar
             Rectangle {
-              id: balanceTrack
-              width: parent.width
-              height: Style.space(7)
-              radius: height / 2
-              color: Util.alpha(root.foreground, 0.08)
-              clip: true
-
-              Rectangle {
-                id: workBar
-                anchors.left: parent.left
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                width: root.trackedFocusSec > 0 ? parent.width * root.workRatio : 0
-                radius: parent.radius
-                color: root.workAccent
-
-                Behavior on width {
-                  NumberAnimation {
-                    duration: Style.duration(180)
-                    easing.type: Easing.OutCubic
-                  }
-                }
-              }
-
-              Rectangle {
-                id: playBar
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                width: root.trackedFocusSec > 0 ? parent.width * root.playRatio : 0
-                radius: parent.radius
-                color: root.playAccent
-
-                Behavior on width {
-                  NumberAnimation {
-                    duration: Style.duration(180)
-                    easing.type: Easing.OutCubic
-                  }
-                }
-              }
+              id: workBar
+              anchors.left: parent.left
+              height: parent.height
+              width: Math.round((balance.width - balance.gap) * root.workRatio)
+              radius: balance.barRadius
+              color: root.workTint
+              Behavior on width { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
             }
+            Rectangle {
+              anchors.left: workBar.right
+              anchors.leftMargin: balance.gap
+              anchors.right: parent.right
+              height: parent.height
+              radius: balance.barRadius
+              color: root.playTint
+            }
+          }
 
-            // Compact bottom totals
-            RowLayout {
-              width: parent.width
-              spacing: Style.space(8)
+          Item {
+            width: parent.width
+            implicitHeight: workTotal.implicitHeight
 
-              Row {
-                spacing: Style.space(5)
-
-                Rectangle {
-                  anchors.verticalCenter: parent.verticalCenter
-                  width: Style.space(6)
-                  height: Style.space(6)
-                  radius: width / 2
-                  color: root.workAccent
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: strings.t("summary.workTotal").arg(Shared.formatDuration(root.workSec))
-                  color: root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                }
-              }
-
-              Item { Layout.fillWidth: true }
-
-              Row {
-                spacing: Style.space(5)
-
-                Rectangle {
-                  anchors.verticalCenter: parent.verticalCenter
-                  width: Style.space(6)
-                  height: Style.space(6)
-                  radius: width / 2
-                  color: root.playAccent
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: strings.t("summary.playTotal").arg(Shared.formatDuration(root.playSec))
-                  color: root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                }
-              }
+            Label {
+              id: workTotal
+              anchors.left: parent.left
+              text: strings.t("summary.workTotal").arg(Shared.formatDuration(root.workSec))
+              color: root.workTint
+              font.pixelSize: Style.font.bodySmall
+            }
+            Label {
+              anchors.right: parent.right
+              text: strings.t("summary.playTotal").arg(Shared.formatDuration(root.playSec))
+              color: root.playTint
+              font.pixelSize: Style.font.bodySmall
             }
           }
         }
 
-        // ---------- 4. Now Focusing Card ----------
-        Rectangle {
+        PanelSeparator { width: parent.width; foreground: root.foreground }
+
+        // The window in front, and how its time counts
+        Column {
           width: parent.width
-          implicitHeight: focusCol.implicitHeight + root.cardPad * 2
-          height: implicitHeight
-          radius: root.cardRadius
-          color: root.cardFill
-          border.width: 1
-          border.color: root.cardBorder
+          spacing: Style.space(8)
 
           Column {
-            id: focusCol
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.margins: root.cardPad
-            spacing: Style.space(8)
+            width: parent.width
+            spacing: Style.space(2)
 
-            // Active app + category pill
-            RowLayout {
+            Item {
               width: parent.width
-              spacing: Style.space(8)
+              implicitHeight: appLabel.implicitHeight
 
-              Text {
-                Layout.fillWidth: true
-                textFormat: Text.PlainText
-                elide: Text.ElideRight
-                text: {
-                  if (!root.daemonReady) return strings.t("panel.offline")
-                  if (root.isAfk) return strings.t("panel.afk")
-                  return root.activeAppName || strings.t("panel.noActiveWindow")
-                }
-                color: root.hasActiveApp ? root.foreground : root.dim
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.body
+              Label {
+                id: appLabel
+                anchors.left: parent.left
+                anchors.right: groupText.visible ? groupText.left : parent.right
+                anchors.rightMargin: groupText.visible ? Style.space(8) : 0
                 font.bold: true
+                color: root.hasActiveApp ? root.foreground : root.dim
+                text: root.isAfk
+                  ? strings.t("panel.afk")
+                  : (root.activeAppLabel || strings.t("panel.noActiveWindow"))
               }
-
-              Rectangle {
-                visible: root.hasActiveApp && root.activeCategory !== ""
-                readonly property color pillTint: root.groupTint(root.activeGroup)
-                implicitWidth: catLabel.implicitWidth + Style.space(12)
-                implicitHeight: catLabel.implicitHeight + Style.space(6)
-                radius: root.pillRadius
-                color: Util.alpha(pillTint, 0.14)
-                border.width: 1
-                border.color: Util.alpha(pillTint, 0.32)
-
-                Text {
-                  id: catLabel
-                  anchors.centerIn: parent
-                  textFormat: Text.PlainText
-                  text: root.activeCategory
-                  color: parent.pillTint
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
-                }
+              Label {
+                id: groupText
+                visible: root.hasActiveApp
+                elide: Text.ElideNone
+                anchors.right: parent.right
+                anchors.baseline: appLabel.baseline
+                text: root.groupLabel(root.activeGroup)
+                color: root.groupTint(root.activeGroup)
+                font.pixelSize: Style.font.bodySmall
               }
             }
 
-            // Elided single-line window title
-            Text {
+            Label {
               visible: root.hasActiveApp && root.activeWindowTitle !== ""
               width: parent.width
-              textFormat: Text.PlainText
-              elide: Text.ElideRight
               maximumLineCount: 1
               text: root.activeWindowTitle
-              color: root.mutedText
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
+              color: root.dim
+              font.pixelSize: Style.font.bodySmall
             }
+          }
 
-            // 3-segment override pill (Productivity | Play | Auto)
-            PillToggle {
-              visible: root.hasActiveApp
-              width: parent.width
-              currentKey: root.activeOverride === "productivity" ? "work" : root.activeOverride
-              itemHeight: Style.space(24)
-              itemFontSize: Style.font.caption
-              items: [
-                { key: "work", label: strings.t("override.work"), tint: root.workAccent },
-                { key: "play", label: strings.t("override.play"), tint: root.playAccent },
-                { key: "auto", label: strings.t("override.auto"), tint: root.foreground }
-              ]
-              onChosen: function(key) {
-                if (root.fg) root.fg.setOverride(key)
-              }
-            }
+          Row {
+            id: groupRow
+            visible: root.hasActiveApp
+            width: parent.width
+            spacing: Style.space(6)
 
-            // Study Session active row
-            Rectangle {
-              visible: root.hasActiveApp && root.hasStudySession
-              width: parent.width
-              implicitHeight: studyActiveRow.implicitHeight + Style.space(10)
-              height: visible ? implicitHeight : 0
-              radius: root.pillRadius
-              color: Util.alpha(root.workAccent, 0.12)
-              border.width: 1
-              border.color: Util.alpha(root.workAccent, 0.35)
+            Repeater {
+              model: root.groupKeys
 
-              RowLayout {
-                id: studyActiveRow
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.leftMargin: Style.space(9)
-                anchors.rightMargin: Style.space(6)
-                spacing: Style.space(6)
-
-                Text {
-                  Layout.fillWidth: true
-                  textFormat: Text.PlainText
-                  elide: Text.ElideRight
-                  text: strings.t("study.active").arg(Shared.formatDuration(root.studyRemainingSec))
-                  color: root.workAccent
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
+              Button {
+                required property string modelData
+                required property int index
+                width: (groupRow.width - groupRow.spacing * 2) / 3
+                text: strings.t("override." + modelData)
+                fontFamily: root.fontFamily
+                fontSize: Style.font.bodySmall
+                foreground: root.foreground
+                bordered: true
+                selected: root.chosenGroup === modelData
+                hasCursor: root.cursorOn("group") && root.groupCursor === index
+                onHovered: function(on) {
+                  if (!on) return
+                  root.groupCursor = index
+                  root.pointAt("group")
                 }
-
-                Button {
-                  text: strings.t("study.end")
-                  fontSize: Style.font.caption
-                  foreground: root.workAccent
-                  bordered: true
-                  horizontalPadding: Style.space(8)
-                  verticalPadding: Style.space(2)
-                  onClicked: {
-                    if (root.fg) root.fg.setAppOverride(root.activeAppName, "auto", 0)
-                  }
-                }
-              }
-            }
-
-            // Start 1h Study Session button
-            Rectangle {
-              visible: root.hasActiveApp && !root.hasStudySession
-              width: parent.width
-              height: visible ? Style.space(28) : 0
-              radius: root.pillRadius
-              color: studyBtnMouse.pressed
-                ? Util.alpha(root.workAccent, 0.22)
-                : (studyBtnMouse.containsMouse
-                    ? Util.alpha(root.workAccent, 0.13)
-                    : root.subtleFill)
-              border.width: 1
-              border.color: studyBtnMouse.containsMouse
-                ? Util.alpha(root.workAccent, 0.38)
-                : root.subtleBorder
-
-              Behavior on color {
-                ColorAnimation { duration: Style.duration(150) }
-              }
-
-              Text {
-                anchors.centerIn: parent
-                textFormat: Text.PlainText
-                text: strings.t("study.start")
-                color: studyBtnMouse.containsMouse ? root.workAccent : root.dim
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-
-                Behavior on color {
-                  ColorAnimation { duration: Style.duration(150) }
-                }
-              }
-
-              MouseArea {
-                id: studyBtnMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: {
-                  if (root.fg) root.fg.setAppOverride(root.activeAppName, "productivity", 60)
-                }
+                onClicked: root.chooseGroup(modelData)
               }
             }
           }
         }
 
-        // ---------- 5. Minimal Footer Bar ----------
         PanelSeparator {
+          visible: root.daemonReady
           width: parent.width
           foreground: root.foreground
         }
 
-        RowLayout {
+        Column {
+          visible: root.daemonReady
           width: parent.width
-          spacing: Style.space(8)
+          spacing: Style.space(2)
 
-          PillToggle {
-            compact: true
-            currentKey: root.enforcementMode
-            itemHeight: Style.space(22)
-            itemFontSize: Style.font.caption
-            items: [
-              { key: "enforce", label: strings.t("panel.mode.enforce"), tint: root.accent },
-              { key: "remind", label: strings.t("panel.mode.remind"), tint: root.warningColor }
-            ]
-            onChosen: function(key) {
-              if (root.fg) root.fg.setEnforcement(key)
-            }
+          SwitchRow {
+            visible: root.hasActiveApp
+            target: "study"
+            title: strings.t("study.title")
+            hint: root.hasStudySession
+              ? strings.t("study.on").arg(Shared.formatDuration(root.studyRemainingSec))
+              : strings.t("study.off")
+            checked: root.hasStudySession
+            onToggled: root.toggleStudy()
           }
 
-          Item { Layout.fillWidth: true }
-
-          Item {
-            implicitWidth: analyticsLink.implicitWidth + Style.space(4)
-            implicitHeight: analyticsLink.implicitHeight + Style.space(6)
-
-            Text {
-              id: analyticsLink
-              anchors.centerIn: parent
-              textFormat: Text.PlainText
-              text: strings.t("footer.analytics").arg(Commons.I18n.rightToLeft ? "←" : "→")
-              color: analyticsMouse.containsMouse ? root.accent : root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: analyticsMouse.containsMouse
-
-              Behavior on color {
-                ColorAnimation { duration: Style.duration(150) }
-              }
-            }
-
-            MouseArea {
-              id: analyticsMouse
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.launchDashboard()
-            }
+          SwitchRow {
+            visible: root.daemonReady
+            target: "enforce"
+            title: strings.t("limits.title")
+            hint: root.enforcementMode === "remind" ? strings.t("limits.off") : strings.t("limits.on")
+            checked: root.enforcementMode !== "remind"
+            onToggled: root.toggleEnforcement()
           }
         }
       }

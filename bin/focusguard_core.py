@@ -4,7 +4,7 @@ Pure Python 3 standard library implementation providing:
 - Configuration loading/saving with automatic default bootstrap
 - SQLite (WAL) activity span storage, merging, querying, and exports
 - Regex-based ActivityWatch-style window classifier
-- Play Bank calculation (ratio and fixed modes)
+- Leisure Bank calculation (ratio and fixed modes)
 - Schedule evaluation (including overnight windows)
 - Limit evaluation with exact next-wakeup computation for zero-polling sleep
 """
@@ -31,7 +31,10 @@ EXPORTS_DIR = DATA_DIR / "exports"
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "default-config.json"
 
 VALID_GROUPS = ("work", "play", "neutral")
-GROUP_ALIASES = {"productivity": "work"}
+GROUP_ALIASES = {"focus": "work", "productivity": "work", "leisure": "play"}
+
+# Category prefixes used before 1.3.0, and what they are called now.
+LEGACY_CATEGORY_PREFIXES = (("Productivity > ", "Focus > "), ("Play > ", "Leisure > "))
 VALID_ENFORCEMENT_MODES = ("enforce", "remind")
 VALID_RULE_MODES = ("remind", "timer", "block")
 VALID_MATCH_TYPES = ("app", "title", "category")
@@ -39,14 +42,27 @@ VALID_ACTIONS = ("notify", "close")
 PRIVATE_WINDOW_TITLE = "Private Window"
 
 _PRIVATE_WINDOW_RE = re.compile(
-    r"(?i)(\(incognito\)|(?:[-—–]\s*)incognito\b|\bprivate browsing\b|\binprivate\b|\bprivate window\b|\btor browser\b)"
+    r"(?i)(\(incognito\)|(?:[-—–]\s*)incognito\b|\bprivate browsing\b|\binprivate\b|\bprivate window\b|\btor browser\b"
+    r"|\bbrave \(private\b)"
 )
+
+
+_PRIVATE_CAPABLE_APP_RE = re.compile(r"(?i)brave|chrom|edge|vivaldi|opera|firefox|librewolf|zen|mullvad|^browser$")
+_NEW_PRIVATE_TAB_RE = re.compile(r"(?i)^new (?:private|incognito|inprivate) (?:tab|window)"
+    r"(?:\s+[-—–]\s+(?:brave|google chrome|chromium|vivaldi|opera|microsoft\W*edge|mozilla firefox|mullvad browser)[^-—–]*)?\s*$"
+)
+
+
+def opens_private_window(app: str, title: str) -> bool:
+    """Return True for a new-tab title that only a private browser window shows."""
+    return bool(_PRIVATE_CAPABLE_APP_RE.search(app or "") and _NEW_PRIVATE_TAB_RE.search(title or ""))
 
 
 def is_private_window(app: str, title: str) -> bool:
     """Return True if the window appears to be a private/incognito browser window."""
     return bool(
-        _PRIVATE_WINDOW_RE.search(title or "")
+        opens_private_window(app, title)
+        or _PRIVATE_WINDOW_RE.search(title or "")
         or _PRIVATE_WINDOW_RE.search(app or "")
     )
 
@@ -101,6 +117,47 @@ def load_default_config(default_config_path: Optional[Path] = None) -> Dict[str,
         return json.load(fh)
 
 
+def rename_legacy_categories(config: Dict[str, Any]) -> bool:
+    """Rename pre-1.3.0 category names, and the rules that match them, in place."""
+    categories = config.get("categories")
+    limits = config.get("limits")
+    changed = False
+    for entry in categories if isinstance(categories, list) else []:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        for old, new in LEGACY_CATEGORY_PREFIXES:
+            if isinstance(name, str) and name.startswith(old):
+                entry["name"] = new + name[len(old):]
+                changed = True
+    # Rules follow the rename once. Afterwards the old words can only mean a
+    # category the user named that way, so rules are left alone.
+    migrating = changed
+    if not migrating and isinstance(categories, list):
+        return False
+    for rule in limits if isinstance(limits, list) else []:
+        if not isinstance(rule, dict) or rule.get("matchType", "category") != "category":
+            continue
+        pattern = rule.get("pattern")
+        if not isinstance(pattern, str):
+            continue
+        renamed = pattern
+        for old, new in LEGACY_CATEGORY_PREFIXES:
+            if renamed.startswith("^" + old):
+                renamed = "^" + new + renamed[len(old) + 1:]
+            if migrating:
+                # Keep the old word too: it may name a category that was not renamed.
+                word, new_word = old.split(" ")[0], new.split(" ")[0]
+                renamed = re.sub(
+                    r"(?:(?<!\w)|(?<=\\b)|(?<=\\A))" + word + r"(?!\w)",
+                    lambda _m, text=f"(?:{new_word}|{word})": text,
+                    renamed,
+                    flags=re.IGNORECASE,
+                )
+        if renamed != pattern:
+            rule["pattern"] = renamed
+            changed = True
+    return changed
+
+
 def ensure_config(
     config_path: Optional[Path] = None,
     default_config_path: Optional[Path] = None,
@@ -122,9 +179,18 @@ def ensure_config(
     except (OSError, json.JSONDecodeError):
         user_cfg = {}
 
+    if rename_legacy_categories(user_cfg):
+        try:
+            save_config(user_cfg, cfg_path)
+        except OSError:
+            pass  # Read-only config: the new names still apply in memory.
+
     merged = dict(defaults)
-    merged.setdefault("minDwellSeconds", 4)
+    merged.setdefault("minDwellSeconds", 3)
     merged.update(user_cfg)
+    for key in ("categories", "limits"):
+        if not isinstance(merged.get(key), list):
+            merged[key] = defaults.get(key) or []
     if isinstance(defaults.get("playBank"), dict):
         pb = dict(defaults["playBank"])
         if isinstance(user_cfg.get("playBank"), dict):
@@ -244,16 +310,16 @@ def ai_category_for_group(group: str) -> str:
     """Return canonical AI Learned category name for a normalized group."""
     norm = normalize_group(group) or "neutral"
     if norm == "work":
-        return "Productivity > AI Learned"
+        return "Focus > AI Learned"
     if norm == "play":
-        return "Play > AI Learned"
+        return "Leisure > AI Learned"
     return "Neutral > AI Learned"
 
 
 _BROWSER_APP_RE = re.compile(
     r"(?i)(firefox|brave|chromium|chrome|zen|vivaldi|librewolf|edge|helium|epiphany|qutebrowser|waterfox|opera)"
 )
-_AMBIGUOUS_CATEGORIES = frozenset({"Play > Video", "Play > Social", "Uncategorized"})
+_AMBIGUOUS_CATEGORIES = frozenset({"Leisure > Video", "Leisure > Social", "Uncategorized"})
 
 
 class Classifier:
@@ -320,8 +386,8 @@ class Classifier:
 
         if keyword_matched:
             if norm_override is not None:
-                return "Productivity > Study & Research", norm_override, "override", None, 0.0
-            return "Productivity > Study & Research", "work", "keyword", None, 0.0
+                return "Focus > Study & Research", norm_override, "override", None, 0.0
+            return "Focus > Study & Research", "work", "keyword", None, 0.0
 
         first_any: Optional[Tuple[str, str]] = None
         first_non_ambig: Optional[Tuple[str, str]] = None
@@ -386,7 +452,7 @@ class Classifier:
             if ml_group is not None and ml_conf >= threshold:
                 return ai_category_for_group(ml_group), ml_group, "ml", ml_group, ml_conf
 
-        # (5) Ambiguous regex categories (e.g. Play > Video, Play > Social)
+        # (5) Ambiguous regex categories (e.g. Leisure > Video, Leisure > Social)
         if first_ambig is not None:
             return first_ambig[0], first_ambig[1], "rule", ml_group, ml_conf
 
@@ -416,7 +482,7 @@ class Classifier:
 
 
 class PlayBank:
-    """Computes daily Play Bank allowance in ratio or fixed mode."""
+    """Computes daily Leisure Bank allowance in ratio or fixed mode."""
 
     @staticmethod
     def compute(work_sec: float, play_sec: float, config: Dict[str, Any]) -> Dict[str, Any]:
@@ -668,6 +734,13 @@ class ActivityStore:
             CREATE INDEX IF NOT EXISTS idx_spans_end ON spans(end_ts);
             """
         )
+        if self._conn.execute("PRAGMA user_version;").fetchone()[0] < 1:
+            for old, new in LEGACY_CATEGORY_PREFIXES:
+                self._conn.execute(
+                    "UPDATE spans SET category = ? || substr(category, ?) WHERE substr(category, 1, ?) = ?",
+                    (new, len(old) + 1, len(old), old),
+                )
+            self._conn.execute("PRAGMA user_version = 1;")
         self._conn.commit()
 
     @property

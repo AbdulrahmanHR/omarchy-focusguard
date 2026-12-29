@@ -31,9 +31,9 @@ from focusguard_ml import PersonalClassifier  # noqa: E402
 def _display_group(group: str) -> str:
     norm = normalize_group(group) or group
     if norm == "work":
-        return "Productivity"
+        return "Focus"
     if norm == "play":
-        return "Play"
+        return "Leisure"
     if norm == "neutral":
         return "Neutral"
     return str(group)
@@ -86,13 +86,13 @@ def cmd_stats(args: argparse.Namespace) -> int:
         return 0
 
     print(f"FocusGuard Stats ({args.range})")
-    print(f"  Productivity: {_fmt_duration(summary['workSec'])}")
-    print(f"  Play:         {_fmt_duration(summary['playSec'])}")
+    print(f"  Focus:        {_fmt_duration(summary['workSec'])}")
+    print(f"  Leisure:      {_fmt_duration(summary['playSec'])}")
     print(f"  Neutral:      {_fmt_duration(summary['neutralSec'])}")
     print(f"  AFK:          {_fmt_duration(summary['afkSec'])}")
     if pb["enabled"]:
         print(
-            f"  Play Bank (today): {_fmt_duration(int(round(pb['remaining_sec'])))} left "
+            f"  Leisure Bank (today): {_fmt_duration(int(round(pb['remaining_sec'])))} left "
             f"/ {_fmt_duration(int(round(pb['earned_sec'])))} earned"
         )
     if categories:
@@ -136,7 +136,7 @@ def cmd_rules_list(_args: argparse.Namespace) -> int:
         state = "ON " if rule.get("enabled") else "OFF"
         mode = rule.get("mode", "remind")
         mins = rule.get("dailyMinutes", 0)
-        pb = " +PlayBank" if rule.get("usePlayBank") else ""
+        pb = " +LeisureBank" if rule.get("usePlayBank") else ""
         sched = ""
         if rule.get("schedule"):
             sc = rule["schedule"]
@@ -198,13 +198,13 @@ def cmd_ml_stats(args: argparse.Namespace) -> int:
     print(f"  Min examples:   {int(ml_cfg.get('minExamples', 6))}")
     print(f"  Total examples: {st['totalExamples']} (user: {st['userExamples']})")
     cc = st["classCounts"]
-    print(f"  Classes:        Productivity={cc['work']}  Play={cc['play']}  Neutral={cc['neutral']}")
+    print(f"  Classes:        Focus={cc['work']}  Leisure={cc['play']}  Neutral={cc['neutral']}")
     if st["topTokens"]["work"]:
         toks = ", ".join(f"{t['token']} ({t['weight']})" for t in st["topTokens"]["work"][:8])
-        print(f"  Top Work:       {toks}")
+        print(f"  Top Focus:      {toks}")
     if st["topTokens"]["play"]:
         toks = ", ".join(f"{t['token']} ({t['weight']})" for t in st["topTokens"]["play"][:8])
-        print(f"  Top Play:       {toks}")
+        print(f"  Top Leisure:    {toks}")
     return 0
 
 
@@ -299,9 +299,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_match.add_argument("title", help="Window title")
     p_match.add_argument(
         "--override",
-        choices=["productivity", "work", "play", "neutral"],
+        choices=["focus", "leisure", "neutral", "productivity", "work", "play"],
         default=None,
-        help="Optional group override ('productivity' is an alias for 'work')",
+        help="Optional group override (focus, leisure or neutral)",
     )
     p_match.set_defaults(func=cmd_test_match)
 
@@ -323,7 +323,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ml_teach.add_argument("title", help="Window title")
     p_ml_teach.add_argument(
         "group",
-        choices=["productivity", "work", "play", "neutral"],
+        choices=["focus", "leisure", "neutral", "productivity", "work", "play"],
         help="Target group",
     )
     p_ml_teach.set_defaults(func=cmd_ml_teach)

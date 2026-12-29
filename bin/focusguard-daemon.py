@@ -41,11 +41,16 @@ from focusguard_core import (  # noqa: E402
     local_day_bounds,
     normalize_group,
     range_bounds,
+    opens_private_window,
     redact_title_if_private,
     rule_matches,
     save_config,
 )
 from focusguard_ml import PersonalClassifier  # noqa: E402
+
+
+# How often the totals are re-sent while focus or leisure time is running.
+STATUS_REFRESH_SECONDS = 60.0
 
 
 def _emit(payload: Dict[str, Any]) -> None:
@@ -89,6 +94,27 @@ def _query_active_window() -> Tuple[str, str, str, Optional[int]]:
         return app, title, addr, pid
     except (OSError, ValueError, subprocess.SubprocessError):
         return "", "", "", None
+
+
+def _bare_address(address: Optional[str]) -> str:
+    """hyprctl prints window addresses with a 0x prefix; socket2 events do not."""
+    return str(address or "").strip().lower().removeprefix("0x")
+
+
+def _query_initial_title(address: str) -> Optional[str]:
+    """Return the title a window opened with, or None if it cannot be found."""
+    if not shutil.which("hyprctl"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=2.0, check=False
+        )
+        for client in json.loads(proc.stdout or "[]"):
+            if _bare_address(client.get("address")) == _bare_address(address):
+                return str(client.get("initialTitle") or "")
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def _send_notification(title: str, body: str, urgency: str = "normal") -> None:
@@ -163,6 +189,10 @@ class FocusGuardDaemon:
         self.active_override: Optional[str] = None
         self.overrides_by_key: Dict[str, str] = {}
         self.app_overrides: Dict[str, Tuple[str, float]] = {}
+        self.last_status_ts = 0.0
+        # Window address -> whether it is a private browser window. Chromium
+        # browsers only say so in the first title, so it is remembered.
+        self.private_windows: Dict[str, bool] = {}
         self.pending_window: Optional[Dict[str, Any]] = None
         self._latest_address = ""
 
@@ -192,9 +222,9 @@ class FocusGuardDaemon:
     @staticmethod
     def _app_override_category(group: str) -> str:
         if group == "work":
-            return "Productivity > Study Session"
+            return "Focus > Study Session"
         if group == "play":
-            return "Play > Manual Session"
+            return "Leisure > Manual Session"
         return "Neutral > Manual Session"
 
     def _prune_app_overrides(self, now_ts: Optional[float] = None) -> list[str]:
@@ -425,8 +455,16 @@ class FocusGuardDaemon:
             next_wakeup = app_ovr_wakeup if next_wakeup is None else min(next_wakeup, app_ovr_wakeup)
         return next_wakeup
 
+    def _next_status_wakeup(self, now_ts: float) -> Optional[float]:
+        """Seconds until the bar's minutes go stale, or None while they cannot change."""
+        if self.is_afk or self.active_group not in ("work", "play"):
+            return None
+        wait = self.last_status_ts + STATUS_REFRESH_SECONDS - now_ts
+        return min(STATUS_REFRESH_SECONDS, max(0.0, wait))
+
     def _emit_status(self, now_ts: Optional[float] = None) -> None:
         now = now_ts if now_ts is not None else time.time()
+        self.last_status_ts = now
         today_payload, _ = self._today_summary_with_live(now)
         app_ovr = self._active_app_override(self.active_app, now)
         if app_ovr is not None:
@@ -556,9 +594,46 @@ class FocusGuardDaemon:
 
     def _min_dwell_seconds(self) -> float:
         try:
-            return max(0.0, float(self.config.get("minDwellSeconds", 4.0)))
+            return max(0.0, float(self.config.get("minDwellSeconds", 3.0)))
         except (TypeError, ValueError):
-            return 4.0
+            return 3.0
+
+    def _note_window(self, app: str, title: str, address: Optional[str]) -> bool:
+        """Remember whether this window opened as a private one, and return it."""
+        addr = _bare_address(address)
+        if opens_private_window(app, title):
+            if addr:
+                self.private_windows[addr] = True
+            return True
+        if not addr:
+            return False
+        if addr not in self.private_windows:
+            initial = _query_initial_title(addr)
+            if initial is None:
+                return False  # Not known yet; ask again on the next event.
+            # Judged by the title alone: right after a switch the app can still
+            # be the previous window's.
+            self.private_windows[addr] = opens_private_window("browser", initial)
+        return self.private_windows[addr]
+
+    def _redact(self, app: str, title: str, address: Optional[str]) -> str:
+        if self._note_window(app, title, address):
+            title_to_check = PRIVATE_WINDOW_TITLE
+        else:
+            title_to_check = title
+        redacted, was_redacted = redact_title_if_private(app, title_to_check, self.config)
+        return redacted if was_redacted else title
+
+    def _redact_current(self) -> None:
+        """Apply a changed privacy setting to the windows already being tracked."""
+        self.active_title = self._redact(self.active_app, self.active_title, self.active_address)
+        # A pending window gets its own address, and this check, from activewindowv2.
+        if self.pending_window is not None and self.pending_window.get("addressKnown"):
+            self.pending_window["title"] = self._redact(
+                str(self.pending_window["app"]),
+                str(self.pending_window["title"]),
+                self.pending_window.get("address"),
+            )
 
     def _schedule_window_switch(
         self,
@@ -579,18 +654,21 @@ class FocusGuardDaemon:
             self._flush_span(now)
             self.active_app = app
             self.active_title = title
-            if addr is not None:
-                self.active_address = addr
+            self.active_address = addr if addr is not None else ""
             self.active_pid = pid
             self._refresh_classification(now)
             return True
 
+        previous = self.pending_window
+        same_window = previous is not None and addr is not None and previous.get("address") == addr
         self.pending_window = {
+            "firstSeenAt": previous["firstSeenAt"] if same_window else now,
             "app": app,
             "title": title,
             "address": addr if addr is not None else self._latest_address,
             "pid": pid,
             "seenAt": now,
+            "addressKnown": bool(same_window and previous.get("addressKnown")),
         }
         return False
 
@@ -601,7 +679,13 @@ class FocusGuardDaemon:
         min_dwell = self._min_dwell_seconds()
         seen_at = float(self.pending_window["seenAt"])
         if now - seen_at < min_dwell:
-            return False
+            # A title that never settles (a spinner) must not keep a window
+            # the user has clearly switched to from counting.
+            first_seen = float(self.pending_window.get("firstSeenAt", seen_at))
+            switched = self.pending_window.get("address") != self.active_address
+            if not switched or now - first_seen < min_dwell * 3:
+                return False
+            seen_at = first_seen
 
         pending = self.pending_window
         self.pending_window = None
@@ -628,26 +712,55 @@ class FocusGuardDaemon:
             else:
                 app, title = payload, ""
             title, _ = redact_title_if_private(app, title, self.config)
-            return self._schedule_window_switch(app, title, self._latest_address or None, None, now)
+            # Which window this is arrives next, in activewindowv2; hold the
+            # update until then so a private title is never sent out.
+            changed = self._schedule_window_switch(app, title, None, None, now)
+            return changed and self._min_dwell_seconds() > 0.0
         elif event == "activewindowv2":
             addr = payload.strip()
             self._latest_address = addr
-            if self._min_dwell_seconds() <= 0.0:
-                if addr != self.active_address:
+            # The plain activewindow event carries no address, so this is the
+            # first point where the title can be tied to its window.
+            if self.pending_window is not None:
+                self.pending_window["addressKnown"] = True
+                pending_app = str(self.pending_window["app"])
+                title = self._redact(pending_app, str(self.pending_window["title"]), addr)
+                if title == PRIVATE_WINDOW_TITLE:
+                    self.pending_window.update(title=title, address=addr)
+                    if pending_app == self.active_app and title == self.active_title:
+                        self.pending_window = None
+            elif self._min_dwell_seconds() <= 0.0:
+                title = self._redact(self.active_app, self.active_title, addr)
+                if title != self.active_title:
+                    self.active_title = title
                     self.active_address = addr
                     self.active_pid = None
                     self._refresh_classification(now)
                     return True
-            elif self.pending_window is not None and addr != self.active_address:
-                self.pending_window["address"] = addr
-                self.pending_window["pid"] = None
+            if self._min_dwell_seconds() <= 0.0:
+                if addr != self.active_address or not addr:
+                    self.active_address = addr
+                    self.active_pid = None
+                    self._refresh_classification(now)
+                    return True
+            elif self.pending_window is None and addr != self.active_address:
+                # Another window of the same app with the same title.
+                title = self._redact(self.active_app, self.active_title, addr)
+                if title != self.active_title:
+                    return self._schedule_window_switch(self.active_app, title, addr, None, now)
+                self.active_address = addr
+                self.active_pid = None
+            elif self.pending_window is not None:
+                if addr != self.pending_window.get("address"):
+                    self.pending_window["address"] = addr
+                    self.pending_window["pid"] = None
         elif event == "windowtitlev2":
             if "," in payload:
                 addr, title = payload.split(",", 1)
                 addr = addr.strip()
                 if self.pending_window is not None and addr == self.pending_window.get("address"):
                     pending_app = str(self.pending_window["app"])
-                    title, _ = redact_title_if_private(pending_app, title, self.config)
+                    title = self._redact(pending_app, title, addr)
                     return self._schedule_window_switch(
                         pending_app,
                         title,
@@ -656,7 +769,9 @@ class FocusGuardDaemon:
                         now,
                     )
                 if addr == self.active_address:
-                    title, _ = redact_title_if_private(self.active_app, title, self.config)
+                    title = self._redact(self.active_app, title, addr)
+                    if self.pending_window is not None and self.pending_window.get("addressKnown"):
+                        return False  # Already left this window; its title no longer matters.
                     if title != self.active_title:
                         return self._schedule_window_switch(
                             self.active_app,
@@ -668,6 +783,7 @@ class FocusGuardDaemon:
         elif event == "closewindow":
             addr = payload.strip()
             self.overrides_by_key.pop(f"addr:{addr}", None)
+            self.private_windows.pop(_bare_address(addr), None)
             if self.pending_window is not None and self.pending_window.get("address") == addr:
                 self.pending_window = None
             if addr == self.active_address:
@@ -942,6 +1058,7 @@ class FocusGuardDaemon:
                 self.config.get("categories", []),
                 self.config.get("studyKeywords", []),
             )
+            self._redact_current()
             self._refresh_classification(now)
             self._evaluate_limits(now)
             self._emit_status(now)
@@ -999,7 +1116,8 @@ class FocusGuardDaemon:
 
         # Initial window state
         init_app, init_title, self.active_address, self.active_pid = _query_active_window()
-        init_title, _ = redact_title_if_private(init_app, init_title, self.config)
+        self.active_address = _bare_address(self.active_address)
+        init_title = self._redact(init_app, init_title, self.active_address)
         self.active_app = init_app
         self.active_title = init_title
         self._latest_address = self.active_address
@@ -1014,6 +1132,10 @@ class FocusGuardDaemon:
             while self.running:
                 now = time.time()
                 timeout: Optional[float] = next_wakeup
+
+                status_wait = self._next_status_wakeup(now)
+                if status_wait is not None:
+                    timeout = status_wait if timeout is None else min(timeout, status_wait)
 
                 if self.pending_window is not None:
                     min_dwell = self._min_dwell_seconds()

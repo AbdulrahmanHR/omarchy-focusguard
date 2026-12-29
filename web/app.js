@@ -14,7 +14,7 @@
     },
     limits: {
       title: "Limits & Controls",
-      subtitle: "Enforcement mode, Play Bank, study keywords, and limit rules",
+      subtitle: "Enforcement mode, Leisure Bank, study keywords, and limit rules",
     },
     categories: {
       title: "Categories",
@@ -124,8 +124,8 @@
 
   function groupLabel(group) {
     const g = String(group || "neutral").toLowerCase();
-    if (g === "work" || g === "productivity") return "Productivity";
-    if (g === "play") return "Play";
+    if (g === "work" || g === "productivity") return "Focus";
+    if (g === "play") return "Leisure";
     if (g === "afk") return "AFK";
     return "Neutral";
   }
@@ -310,7 +310,7 @@
     } else if (avg > 0) {
       $("kpi-streak-sub").textContent = "Avg session: " + fmtMinutes(avg);
     } else {
-      $("kpi-streak-sub").textContent = "Uninterrupted productivity";
+      $("kpi-streak-sub").textContent = "Uninterrupted focus";
     }
   }
 
@@ -331,12 +331,12 @@
     $("kpi-play").textContent = fmtDuration(playSec);
     $("kpi-play-sub").textContent = "AFK: " + fmtDuration(afkSec);
     $("kpi-pct").textContent = prodPct + "%";
-    $("kpi-pct-sub").textContent = focusTotal > 0 ? fmtDuration(focusTotal) + " Work + Play" : "No tracked focus yet";
+    $("kpi-pct-sub").textContent = focusTotal > 0 ? fmtDuration(focusTotal) + " Focus + Leisure" : "No tracked focus yet";
 
     const pb = data.playBank || {};
     if (pb.enabled === false) {
       $("kpi-playbank").textContent = "Off";
-      $("kpi-playbank-sub").textContent = "Play Bank disabled";
+      $("kpi-playbank-sub").textContent = "Leisure Bank disabled";
     } else {
       $("kpi-playbank").textContent = fmtDuration(pb.remainingSec || 0);
       $("kpi-playbank-sub").textContent = "Earned " + fmtDuration(pb.earnedSec || 0) + " today";
@@ -477,7 +477,7 @@
     const series = Array.isArray(daily) ? daily : [];
     const titleEl = $("trend-title");
     if (titleEl) {
-      titleEl.textContent = "Daily Trend (" + series.length + " Days · Productivity vs Play)";
+      titleEl.textContent = "Daily Trend (" + series.length + " Days · Focus vs Leisure)";
     }
 
     if (series.length === 0) {
@@ -576,8 +576,8 @@
       const pct = totalFocus > 0 ? Math.round((workSec / totalFocus) * 100) : 0;
       g.addEventListener("mouseenter", (evt) => {
         showTooltip(evt, dateText, [
-          "Productivity: " + fmtDuration(workSec) + " (" + pct + "%)",
-          "Play: " + fmtDuration(playSec),
+          "Focus: " + fmtDuration(workSec) + " (" + pct + "%)",
+          "Leisure: " + fmtDuration(playSec),
           "Neutral: " + fmtDuration(d.neutralSec || 0),
         ]);
       });
@@ -813,8 +813,8 @@
 
       cell.addEventListener("mouseenter", (evt) => {
         showTooltip(evt, String(hour).padStart(2, "0") + ":00 – " + String((hour + 1) % 24).padStart(2, "0") + ":00", [
-          "Productivity: " + fmtDuration(workSec) + " (" + (hasData ? pct + "%" : "no data") + ")",
-          "Play: " + fmtDuration(playSec),
+          "Focus: " + fmtDuration(workSec) + " (" + (hasData ? pct + "%" : "no data") + ")",
+          "Leisure: " + fmtDuration(playSec),
         ]);
       });
       cell.addEventListener("mousemove", moveTooltip);
@@ -831,7 +831,7 @@
     if (!triggers || triggers.length === 0) {
       container.appendChild(el("div", {
         className: "empty-state",
-        textContent: "No work → play distraction triggers detected yet.",
+        textContent: "No focus → leisure distraction triggers detected yet.",
       }));
       return;
     }
@@ -878,8 +878,8 @@
     $("ml-threshold-val").textContent = thrPct + "%";
 
     const topTokens = ml.topTokens || {};
-    renderWordChips($("ml-work-words"), topTokens.work || [], "chip-work", "No productivity words learned yet.");
-    renderWordChips($("ml-play-words"), topTokens.play || [], "chip-play", "No play words learned yet.");
+    renderWordChips($("ml-work-words"), topTokens.work || [], "chip-work", "No focus words learned yet.");
+    renderWordChips($("ml-play-words"), topTokens.play || [], "chip-play", "No leisure words learned yet.");
   }
 
   function renderWordChips(container, tokens, extraClass, emptyText) {
@@ -939,8 +939,8 @@
         }
       };
 
-      const btnWork = el("button", { type: "button", className: "btn btn-sm btn-work", textContent: "Productivity" });
-      const btnPlay = el("button", { type: "button", className: "btn btn-sm btn-play", textContent: "Play" });
+      const btnWork = el("button", { type: "button", className: "btn btn-sm btn-work", textContent: "Focus" });
+      const btnPlay = el("button", { type: "button", className: "btn btn-sm btn-play", textContent: "Leisure" });
       const btnNeutral = el("button", { type: "button", className: "btn btn-sm btn-neutral", textContent: "Neutral" });
 
       btnWork.addEventListener("click", () => teach("work", btnWork));
@@ -1020,7 +1020,7 @@
       redactInput.checked = cfg.privacy?.redactPrivateWindows !== false;
     }
 
-    // Play Bank
+    // Leisure Bank
     const pb = cfg.playBank || {};
     $("pb-enabled").checked = pb.enabled !== false;
     $("pb-mode").value = pb.mode === "fixed" ? "fixed" : "ratio";
@@ -1160,7 +1160,7 @@
             el("label", { className: "field" }, [el("span", { textContent: "Daily Mins" }), minsInput]),
             el("label", { className: "field" }, [el("span", { textContent: "Sched Start" }), schedStart]),
             el("label", { className: "field" }, [el("span", { textContent: "Sched End" }), schedEnd]),
-            el("label", { className: "field checkbox-field" }, [usePbCheckbox, el("span", { textContent: "Use Play Bank" })]),
+            el("label", { className: "field checkbox-field" }, [usePbCheckbox, el("span", { textContent: "Use Leisure Bank" })]),
           ]),
         ])
       );
@@ -1423,7 +1423,7 @@
       saveConfigAndReload(next, "Added study keyword: " + kw);
     });
 
-    // Play Bank form + toggle
+    // Leisure Bank form + toggle
     const submitPlayBank = () => {
       if (!state.config) return;
       const next = structuredClone(state.config);
@@ -1435,7 +1435,7 @@
         dailyMaxPlayMinutes: Math.max(0, Number($("pb-max").value) || 0),
         fixedDailyPlayMinutes: Math.max(0, Number($("pb-fixed").value) || 0),
       };
-      saveConfigAndReload(next, "Play Bank settings saved");
+      saveConfigAndReload(next, "Leisure Bank settings saved");
     };
 
     $("pb-enabled").addEventListener("change", submitPlayBank);
