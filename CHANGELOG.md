@@ -5,6 +5,38 @@ All notable changes to FocusGuard (`abdo.focusguard`) will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-29
+
+### Added
+- **Focus sessions:** pick how long to focus and how long to rest, in the popup or with `omarchy-shell focusguard session start`. The countdown only runs while you are not on leisure and not away, and the bar shows what is left. During a session, pages the model is unsure about count as focus.
+- **Reminders:** get up when a session is done, come back when the break is over, a note when you drift to leisure in a session, a nudge after 30 minutes at the PC without focus, and get up after 60 minutes at the PC without a pause. Most have buttons to act on them. Lengths and on/off are in the Dashboard.
+- **What came of them:** the Dashboard shows sessions finished, breaks taken, and which reminders you followed or ignored.
+
+### Changed
+- Time the computer spends asleep is no longer stored as activity.
+- The Dashboard follows your Omarchy theme again, and saving there no longer undoes changes made elsewhere since the page was opened.
+- A limit rule has its own "At the Limit" choice (close the window or only notify), so changing its mode no longer loses it. "Group" rules now work.
+- A `config.json` with a mistake in it is kept as `config.json.broken-<time>` instead of being replaced.
+- The popup's one-hour Study session switch is replaced by focus sessions. `omarchy-shell focusguard study` still works.
+
+## [1.4.0] - 2026-12-29
+
+### Changed
+- **The model now makes the decision.** Title rules are evidence it weighs instead of a verdict that overrides it. App rules (an editor, a game), study keywords, and your own labels still come first.
+- New model: it starts with about 900 built-in focus, leisure, and neutral words in English, Arabic, and Turkish, so it works before you teach it anything, and it no longer treats the browser itself or the time of day as evidence. On 160 titles it had never seen it was right on 88% untaught (the previous one 56%), and on 89% after six one-sided labels (the previous one 46%).
+- In a browser, **Focus** and **Leisure** now label the page in front instead of the whole window, and **Auto** undoes the label.
+- A study session no longer teaches the model anything lasting.
+- The Dashboard's review list puts the most uncertain time first, for every app, and shows why the model guessed what it did.
+
+### Added
+- The popup says how the window was decided ("AI: 93% sure, from ...") and asks when the model is not sure.
+- One label also settles similar windows from the same day.
+- A self-check: how many of your labels the model guesses when each is hidden from it.
+- Limits never close a window on the model's word alone; without a rule or a label behind it, they only remind.
+
+### Fixed
+- With only a few labels, all from the same group, the old model counted nearly every browser page as that group. Unlabelled history is decided again once after updating.
+
 ## [1.3.0] - 2026-12-29
 
 ### Added

@@ -18,6 +18,7 @@ BIN_DIR = PLUGIN_DIR / "bin"
 if str(BIN_DIR) not in sys.path:
     sys.path.insert(0, str(BIN_DIR))
 
+from focusguard_coach import Coach, clean_settings  # noqa: E402
 from focusguard_core import (  # noqa: E402
     PRIVATE_WINDOW_TITLE,
     ActivityStore,
@@ -592,97 +593,418 @@ class TestPersonalClassifier(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def test_extract_features_unicode_bigrams_trigrams_and_period(self) -> None:
-        feats = extract_features("Brave-Browser", "CS301 مراجعة الكيمياء العضوية", hour=9)
-        self.assertIn("app:brave-browser", feats)
-        self.assertIn("cs301", feats)
-        self.assertIn("مراجعة", feats)
-        self.assertIn("الكيمياء", feats)
-        self.assertIn("cs301_مراجعة", feats)
-        self.assertIn("c3:cs3", feats)
-        self.assertIn("period:morning", feats)
+    def judge(self, title: str, app: str = "brave-browser") -> dict:
+        return self.clf.decide(app, title, ml_model=self.model, ml_config=self.cfg["ml"])
 
-    def test_train_predict_override_ambiguous_stats_and_reset(self) -> None:
-        # Below min_examples -> abstains
-        self.model.train_example("brave-browser", "Dr. Ahmed Organic Chemistry - YouTube", "work", hour=10)
-        lbl, conf, probs = self.model.predict("brave-browser", "Dr. Ahmed Organic Chemistry - YouTube", hour=10)
-        self.assertIsNone(lbl)
-        self.assertEqual(conf, 0.0)
-        self.assertEqual(probs, {})
+    def test_features_skip_browser_name_and_fold_arabic(self) -> None:
+        names = [n for n, _ in extract_features("Brave-Browser", "(3) CS301 مراجعة الكيمياء - YouTube - Brave", hour=9)]
+        self.assertIn("cs301", names)
+        self.assertIn("كيمياء", names)
+        self.assertNotIn("youtube", names)
+        self.assertFalse([n for n in names if n.startswith("app:")])
+        self.assertIn("app:onlyoffice", [n for n, _ in extract_features("ONLYOFFICE", "a.docx")])
 
-        # Train 3 more work (including Arabic) and 3 play examples on YouTube
-        work_titles = [
-            "الدكتور أحمد كيمياء عضوية الجزء الثاني - YouTube",
-            "الدكتور أحمد شرح التفاعلات الكيميائية - YouTube",
-            "CS301 Lab Walkthrough with Professor - YouTube",
-        ]
-        play_titles = [
-            "MrBeast Crazy Challenge 100 Hours - YouTube",
-            "Top 10 Funny Pranks Compilation - YouTube",
-            "Streamer Reacts to Memes Live - YouTube",
-        ]
-        for t in work_titles:
-            self.model.train_example("brave-browser", t, "productivity", hour=10, source="user")
-        for t in play_titles:
-            self.model.train_example("brave-browser", t, "play", hour=21, source="user")
+    def test_knows_the_basics_untaught_and_admits_doubt(self) -> None:
+        self.assertEqual(self.judge("Hash Tables Lecture 4 - YouTube - Brave")["group"], "work")
+        self.assertEqual(self.judge("شرح درس الخوارزميات - YouTube - Brave")["group"], "work")
+        self.assertEqual(self.judge("Galatasaray maç özeti - YouTube - Brave")["group"], "play")
+        funny = self.judge("Funny Cats Compilation - YouTube - Brave")
+        # Agreeing with a rule keeps its name, so its limits still apply.
+        self.assertEqual((funny["category"], funny["group"], funny["source"]), ("Leisure > Video", "play", "ml"))
+        self.assertIn("funny", funny["because"])
+        self.assertTrue(self.judge("Zxqv Blorp - Brave")["unsure"])
 
-        # Predict Arabic study YouTube video -> confident work
-        pred_lbl, pred_conf, pred_probs = self.model.predict(
-            "brave-browser", "الدكتور أحمد شرح الكيمياء العضوية - YouTube", hour=10
-        )
-        self.assertEqual(pred_lbl, "work")
-        self.assertGreaterEqual(pred_conf, 0.72)
-        self.assertAlmostEqual(sum(pred_probs.values()), 1.0, places=3)
+    def test_one_sided_labels_do_not_swallow_a_browser(self) -> None:
+        for i in range(6):
+            self.model.train_example("brave-browser", f"Hashing part{i} - YouTube - Brave", "work")
+        self.assertNotEqual(self.judge("Why Did Latin Die - YouTube - Brave")["group"], "work")
+        self.assertEqual(self.judge("Funny Cats Compilation - YouTube - Brave")["group"], "play")
 
-        # Classifier overrides ambiguous Leisure > Video when ML is confident
-        cat, grp, src, ml_grp, ml_conf = self.clf.classify_detailed(
-            "brave-browser",
-            "الدكتور أحمد شرح الكيمياء العضوية - YouTube",
-            ml_model=self.model,
-            hour=10,
-            ml_config=self.cfg["ml"],
-        )
-        self.assertEqual(cat, "Focus > AI Learned")
-        self.assertEqual(grp, "work")
-        self.assertEqual(src, "ml")
-        self.assertEqual(ml_grp, "work")
-        self.assertGreaterEqual(ml_conf, 0.72)
+    def test_browser_ids_word_folding_and_rule_names(self) -> None:
+        for app in ("org.mozilla.firefox", "com.google.Chrome", "firefox-esr", "firefoxdeveloperedition", "floorp",
+                    "com.brave.Browser", "mullvad-browser", "google-chrome-unstable"):
+            self.assertFalse([n for n, _ in extract_features(app, "x") if n.startswith("app:")], app)
+        for app in ("org.mozilla.Thunderbird", "org.gnome.Nautilus", "code", "brave-web.whatsapp.com__-Default"):
+            self.assertTrue([n for n, _ in extract_features(app, "x") if n.startswith("app:")], app)
+        self.assertEqual(self.judge("مُحَاضَرَة - Brave")["mlGroup"], "work")
+        self.assertEqual(self.judge("YENİ ŞARKI KLİP - Brave")["group"], "play")
+        game = self.judge("Minecraft tutorial funny gameplay episode 3 - Brave")
+        self.assertEqual(game["category"], "Leisure > Gaming")
+        self.model.train_example("brave-browser", "🎬", "play")
+        self.assertEqual(self.judge("🎬")["source"], "taught")
 
-        # Non-ambiguous category (Coding) still takes precedence over ML
-        cat_code, grp_code, src_code, _, _ = self.clf.classify_detailed(
-            "kitty",
-            "MrBeast Funny Pranks",
-            ml_model=self.model,
-            hour=21,
-            ml_config=self.cfg["ml"],
-        )
-        self.assertEqual(cat_code, "Focus > Coding")
-        self.assertEqual(grp_code, "work")
-        self.assertEqual(src_code, "rule")
+    def test_labels_win_generalize_replace_and_forget(self) -> None:
+        title = "Zorblax Weekly 12 - YouTube - Brave"
+        self.assertTrue(self.judge(title)["unsure"])
+        self.model.train_example("brave-browser", title, "work")
+        self.assertEqual(self.judge("(2) " + title)["source"], "taught")
+        self.assertEqual(self.judge("Zorblax Weekly 13 - YouTube - Brave")["group"], "work")
+        self.model.train_example("brave-browser", title, "play")
+        self.assertEqual(self.judge(title)["group"], "play")
+        self.assertEqual(self.model.stats()["totalExamples"], 1)
+        again = PersonalClassifier(self.store.conn)
+        self.assertEqual(again.predict("brave-browser", "Zorblax Weekly 13"), self.model.predict("brave-browser", "Zorblax Weekly 13"))
+        self.assertTrue(self.model.forget("brave-browser", title))
+        self.assertTrue(self.judge(title)["unsure"])
+        self.assertFalse(self.model.forget("brave-browser", title))
 
-        # Reload from DB preserves model predictions
-        reloaded = PersonalClassifier(self.store.conn, min_examples=6)
-        r_lbl, r_conf, _ = reloaded.predict(
-            "brave-browser", "الدكتور أحمد شرح الكيمياء العضوية - YouTube", hour=10
-        )
-        self.assertEqual(r_lbl, "work")
-        self.assertAlmostEqual(r_conf, pred_conf, places=4)
+    def test_app_rules_keywords_and_switch_off(self) -> None:
+        self.assertEqual(self.judge("Funny pranks", app="kitty")["category"], "Focus > Coding")
+        self.assertEqual(self.judge("Final Exam Simulator", app="steam_app_1")["group"], "play")
+        off = self.clf.decide("brave-browser", "Funny Cats - YouTube", ml_model=self.model, ml_config={"enabled": False})
+        self.assertEqual((off["source"], off["unsure"]), ("rule", False))
 
-        # stats() returns counts and discriminative top tokens
-        st = self.model.stats()
-        self.assertEqual(st["totalExamples"], 7)
-        self.assertEqual(st["userExamples"], 7)
-        self.assertEqual(st["classCounts"]["work"], 4)
-        self.assertEqual(st["classCounts"]["play"], 3)
-        work_tok_names = [t["token"] for t in st["topTokens"]["work"]]
-        play_tok_names = [t["token"] for t in st["topTokens"]["play"]]
-        self.assertIn("الدكتور", work_tok_names)
-        self.assertTrue(any(tok in play_tok_names for tok in ("mrbeast", "pranks", "funny", "memes")))
-
-        # reset() clears DB and memory
+    def test_refresh_sees_other_process_and_self_check_leaves_no_trace(self) -> None:
+        other = PersonalClassifier(self.store.conn)
+        for t, g in (("Zorblax one", "work"), ("Zorblax two", "work"), ("Quuxly one", "play")):
+            other.train_example("brave-browser", t, g)
+        self.assertTrue(self.model.refresh())
+        self.assertFalse(self.model.refresh())
+        before = self.model.predict("brave-browser", "Zorblax three")
+        self.assertEqual(self.model.self_check()["tested"], 3)
+        self.assertEqual(self.model.predict("brave-browser", "Zorblax three"), before)
         self.model.reset()
         self.assertEqual(self.model.stats()["totalExamples"], 0)
-        self.assertEqual(self.model.predict("brave-browser", "الدكتور أحمد - YouTube"), (None, 0.0, {}))
+
+    def test_rescore_touches_only_unlabelled_spans(self) -> None:
+        self.store.record_span(100, 200, "brave-browser", "Zorblax 1", "Uncategorized", "neutral", False)
+        self.store.record_span(300, 400, "brave-browser", "Zorblax 2", "Uncategorized", "neutral", False, "neutral")
+        self.store.record_span(500, 600, "brave-browser", "Zorblax 3", "Focus > Study Session", "work", False)
+        self.model.train_example("brave-browser", "Zorblax 9", "play")
+        self.store.rescore_uncertain(self.clf, self.model, self.cfg["ml"], 0)
+        groups = [r[0] for r in self.store.conn.execute("SELECT group_name FROM spans ORDER BY start_ts")]
+        self.assertEqual(groups, ["play", "neutral", "work"])
+
+
+class TestDaemonLearning(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mod = _load_daemon_module()
+        self.daemon = self.mod.FocusGuardDaemon(
+            config_path=Path(self.tmp.name) / "config.json", db_path=Path(self.tmp.name) / "a.db"
+        )
+        self.sent: list = []
+        for name, side in (
+            ("_emit", self.sent.append), ("_query_initial_title", lambda _a: ""), ("_cannot_show", lambda: False)
+        ):
+            patcher = mock.patch.object(self.mod, name, side_effect=side)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def tearDown(self) -> None:
+        self.daemon.selector.close()
+        self.daemon.store.close()
+        self.tmp.cleanup()
+
+    def show(self, app: str, title: str) -> None:
+        self.daemon.active_app, self.daemon.active_title, self.daemon.active_address = app, title, "aa"
+        self.daemon._refresh_classification()
+
+    def test_browser_choice_is_about_the_page_and_auto_undoes_it(self) -> None:
+        self.show("brave-browser", "Zorblax 1 - YouTube - Brave")
+        self.daemon._handle_command({"cmd": "override", "group": "focus"})
+        self.assertEqual(self.sent[-1]["active"]["override"], "work")
+        self.assertEqual(self.sent[-1]["active"]["source"], "taught")
+        self.show("brave-browser", "Funny Cats Compilation - YouTube - Brave")
+        self.assertEqual(self.daemon.active_group, "play")
+        self.show("brave-browser", "Zorblax 1 - YouTube - Brave")
+        self.daemon._handle_command({"cmd": "override", "group": "auto"})
+        self.assertIsNone(self.sent[-1]["active"]["override"])
+        self.assertTrue(self.sent[-1]["active"]["unsure"])
+
+    def test_session_is_temporary_and_covers_unlabelled_pages(self) -> None:
+        self.show("brave-browser", "Funny Cats Compilation - YouTube - Brave")
+        self.daemon._handle_command({"cmd": "override", "group": "leisure"})
+        self.daemon._handle_command({"cmd": "app_override", "app": "brave-browser", "group": "focus", "minutes": 60})
+        self.assertEqual((self.daemon.active_group, self.sent[-1]["active"]["source"]), ("work", "session"))
+        # A choice made during the session wins; the one from before comes back after it.
+        self.show("brave-browser", "Zorblax 1 - Brave")
+        self.daemon._handle_command({"cmd": "override", "group": "leisure"})
+        self.assertEqual(self.daemon.active_group, "play")
+        self.daemon._handle_command({"cmd": "app_override", "app": "brave-browser", "group": "auto"})
+        self.show("brave-browser", "Funny Cats Compilation - YouTube - Brave")
+        self.assertEqual((self.daemon.active_group, self.daemon.active_reason["source"]), ("play", "taught"))
+
+    def test_label_beats_keyword_and_other_processes_are_heard(self) -> None:
+        self.daemon.classifier = Classifier(self.daemon.config["categories"], ["mit"])
+        self.show("brave-browser", "MIT campus prank compilation - Brave")
+        self.assertEqual(self.daemon.active_group, "work")
+        self.daemon._handle_command({"cmd": "override", "group": "leisure"})
+        self.assertEqual(self.sent[-1]["active"]["override"], "play")
+        with ActivityStore(self.daemon.store.db_path) as other:
+            PersonalClassifier(other.conn).train_example("brave-browser", "Zorblax 5", "work")
+        self.daemon._flush_span()
+        self.show("brave-browser", "Zorblax 5 - Brave")
+        self.assertEqual(self.daemon.active_reason["source"], "taught")
+
+    def test_auto_undoes_a_window_label_after_its_title_changed(self) -> None:
+        self.show("someapp", "doc one")
+        self.daemon._handle_command({"cmd": "override", "group": "leisure"})
+        self.show("someapp", "doc two")
+        self.assertEqual(self.daemon.active_group, "play")
+        self.daemon._handle_command({"cmd": "override", "group": "auto"})
+        self.assertEqual((self.daemon.active_group, self.daemon.ml_model.stats()["totalExamples"]), ("neutral", 0))
+
+    def test_sleep_and_quick_start_store_no_extra_time(self) -> None:
+        self.show("code", "a.py")
+        base = time.time()
+        self.daemon.span_start_ts = base
+        self.daemon._woke(base, 100.0)
+        self.daemon._woke(base + 600, 700.0)
+        self.daemon._woke(base + 600 + 28800, 700.0)
+        self.daemon._flush_span(base + 600 + 28800 + 60)
+        self.daemon._handle_hypr_line("activewindow>>kitty,sh", now_ts=base + 29470)
+        self.daemon._flush_span(base + 29472)
+        self.daemon._commit_pending_window(base + 29474)
+        self.daemon._flush_span(base + 29480)
+        total = self.daemon.store.conn.execute("SELECT SUM(end_ts - start_ts) FROM spans").fetchone()[0]
+        self.assertAlmostEqual(total, 600 + 80, delta=1.0)
+
+    def test_first_private_title_marks_the_window(self) -> None:
+        for dwell in (0, 3):
+            self.daemon.config["minDwellSeconds"] = dwell
+            now = time.time()
+            self.daemon._handle_hypr_line("activewindow>>brave-browser,New Private Tab - Brave", now_ts=now)
+            self.daemon._handle_hypr_line(f"activewindowv2>>p{dwell}", now_ts=now)
+            self.daemon._handle_hypr_line(f"windowtitlev2>>p{dwell},Secret - Brave", now_ts=now + 1)
+            self.daemon._commit_pending_window(now + 20)
+            self.assertEqual(self.daemon.active_title, PRIVATE_WINDOW_TITLE)
+
+    def test_saving_keeps_edits_made_elsewhere(self) -> None:
+        path = self.daemon.config_path
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved["studyKeywords"] = ["zorblax"]
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        self.daemon._handle_command({"cmd": "session", "action": "start", "focus": 35, "break": 5})
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual((saved["studyKeywords"], saved["coach"]["focusMinutes"]), (["zorblax"], 35))
+        path.write_text("{broken", encoding="utf-8")
+        self.daemon._handle_command({"cmd": "reload"})
+        self.assertEqual(self.sent[-1]["event"], "error")
+        self.assertEqual(self.daemon.config["studyKeywords"], ["zorblax"])
+        self.daemon._handle_command({"cmd": "set_enforcement", "mode": "remind"})
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual((saved["studyKeywords"], saved["enforcementMode"]), (["zorblax"], "remind"))
+        self.assertEqual(len(list(path.parent.glob("config.json.broken-*"))), 1)
+
+    def test_app_limit_still_closes_a_page_the_model_decided(self) -> None:
+        self.daemon.config["limits"] = [
+            {"id": "x", "name": "Brave", "enabled": True, "matchType": "app", "pattern": "^brave-browser$",
+             "mode": "block", "dailyMinutes": 0, "usePlayBank": False, "schedule": None, "action": "close"}
+        ]
+        with mock.patch.object(self.mod, "_close_window", return_value=True) as close, mock.patch.object(
+            self.mod, "_send_notification"
+        ):
+            self.show("brave-browser", "Galatasaray maç özeti goller - Brave")
+            self.daemon._evaluate_limits()
+            close.assert_called_once()
+
+    def test_session_command_gives_the_benefit_of_the_doubt(self) -> None:
+        with mock.patch.object(self.mod, "_send_reminder") as remind:
+            self.show("brave-browser", "Zxqv Blorp - YouTube - Brave")
+            self.assertEqual(self.daemon.active_group, "play")
+            self.daemon._handle_command({"cmd": "session", "action": "start", "focus": 30, "break": 5})
+            self.assertEqual((self.daemon.active_group, self.daemon.active_category), ("work", "Focus > Focus Session"))
+            coach = self.sent[-1]["coach"]
+            self.assertEqual((coach["phase"], coach["totalSec"], coach["focusMinutes"]), ("focus", 1800, 30))
+            saved = json.loads(self.daemon.config_path.read_text(encoding="utf-8"))
+            self.assertEqual((saved["coach"]["focusMinutes"], saved["coach"]["breakMinutes"]), (30, 5))
+            now = time.time()
+            self.assertTrue(self.daemon._coach_tick(now + 1801))
+            remind.assert_called_once_with("break", 5, self.daemon.coach.session_id)
+            self.assertEqual(self.daemon.active_group, "play")
+            self.daemon._handle_command({"cmd": "session", "action": "stop"})
+            self.assertEqual(self.sent[-1]["coach"]["phase"], "idle")
+
+    def test_reminders_have_text_and_known_actions(self) -> None:
+        for kind in ("nudge", "stand", "drift", "break", "resume"):
+            with mock.patch.object(self.mod.shutil, "which", return_value="/bin/true"), mock.patch.object(
+                self.mod.subprocess, "Popen"
+            ) as popen:
+                self.mod._send_reminder(kind, 10, 7)
+            words = popen.call_args[0][0]
+            self.assertNotIn("{m}", " ".join(words))
+            for i, word in enumerate(words):
+                if word == "session":
+                    self.assertIn(words[i + 1], ("start", "stop:7", "skip:7", "extend:7", "dismiss", "seen"))
+            if "--action" in words:
+                self.assertEqual(words[words.index("--action") + 5], "seen")
+
+    def test_model_alone_never_closes_a_window(self) -> None:
+        self.daemon.config["enforcementMode"] = "enforce"
+        self.daemon.config["limits"] = [
+            {"id": "x", "name": "Leisure", "enabled": True, "matchType": "category", "pattern": "^Leisure",
+             "mode": "block", "dailyMinutes": 0, "usePlayBank": False, "schedule": None, "action": "close"}
+        ]
+        with mock.patch.object(self.mod, "_close_window", return_value=True) as close, mock.patch.object(
+            self.mod, "_send_notification"
+        ):
+            self.show("brave-browser", "Galatasaray maç özeti goller - Brave")
+            self.assertEqual(self.daemon.active_category, "Leisure > AI Learned")
+            self.daemon._evaluate_limits()
+            close.assert_not_called()
+            self.daemon.config["limits"][0].update(matchType="group", pattern="leisure")
+            self.daemon._evaluate_limits()
+            close.assert_not_called()
+            self.show("steam", "Steam")
+            self.daemon._evaluate_limits()
+            close.assert_called_once()
+
+
+class TestCoach(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = ActivityStore(Path(self.tmp.name) / "a.db")
+        self.now = dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+        self.coach = Coach(self.store.conn, {"focusMinutes": 25, "breakMinutes": 5}, self.now)
+        self.coach.observe(self.now, "neutral", False)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def spend(self, minutes: float, group: str = "work", afk: bool = False) -> list:
+        """Do one thing for a while, waking only when the coach asks to be woken."""
+        self.coach.observe(self.now, group, afk)
+        end, kinds, wakes = self.now + minutes * 60, [], 0
+        while self.now < end:
+            wait = self.coach.next_wakeup(self.now)
+            self.now = min(end, self.now + (wait if wait is not None else 1e9))
+            kinds += [r["kind"] for r in self.coach.observe(self.now, group, afk)]
+            wakes += 1
+            self.assertLess(wakes, 60, "waking too often")
+        return kinds
+
+    def outcomes(self) -> list:
+        return [tuple(r) for r in self.store.conn.execute("SELECT kind, outcome FROM coach_prompts ORDER BY id")]
+
+    def test_session_counts_only_focus_then_break_then_resume(self) -> None:
+        self.coach.start(self.now)
+        self.assertEqual(self.spend(20), [])
+        self.assertEqual(self.spend(10, "play"), ["drift"])
+        self.assertEqual(self.coach.status(self.now)["paused"], "leisure")
+        self.assertEqual(self.spend(30, afk=True), [])
+        self.assertEqual(round(self.coach.done_sec), 20 * 60)
+        self.assertEqual(self.spend(5, "neutral"), ["break"])
+        self.assertEqual(self.coach.phase, "break")
+        self.assertEqual(self.spend(5, afk=True), ["resume"])
+        self.assertEqual(self.coach.phase, "idle")
+        self.spend(3)
+        self.assertEqual(self.outcomes(), [("drift", "ignored"), ("break", "followed"), ("resume", "followed")])
+        got = self.store.query_coach(7, self.now)
+        self.assertEqual(
+            got["sessions"],
+            {"started": 1, "finished": 1, "focusSec": 1500, "driftSec": 600, "breaksTaken": 1, "breaksDue": 1},
+        )
+        self.assertEqual((got["daily"][-1]["followed"], got["daily"][-1]["ignored"], len(got["daily"])), (2, 1, 7))
+
+    def test_working_through_the_break_or_putting_it_off_is_ignoring_it(self) -> None:
+        self.coach.start(self.now)
+        self.assertEqual(self.spend(25), ["break"])
+        self.coach.extend(self.now)
+        self.assertEqual(self.spend(5), ["break"])
+        self.assertEqual(self.spend(5), ["resume"])
+        self.assertEqual(self.outcomes()[:2], [("break", "ignored"), ("break", "ignored")])
+        self.assertEqual(self.store.query_coach(1, self.now)["sessions"]["breaksTaken"], 0)
+
+    def test_nudge_after_half_an_hour_without_focus(self) -> None:
+        self.coach.settings["standEnabled"] = False
+        self.assertEqual(self.spend(29, "play"), [])
+        self.assertEqual(self.spend(2, "play"), ["nudge"])
+        self.assertEqual(self.spend(12, "play"), [])
+        self.assertEqual(self.spend(3), [])
+        self.assertEqual(self.spend(29, "neutral"), [])
+        self.assertIn("nudge", self.spend(2, "neutral"))
+        self.coach.start(self.now)
+        self.assertEqual([o for k, o in self.outcomes() if k == "nudge"], ["ignored", "followed"])
+
+    def test_nudge_forgets_after_a_long_time_away_and_can_be_off(self) -> None:
+        self.spend(25, "play")
+        self.spend(15, "play", afk=True)
+        self.assertEqual(self.spend(25, "play"), [])
+        self.coach.settings = clean_settings({"nudgeEnabled": False, "standEnabled": False})
+        self.assertEqual(self.spend(300, "play"), [])
+        self.assertIsNone(self.coach.next_wakeup(self.now))
+
+    def test_stand_up_after_an_hour(self) -> None:
+        self.assertEqual(self.spend(61), ["stand"])
+        self.spend(4, afk=True)
+        self.assertEqual(self.spend(59), [])
+        self.assertEqual(self.spend(2), ["stand"])
+        self.spend(11)
+        self.assertEqual(self.outcomes(), [("stand", "followed"), ("stand", "ignored")])
+
+    def test_survives_restart_but_not_a_long_gap_or_sleep(self) -> None:
+        self.coach.start(self.now)
+        self.spend(10)
+        again = Coach(self.store.conn, None, self.now + 60)
+        self.assertEqual((again.phase, round(again.done_sec)), ("focus", 600))
+        self.assertEqual(Coach(self.store.conn, None, self.now + 3600).phase, "idle")
+        self.coach.observe(self.now, "work", False, mono=100.0)
+        self.coach.observe(self.now + 7200, "work", False, mono=110.0)
+        self.assertLess(self.coach.done_sec, 620)
+
+    def test_sleep_is_time_away(self) -> None:
+        self.coach.settings["nudgeEnabled"] = False
+        mono = 0.0
+        self.coach.observe(self.now, "work", False, mono)
+        for minutes, awake in ((50, True), (60, False), (55, True)):
+            self.now += minutes * 60
+            mono += minutes * 60 if awake else 0
+            self.assertEqual(self.coach.observe(self.now, "work", False, mono), [])
+        self.now, mono = self.now + 360, mono + 360
+        self.assertEqual([r["kind"] for r in self.coach.observe(self.now, "work", False, mono)], ["stand"])
+
+    def test_drift_reminders_do_not_pile_up(self) -> None:
+        self.coach.settings["focusMinutes"] = 240
+        self.coach.start(self.now)
+        kinds: list = []
+        for _ in range(10):
+            kinds += self.spend(130 / 60, "play")
+            kinds += self.spend(5 / 60)
+        self.assertLessEqual(kinds.count("drift"), 2)
+
+    def test_not_now_and_stop_keep_the_sitting_time(self) -> None:
+        self.assertEqual(self.spend(31, "neutral"), ["nudge"])
+        self.coach.dismiss(self.now)
+        self.assertIn("stand", self.spend(36, "neutral"))
+        self.spend(40)
+        self.coach.start(self.now)
+        self.spend(10)
+        self.coach.stop(self.now)
+        self.assertEqual(self.spend(12), ["stand"])
+
+    def test_old_buttons_do_not_touch_a_new_session(self) -> None:
+        self.coach.start(self.now)
+        self.spend(25)
+        old = self.coach.session_id
+        self.coach.start(self.now)
+        self.coach.stop(self.now, old)
+        self.coach.skip(self.now)
+        self.assertEqual(self.coach.phase, "focus")
+
+    def test_reminders_wait_until_they_can_be_seen(self) -> None:
+        unseen = {"now": True}
+        self.coach._cannot_show = lambda: unseen["now"]
+        self.assertEqual(self.spend(45, "play"), [])
+        unseen["now"] = False
+        self.assertEqual(self.spend(2, "play"), ["nudge"])
+        unseen["now"] = True
+        self.coach.start(self.now)
+        self.assertEqual(self.spend(25), ["break"])
+        unseen["now"] = False
+        self.assertEqual(self.spend(2, afk=True), ["break"])
+        self.coach.stop(self.now)
+        unseen["now"] = True
+        self.coach.start(self.now)
+        self.spend(25)
+        self.coach.stop(self.now)
+        self.assertEqual(self.outcomes()[-1], ("break", None))
+
+    def test_settings_are_corrected(self) -> None:
+        got = clean_settings({"focusMinutes": 9999, "breakMinutes": "x", "nudgeEnabled": "yes", "standMinutes": True})
+        self.assertEqual((got["focusMinutes"], got["breakMinutes"], got["nudgeEnabled"], got["standMinutes"]), (240, 10, True, 60))
+        self.assertEqual(clean_settings(None)["nudgeMinutes"], 30)
 
 
 class TestAnalyticsAndRelabel(unittest.TestCase):
@@ -1171,6 +1493,26 @@ class TestPrivateWindowRedaction(unittest.TestCase):
             self.assertIn("Funny Cats - YouTube", titles)
         finally:
             store.close()
+
+    def test_dashboard_coach_validation_partial_save_and_theme(self) -> None:
+        dash = _load_dashboard_module()
+        base = load_default_config(PLUGIN_DIR / "default-config.json")
+        self.assertIsNone(dash._validate_config_payload(base))
+        for bad in ({"focusMinutes": 4}, {"breakMinutes": 61}, {"nudgeEnabled": 1}, {"standMinutes": 20.5}):
+            self.assertIsNotNone(dash._validate_config_payload({**base, "coach": bad}), bad)
+
+        sent, saved = [], []
+        handler = mock.Mock(_send_json=sent.append)
+        with mock.patch.object(dash, "ensure_config", return_value=json.loads(json.dumps(base))), mock.patch.object(
+            dash, "save_config", side_effect=saved.append
+        ):
+            dash.DashboardRequestHandler._handle_config_save(handler, {"changes": {"coach": {"nudgeMinutes": 45}}})
+        self.assertEqual(saved[0]["coach"], {**base["coach"], "nudgeMinutes": 45})
+        self.assertEqual(saved[0]["categories"], base["categories"])
+
+        theme = Path(self.tmp.name) / "colors.toml"
+        theme.write_text('background = "#1a1b26"\nforeground = "#a9b1d6"\nmuted = "#32344a"\n', encoding="utf-8")
+        self.assertNotEqual(dash.load_omarchy_theme(theme)["muted"], "#32344a")
 
     def test_dashboard_validates_privacy_config(self) -> None:
         dash = _load_dashboard_module()

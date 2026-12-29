@@ -11,16 +11,21 @@ Pure Python 3 standard library implementation providing:
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import datetime as _dt
+import fcntl
 import json
 import os
 import re
 import shutil
 import socket
 import sqlite3
+import stat
+import tempfile
+import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple, Union
 
 
 CONFIG_DIR = Path.home() / ".config" / "focusguard"
@@ -31,13 +36,15 @@ EXPORTS_DIR = DATA_DIR / "exports"
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "default-config.json"
 
 VALID_GROUPS = ("work", "play", "neutral")
+from focusguard_coach import KINDS as COACH_KINDS, SCHEMA as COACH_SCHEMA  # noqa: E402
+
 GROUP_ALIASES = {"focus": "work", "productivity": "work", "leisure": "play"}
 
 # Category prefixes used before 1.3.0, and what they are called now.
 LEGACY_CATEGORY_PREFIXES = (("Productivity > ", "Focus > "), ("Play > ", "Leisure > "))
 VALID_ENFORCEMENT_MODES = ("enforce", "remind")
 VALID_RULE_MODES = ("remind", "timer", "block")
-VALID_MATCH_TYPES = ("app", "title", "category")
+VALID_MATCH_TYPES = ("app", "title", "category", "group")
 VALID_ACTIONS = ("notify", "close")
 PRIVATE_WINDOW_TITLE = "Private Window"
 
@@ -176,7 +183,7 @@ def ensure_config(
             user_cfg = json.load(fh)
         if not isinstance(user_cfg, dict):
             user_cfg = {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # Unreadable: defaults in memory; save_config keeps the file.
         user_cfg = {}
 
     if rename_legacy_categories(user_cfg):
@@ -201,6 +208,11 @@ def ensure_config(
         if isinstance(user_cfg.get("ml"), dict):
             ml_cfg.update(user_cfg["ml"])
         merged["ml"] = ml_cfg
+    if isinstance(defaults.get("coach"), dict):
+        coach_cfg = dict(defaults["coach"])
+        if isinstance(user_cfg.get("coach"), dict):
+            coach_cfg.update(user_cfg["coach"])
+        merged["coach"] = coach_cfg
     if isinstance(defaults.get("privacy"), dict):
         priv_cfg = dict(defaults["privacy"])
         if isinstance(user_cfg.get("privacy"), dict):
@@ -209,15 +221,75 @@ def ensure_config(
     return merged
 
 
-def save_config(config: Dict[str, Any], config_path: Optional[Path] = None) -> None:
-    """Atomically write configuration JSON to disk."""
+@contextlib.contextmanager
+def config_lock(config_path: Optional[Path] = None) -> Iterator[None]:
+    """Hold off other FocusGuard processes and threads while a config is loaded, changed, and saved.
+
+    Locks the config directory, so no lock file is left behind. Not reentrant.
+    """
     cfg_path = Path(config_path) if config_path else CONFIG_PATH
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
-    with tmp_path.open("w", encoding="utf-8") as fh:
-        json.dump(config, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-    os.replace(tmp_path, cfg_path)
+    fd = os.open(cfg_path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _keep_broken_config(path: Path) -> None:
+    """Give a config that cannot be parsed a second name, so replacing it loses nothing."""
+    try:
+        raw = path.read_bytes()
+        if not raw.strip() or isinstance(json.loads(raw.decode("utf-8")), dict):
+            return
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        pass
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    for attempt in range(100):
+        aside = path.with_name(f"{path.name}.broken-{stamp}" + (f"-{attempt}" if attempt else ""))
+        try:
+            # A link, not a rename: the config is never missing in between.
+            os.link(path, aside)
+            return
+        except FileExistsError:
+            continue
+        except OSError:  # Filesystem without hard links.
+            if not aside.exists():
+                os.rename(path, aside)
+                return
+    raise OSError(f"Could not keep a copy of the unreadable {path}")
+
+
+def save_config(config: Dict[str, Any], config_path: Optional[Path] = None) -> None:
+    """Atomically write configuration JSON to disk.
+
+    Follows a symlinked config, keeps the file's mode, and sets aside a file
+    that could not be parsed instead of overwriting it.
+    """
+    cfg_path = Path(config_path) if config_path else CONFIG_PATH
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    target = cfg_path.resolve()
+    text = json.dumps(config, indent=2, ensure_ascii=False) + "\n"
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except FileNotFoundError:
+        mode = 0o644
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), mode)
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _keep_broken_config(target)
+        os.replace(tmp_name, target)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name)
+        raise
 
 
 def _parse_hhmm(value: str) -> int:
@@ -285,12 +357,30 @@ def _compile_regex(pattern: Optional[str], flags: int = 0) -> Optional[re.Patter
         return None
 
 
-def rule_matches(rule: Dict[str, Any], app: str, title: str, category: str) -> bool:
-    """Return True if the given limit rule matches (app, title, category)."""
+def group_names(group: Optional[str]) -> Tuple[str, ...]:
+    """Every name a group goes by: the current one and the ones used before."""
+    norm = normalize_group(group) or "neutral"
+    return (norm, *(alias for alias, name in GROUP_ALIASES.items() if name == norm))
+
+
+def rule_matches(rule: Dict[str, Any], app: str, title: str, category: str, group: Optional[str] = None) -> bool:
+    """Return True if the given limit rule matches the window.
+
+    A "group" rule takes a name (focus, leisure, neutral, or the older work,
+    play, productivity) or a regex over those names.
+    """
     pattern = rule.get("pattern") or ""
     if not pattern:
         return False
     match_type = rule.get("matchType", "category")
+    if match_type == "group":
+        if normalize_group(group) is None:
+            return False
+        named = normalize_group(str(pattern).strip().removeprefix("^").removesuffix("$"))
+        if named is not None:
+            return named == normalize_group(group)
+        regex = _compile_regex(pattern, re.IGNORECASE)
+        return regex is not None and any(regex.search(name) for name in group_names(group))
     if match_type == "app":
         target = app or ""
     elif match_type == "title":
@@ -304,6 +394,13 @@ def rule_matches(rule: Dict[str, Any], app: str, title: str, category: str) -> b
     if regex is None:
         return False
     return regex.search(target) is not None
+
+
+# How much a matching title rule adds to the model's own evidence. A firm rule
+# decides alone, but two clear words against it win; an ambiguous one only leans.
+TITLE_RULE_STRENGTH = 2.0
+AMBIGUOUS_RULE_STRENGTH = 0.6
+AI_CATEGORY_SUFFIX = " > AI Learned"
 
 
 def ai_category_for_group(group: str) -> str:
@@ -354,6 +451,103 @@ class Classifier:
                 continue
             self._rules.append((name, group, app_re, title_re, match_all, ambiguous))
 
+    def decide(
+        self,
+        app: str,
+        title: str,
+        override_group: Optional[str] = None,
+        ml_model: Any = None,
+        ml_config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Decide what a window counts as, and say how that was decided.
+
+        source is one of: override, privacy, keyword, taught (the user labelled
+        this very window), ml, rule, default. unsure means the model was asked
+        and would not commit.
+        """
+        app_s = app or ""
+        title_s = title or ""
+        norm_override = normalize_group(override_group)
+
+        def result(category: str, group: str, source: str, **extra: Any) -> Dict[str, Any]:
+            out = {"category": category, "group": group, "source": source, "mlGroup": None,
+                   "confidence": 0.0, "because": [], "unsure": False}
+            out.update(extra)
+            return out
+
+        # Redacted private windows never consult rules or the model.
+        if title_s == PRIVATE_WINDOW_TITLE:
+            if norm_override is not None:
+                return result("Private Browsing", norm_override, "override")
+            return result("Private Browsing", "neutral", "privacy")
+
+        ml_cfg = ml_config if isinstance(ml_config, dict) else {}
+        use_model = ml_model is not None and bool(ml_cfg.get("enabled", True))
+        labelled = use_model and ml_model.has_user_label(app_s, title_s)
+
+        title_lower = title_s.lower()
+        if not labelled and any(kw in title_lower for kw in self._study_keywords):
+            if norm_override is not None:
+                return result("Focus > Study & Research", norm_override, "override")
+            return result("Focus > Study & Research", "work", "keyword")
+
+        matched: List[Tuple[str, str]] = []
+        app_rule: Optional[Tuple[str, str]] = None
+        title_rule: Optional[Tuple[str, str]] = None
+        ambiguous_rule: Optional[Tuple[str, str]] = None
+        first_rule: Optional[Tuple[str, str]] = None
+        first_firm: Optional[Tuple[str, str]] = None
+        for name, group, app_re, title_re, match_all, ambiguous in self._rules:
+            app_ok = bool(app_re.search(app_s)) if app_re is not None else False
+            title_ok = bool(title_re.search(title_s)) if title_re is not None else False
+            if app_re is not None and title_re is not None and match_all:
+                app_ok = title_ok = app_ok and title_ok
+            if not (app_ok or title_ok):
+                continue
+            rule = (name, group)
+            matched.append(rule)
+            first_rule = first_rule or rule
+            if ambiguous:
+                ambiguous_rule = ambiguous_rule or rule
+                continue
+            first_firm = first_firm or rule
+            if app_ok:
+                app_rule = app_rule or rule
+            else:
+                title_rule = title_rule or rule
+
+        if norm_override is not None:
+            return result(first_rule[0] if first_rule else "Uncategorized", norm_override, "override")
+
+        if not use_model:
+            rule = first_firm or ambiguous_rule
+            return result(rule[0], rule[1], "rule") if rule else result("Uncategorized", "neutral", "default")
+
+        # A matching rule's own name is kept when the model agrees with it, so
+        # the limits set for that category keep applying.
+        hint = title_rule or ambiguous_rule
+        strength = (TITLE_RULE_STRENGTH if title_rule else AMBIGUOUS_RULE_STRENGTH) if hint else 0.0
+        verdict = ml_model.judge(app_s, title_s, hint[1] if hint else None, strength)
+        group, confidence = verdict["group"], float(verdict["confidence"])
+        seen = {"mlGroup": group, "confidence": confidence, "because": verdict["because"]}
+
+        def name_for(chosen: str) -> str:
+            for rule in matched:
+                if rule[1] == chosen:
+                    return rule[0]
+            return ai_category_for_group(chosen)
+
+        if verdict["taught"]:
+            return result(name_for(group), group, "taught", **seen)
+        # An app with one clear purpose (an editor, a game) is that, whatever its title.
+        if app_rule is not None:
+            return result(app_rule[0], app_rule[1], "rule")
+        if group is not None and confidence >= float(ml_cfg.get("confidenceThreshold", 0.72)):
+            return result(name_for(group), group, "ml", **seen)
+        if hint is not None:
+            return result(hint[0], hint[1], "rule", unsure=True, **seen)
+        return result("Uncategorized", "neutral", "default", unsure=bool(title_s), **seen)
+
     def classify_detailed(
         self,
         app: str,
@@ -365,99 +559,8 @@ class Classifier:
         ml_config: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, str, str, Optional[str], float]:
         """Classify window and return (category, group, source, ml_group, confidence)."""
-        app_s = app or ""
-        title_s = title or ""
-        norm_override = normalize_group(override_group)
-
-        # (0) Redacted private/incognito windows never consult rules or ML
-        if title_s == PRIVATE_WINDOW_TITLE:
-            if norm_override is not None:
-                return "Private Browsing", norm_override, "override", None, 0.0
-            return "Private Browsing", "neutral", "privacy", None, 0.0
-
-        # (2) Study keywords
-        keyword_matched = False
-        if self._study_keywords and title_s:
-            title_lower = title_s.lower()
-            for kw in self._study_keywords:
-                if kw in title_lower:
-                    keyword_matched = True
-                    break
-
-        if keyword_matched:
-            if norm_override is not None:
-                return "Focus > Study & Research", norm_override, "override", None, 0.0
-            return "Focus > Study & Research", "work", "keyword", None, 0.0
-
-        first_any: Optional[Tuple[str, str]] = None
-        first_non_ambig: Optional[Tuple[str, str]] = None
-        first_ambig: Optional[Tuple[str, str]] = None
-
-        for name, group, app_re, title_re, match_all, ambiguous in self._rules:
-            app_ok = bool(app_re.search(app_s)) if app_re is not None else False
-            title_ok = bool(title_re.search(title_s)) if title_re is not None else False
-
-            if app_re is not None and title_re is not None:
-                matched = (app_ok and title_ok) if match_all else (app_ok or title_ok)
-            elif app_re is not None:
-                matched = app_ok
-            else:
-                matched = title_ok
-
-            if not matched:
-                continue
-            if first_any is None:
-                first_any = (name, group)
-            if ambiguous:
-                if first_ambig is None:
-                    first_ambig = (name, group)
-            else:
-                if first_non_ambig is None:
-                    first_non_ambig = (name, group)
-                    if norm_override is None:
-                        break
-
-        # (1) Explicit override preserves matched category name
-        if norm_override is not None:
-            cat_name = first_any[0] if first_any is not None else "Uncategorized"
-            return cat_name, norm_override, "override", None, 0.0
-
-        # (3) Non-ambiguous regex categories
-        if first_non_ambig is not None:
-            return first_non_ambig[0], first_non_ambig[1], "rule", None, 0.0
-
-        # (4) Personal ML classifier when enabled and confident
-        ml_group: Optional[str] = None
-        ml_conf: float = 0.0
-        ml_cfg = ml_config if isinstance(ml_config, dict) else {}
-        ml_enabled = bool(ml_cfg.get("enabled", True))
-        threshold = float(ml_cfg.get("confidenceThreshold", 0.72))
-        min_ex = ml_cfg.get("minExamples")
-
-        if ml_model is not None and ml_enabled:
-            try:
-                pred_lbl, pred_conf, _probs = ml_model.predict(
-                    app_s,
-                    title_s,
-                    hour=hour,
-                    dow=dow,
-                    min_examples=min_ex,
-                )
-            except TypeError:
-                pred_lbl, pred_conf, _probs = ml_model.predict(
-                    app_s, title_s, hour=hour, dow=dow
-                )
-            ml_group = pred_lbl
-            ml_conf = float(pred_conf or 0.0)
-            if ml_group is not None and ml_conf >= threshold:
-                return ai_category_for_group(ml_group), ml_group, "ml", ml_group, ml_conf
-
-        # (5) Ambiguous regex categories (e.g. Leisure > Video, Leisure > Social)
-        if first_ambig is not None:
-            return first_ambig[0], first_ambig[1], "rule", ml_group, ml_conf
-
-        # (6) Fallback
-        return "Uncategorized", "neutral", "default", ml_group, ml_conf
+        d = self.decide(app, title, override_group, ml_model, ml_config)
+        return d["category"], d["group"], d["source"], d["mlGroup"], d["confidence"]
 
     def classify(
         self,
@@ -564,7 +667,7 @@ class LimitEvaluator:
         for rule in rules:
             if not rule.get("enabled", False):
                 continue
-            if not rule_matches(rule, app, title, category):
+            if not rule_matches(rule, app, title, category, group_name):
                 continue
             if not is_in_schedule(rule.get("schedule"), now_dt):
                 continue
@@ -711,10 +814,20 @@ class ActivityStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path))
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL;")
-        self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("PRAGMA busy_timeout=5000;")
-        self._init_schema()
+        # Switching a new database to WAL ignores the timeout, so two processes
+        # opening it for the first time together need a few tries.
+        for attempt in range(20):
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+                self._conn.execute("PRAGMA synchronous=NORMAL;")
+                self._init_schema()
+                break
+            except sqlite3.OperationalError as err:
+                if "locked" not in str(err) or attempt == 19:
+                    raise
+                self._conn.rollback()
+                time.sleep(0.05)
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -732,7 +845,9 @@ class ActivityStore:
             );
             CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(start_ts, end_ts);
             CREATE INDEX IF NOT EXISTS idx_spans_end ON spans(end_ts);
+            CREATE INDEX IF NOT EXISTS idx_spans_window ON spans(app, title);
             """
+            + COACH_SCHEMA
         )
         if self._conn.execute("PRAGMA user_version;").fetchone()[0] < 1:
             for old, new in LEGACY_CATEGORY_PREFIXES:
@@ -991,16 +1106,20 @@ class ActivityStore:
         end_ts: float,
         limit: int = 500,
     ) -> List[Dict[str, Any]]:
-        """Return chronological activity spans clamped to [start_ts, end_ts]."""
+        """Return all activity spans clamped to [start_ts, end_ts], oldest first.
+
+        More than `limit` spans are too many to draw one by one, so neighbours
+        of the same group are then joined. A joined span is named after its
+        longest window and says how many windows it holds in "merged".
+        """
         rows = self._conn.execute(
             """
             SELECT start_ts, end_ts, app, title, category, group_name, is_afk
             FROM spans
             WHERE end_ts > ? AND start_ts < ?
             ORDER BY start_ts ASC
-            LIMIT ?
             """,
-            (float(start_ts), float(end_ts), max(1, int(limit))),
+            (float(start_ts), float(end_ts)),
         ).fetchall()
         out: List[Dict[str, Any]] = []
         for row in rows:
@@ -1021,6 +1140,32 @@ class ActivityStore:
                     "isAfk": bool(row["is_afk"]),
                 }
             )
+        if len(out) > max(1, int(limit)):
+            # A gap this small is narrower than a pixel on the timeline.
+            return self._merge_timeline(out, (float(end_ts) - float(start_ts)) / 1000.0)
+        return out
+
+    @staticmethod
+    def _merge_timeline(spans: List[Dict[str, Any]], max_gap: float) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        longest = 0.0
+        for span in spans:
+            prev = out[-1] if out else None
+            if (
+                prev is None
+                or prev["isAfk"] != span["isAfk"]
+                or (not span["isAfk"] and prev["group"] != span["group"])
+                or span["startTs"] - prev["endTs"] > max_gap
+            ):
+                out.append({**span, "merged": 1})
+                longest = span["duration"]
+                continue
+            prev["endTs"] = max(prev["endTs"], span["endTs"])
+            prev["duration"] = round(prev["duration"] + span["duration"], 2)
+            prev["merged"] += 1
+            if span["duration"] > longest:
+                longest = span["duration"]
+                prev.update({key: span[key] for key in ("app", "title", "category")})
         return out
 
     def query_daily_series(
@@ -1069,6 +1214,7 @@ class ActivityStore:
         now_ts: Optional[float] = None,
         ml_model: Any = None,
         ml_config: Optional[Dict[str, Any]] = None,
+        classifier: Optional["Classifier"] = None,
     ) -> Dict[str, Any]:
         """Compute peak hours, distraction triggers, focus streaks, ML stats, and review queue."""
         now = now_ts if now_ts is not None else _dt.datetime.now().timestamp()
@@ -1177,7 +1323,7 @@ class ActivityStore:
             ml_stats = dict(ml_model.stats())
             ml_stats["enabled"] = bool(ml_cfg.get("enabled", True))
             ml_stats["confidenceThreshold"] = float(ml_cfg.get("confidenceThreshold", 0.72))
-            ml_stats["minExamples"] = int(ml_cfg.get("minExamples", getattr(ml_model, "min_examples", 6)))
+            ml_stats["selfCheck"] = ml_model.self_check()
         else:
             ml_stats = {
                 "enabled": False,
@@ -1187,70 +1333,54 @@ class ActivityStore:
                 "topTokens": {"work": [], "play": []},
             }
 
-        # 5. Review queue: top recent browser/ambiguous/uncategorized titles not yet user-labeled
+        # 5. Review queue: windows the model is least sure about, weighted by time spent
         review_start = (_dt.datetime.fromtimestamp(today_start) - _dt.timedelta(days=6)).timestamp()
         title_rows = self._conn.execute(
             """
-            SELECT
-                app,
-                title,
-                category,
-                group_name,
+            SELECT app, title, category, group_name,
                 SUM(MAX(0.0, MIN(end_ts, ?) - MAX(start_ts, ?))) AS dur
             FROM spans
-            WHERE is_afk = 0 AND end_ts > ? AND start_ts < ? AND title != '' AND title != ?
-            GROUP BY app, title, category, group_name
+            WHERE is_afk = 0 AND override_group IS NULL AND end_ts > ? AND start_ts < ? AND title != '' AND title != ?
+            GROUP BY app, title
             ORDER BY dur DESC
-            LIMIT 120
+            LIMIT 200
             """,
             (float(end_ts), float(review_start), float(review_start), float(end_ts), PRIVATE_WINDOW_TITLE),
         ).fetchall()
 
-        labeled_pairs = self._user_labeled_pairs()
-        review_queue: List[Dict[str, Any]] = []
-        seen_review_keys: set[Tuple[str, str]] = set()
+        ranked: List[Tuple[float, Dict[str, Any]]] = []
         for r in title_rows:
-            app_s = str(r["app"] or "")
-            title_s = str(r["title"] or "")
-            if title_s == PRIVATE_WINDOW_TITLE:
-                continue
-            cat_s = str(r["category"] or "")
-            dur = float(r["dur"] or 0.0)
+            app_s, title_s, dur = str(r["app"] or ""), str(r["title"] or ""), float(r["dur"] or 0.0)
             if dur <= 0.0:
                 continue
-            is_candidate = (cat_s in _AMBIGUOUS_CATEGORIES) or bool(_BROWSER_APP_RE.search(app_s))
-            if not is_candidate:
-                continue
-            pair_key = (app_s.strip().lower(), title_s.strip())
-            if pair_key in seen_review_keys:
-                continue
-            if ml_model is not None and hasattr(ml_model, "has_user_label") and ml_model.has_user_label(app_s, title_s):
-                continue
-            if pair_key in labeled_pairs:
-                continue
-            seen_review_keys.add(pair_key)
-
             pred_group: Optional[str] = None
-            pred_conf: float = 0.0
-            if ml_model is not None:
-                try:
-                    pred_group, pred_conf, _ = ml_model.predict(app_s, title_s)
-                except Exception:
-                    pred_group, pred_conf = None, 0.0
-
-            review_queue.append(
-                {
-                    "app": app_s,
-                    "title": title_s,
-                    "category": cat_s,
-                    "group": r["group_name"],
-                    "seconds": int(round(dur)),
-                    "predictedGroup": pred_group,
-                    "confidence": float(pred_conf or 0.0),
-                }
+            pred_conf, because = 0.0, []
+            if classifier is not None and ml_model is not None:
+                d = classifier.decide(app_s, title_s, ml_model=ml_model, ml_config=ml_config)
+                if d["source"] not in ("ml", "default") and not d["unsure"]:
+                    continue
+                pred_group, pred_conf, because = d["mlGroup"], float(d["confidence"]), d["because"]
+            elif ml_model is not None and ml_model.has_user_label(app_s, title_s):
+                continue
+            elif str(r["category"] or "") not in _AMBIGUOUS_CATEGORIES and not _BROWSER_APP_RE.search(app_s):
+                continue
+            ranked.append(
+                (
+                    dur * (1.05 - pred_conf),
+                    {
+                        "app": app_s,
+                        "title": title_s,
+                        "category": str(r["category"] or ""),
+                        "group": r["group_name"],
+                        "seconds": int(round(dur)),
+                        "predictedGroup": pred_group,
+                        "confidence": pred_conf,
+                        "because": because,
+                    },
+                )
             )
-            if len(review_queue) >= 20:
-                break
+        ranked.sort(key=lambda item: -item[0])
+        review_queue = [item for _, item in ranked[:20]]
 
         return {
             "peakHours": peak_hours,
@@ -1265,19 +1395,104 @@ class ActivityStore:
             "reviewQueue": review_queue,
         }
 
-    def relabel_events(self, app: str, title: str, new_group: str) -> int:
-        """Update past matching spans to the new group and AI Learned category."""
+    def query_coach(self, days: int = 14, now_ts: Optional[float] = None) -> Dict[str, Any]:
+        """Focus sessions and reminders over the last days, and what came of them."""
+        now = now_ts if now_ts is not None else _dt.datetime.now().timestamp()
+        num_days = max(1, int(days))
+        today = _dt.datetime.fromtimestamp(now).date()
+        dates = [today - _dt.timedelta(days=n) for n in range(num_days - 1, -1, -1)]
+        since = _dt.datetime.combine(dates[0], _dt.time.min).timestamp()
+        daily = {
+            d.isoformat(): {"date": d.isoformat(), "sessions": 0, "finished": 0, "followed": 0, "ignored": 0} for d in dates
+        }
+        sessions = {"started": 0, "finished": 0, "focusSec": 0, "driftSec": 0, "breaksTaken": 0, "breaksDue": 0}
+        for row in self._conn.execute(
+            "SELECT * FROM coach_sessions WHERE start_ts >= ? AND start_ts <= ? ORDER BY start_ts", (since, now)
+        ):
+            sessions["started"] += 1
+            sessions["finished"] += int(row["finished"])
+            sessions["focusSec"] += int(row["focus_sec"])
+            sessions["driftSec"] += int(row["drift_sec"])
+            if row["break_taken"] is not None:
+                sessions["breaksDue"] += 1
+                sessions["breaksTaken"] += int(row["break_taken"])
+            day = daily.get(_dt.datetime.fromtimestamp(row["start_ts"]).date().isoformat())
+            if day is not None:
+                day["sessions"] += 1
+                day["finished"] += int(row["finished"])
+        reminders = {kind: {"sent": 0, "followed": 0, "ignored": 0} for kind in COACH_KINDS}
+        recent: List[Dict[str, Any]] = []
+        for row in self._conn.execute(
+            "SELECT ts, kind, outcome FROM coach_prompts WHERE ts >= ? AND ts <= ? ORDER BY ts DESC", (since, now)
+        ):
+            if row["kind"] not in reminders:
+                continue
+            reminders[row["kind"]]["sent"] += 1
+            if len(recent) < 12:
+                recent.append({"ts": int(row["ts"]), "kind": row["kind"], "outcome": row["outcome"]})
+            if row["outcome"] in ("followed", "ignored"):
+                reminders[row["kind"]][row["outcome"]] += 1
+                day = daily.get(_dt.datetime.fromtimestamp(row["ts"]).date().isoformat())
+                if day is not None:
+                    day[row["outcome"]] += 1
+        return {
+            "days": num_days, "sessions": sessions, "reminders": reminders,
+            "daily": [daily[d.isoformat()] for d in dates], "recent": recent,
+        }
+
+    def rescore_uncertain(
+        self,
+        classifier: "Classifier",
+        ml_model: Any,
+        ml_config: Optional[Dict[str, Any]],
+        since_ts: float,
+        window: Optional[Tuple[str, str]] = None,
+    ) -> int:
+        """Decide again about past windows with what the model knows now.
+
+        Spans marked by hand and session time are left alone. With window, only
+        that (app, title) is looked at.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT DISTINCT app, title, category, group_name FROM spans
+            WHERE is_afk = 0 AND override_group IS NULL AND end_ts > ? AND title != ? AND category NOT LIKE '% Session'
+            """
+            + (" AND app = ? AND title = ?" if window else ""),
+            (float(since_ts), PRIVATE_WINDOW_TITLE, *(window or ())),
+        ).fetchall()
+        changed = 0
+        for row in rows:
+            d = classifier.decide(row["app"], row["title"], ml_model=ml_model, ml_config=ml_config)
+            if (d["category"], d["group"]) == (row["category"], row["group_name"]):
+                continue
+            changed += self._conn.execute(
+                """
+                UPDATE spans SET category = ?, group_name = ?
+                WHERE app = ? AND title = ? AND category = ? AND group_name = ?
+                  AND is_afk = 0 AND override_group IS NULL AND end_ts > ?
+                """,
+                (d["category"], d["group"], row["app"], row["title"], row["category"], row["group_name"], float(since_ts)),
+            ).rowcount
+        self._conn.commit()
+        return changed
+
+    def relabel_events(self, app: str, title: str, new_group: str, category: Optional[str] = None) -> int:
+        """Move past spans of one window to a group.
+
+        With category (from Classifier.decide) the label is the model's to keep,
+        so the spans stay open to being decided again if it is undone.
+        """
         norm = normalize_group(new_group)
         if norm is None:
             raise ValueError(f"Invalid group for relabel_events: {new_group!r}")
-        new_cat = ai_category_for_group(norm)
         cur = self._conn.execute(
             """
             UPDATE spans
             SET group_name = ?, override_group = ?, category = ?
-            WHERE app = ? AND title = ?
+            WHERE app = ? AND title = ? AND is_afk = 0
             """,
-            (norm, norm, new_cat, app or "", title or ""),
+            (norm, None if category else norm, category or ai_category_for_group(norm), app or "", title or ""),
         )
         self._conn.commit()
         return int(cur.rowcount)
@@ -1287,10 +1502,14 @@ class ActivityStore:
         if scope == "today":
             day_start, _ = local_day_bounds(now_ts)
             cur = self._conn.execute("DELETE FROM spans WHERE end_ts > ?", (float(day_start),))
+            self._conn.execute("DELETE FROM coach_sessions WHERE start_ts >= ?", (float(day_start),))
+            self._conn.execute("DELETE FROM coach_prompts WHERE ts >= ?", (float(day_start),))
             self._conn.commit()
             return int(cur.rowcount)
         if scope == "all":
             cur = self._conn.execute("DELETE FROM spans")
+            self._conn.execute("DELETE FROM coach_sessions")
+            self._conn.execute("DELETE FROM coach_prompts")
             self._conn.commit()
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             return int(cur.rowcount)
@@ -1304,17 +1523,18 @@ class ActivityStore:
                 app,
                 title,
                 category,
+                group_name,
                 SUM(MAX(0.0, MIN(end_ts, ?) - MAX(start_ts, ?))) AS dur
             FROM spans
             WHERE is_afk = 0 AND end_ts > ? AND start_ts < ?
-            GROUP BY app, title, category
+            GROUP BY app, title, category, group_name
             """,
             (float(now_ts), float(day_start), float(day_start), float(now_ts)),
         ).fetchall()
 
         total = 0.0
         for row in rows:
-            if rule_matches(rule, row["app"], row["title"], row["category"]):
+            if rule_matches(rule, row["app"], row["title"], row["category"], row["group_name"]):
                 total += float(row["dur"] or 0.0)
         return total
 

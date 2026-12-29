@@ -38,6 +38,7 @@ Panel {
 
   // Material Design Nerd Font glyphs
   readonly property string iconGlyph: "󰓾"
+  readonly property string breakGlyph: "󰅶"
   readonly property string dashboardGlyph: "󰊓"
 
   // Right-click on the bar icon flips this and saves it with the widget.
@@ -57,6 +58,22 @@ Panel {
     ? fg.alert
     : ({ level: "none", ruleId: "", ruleName: "", remainingSec: 0 })
 
+  readonly property var coachInfo: fg && fg.coach
+    ? fg.coach
+    : ({ phase: "idle", leftSec: 0, totalSec: 0, paused: "", focusMinutes: 50, breakMinutes: 10 })
+  readonly property string phase: daemonReady ? String(coachInfo.phase || "idle") : "idle"
+  readonly property int phaseLeftSec: Math.max(0, Number(coachInfo.leftSec || 0))
+  // Lengths being picked; saved when the session starts.
+  property int focusMinutes: 50
+  property int breakMinutes: 10
+  property bool lengthsPicked: false
+  onCoachInfoChanged: readLengths()
+  function readLengths() {
+    if (lengthsPicked) return
+    focusMinutes = Number(coachInfo.focusMinutes || 50)
+    breakMinutes = Number(coachInfo.breakMinutes || 10)
+  }
+
   readonly property string alertLevel: String(alertInfo.level || "none")
   readonly property bool isAlerting: daemonReady && (alertLevel === "warn" || alertLevel === "blocked")
   readonly property color alertTint: alertLevel === "blocked" ? root.urgent : root.playTint
@@ -75,16 +92,24 @@ Panel {
   readonly property string activeWindowTitle: String(activeInfo.title || "").trim()
   readonly property string activeGroup: String(activeInfo.group || "neutral").toLowerCase()
   readonly property string activeOverride: String(activeInfo.override || "auto").toLowerCase()
-  readonly property bool hasActiveApp: daemonReady && !isAfk && activeAppName !== ""
+  // How the front window was decided, in one line.
+  readonly property string decisionText: {
+    var source = String(activeInfo.source || "default")
+    if (source === "override" || source === "taught") return strings.t("why.you")
+    if (source === "session") return strings.t("why.session")
+    if (source === "keyword") return strings.t("why.keyword")
+    if (source === "privacy") return strings.t("why.private")
+    if (activeInfo.unsure === true) return strings.t("why.unsure")
+    if (source === "ml") {
+      var sure = Commons.I18n.formatNumber(Math.round(Number(activeInfo.confidence || 0) * 100))
+      var words = (activeInfo.because || []).join(", ")
+      return words !== "" ? strings.t("why.aiWords").arg(sure).arg(words) : strings.t("why.ai").arg(sure)
+    }
+    if (source === "rule") return strings.t("why.rule")
+    return ""
+  }
 
-  readonly property bool hasStudySession: Boolean(
-    activeInfo.appOverride
-    && (String(activeInfo.appOverride.group || "") === "work" || String(activeInfo.appOverride.group || "") === "productivity")
-    && Number(activeInfo.appOverride.remainingSec || 0) > 0
-  )
-  readonly property int studyRemainingSec: hasStudySession
-    ? Math.max(0, Number(activeInfo.appOverride.remainingSec || 0))
-    : 0
+  readonly property bool hasActiveApp: daemonReady && !isAfk && activeAppName !== ""
 
   readonly property string modeBadgeText: enforcementMode === "remind"
     ? strings.t("panel.mode.remind")
@@ -94,6 +119,8 @@ Panel {
 
   readonly property string heroTitle: {
     if (!daemonReady) return strings.t("panel.title")
+    if (phase === "focus") return strings.t("hero.focusLeft").arg(countdown(phaseLeftSec))
+    if (phase === "break") return strings.t("hero.breakLeft").arg(countdown(phaseLeftSec))
     if (playBankEmpty) return strings.t("hero.playEmpty")
     if (playBankEnabled) return strings.t("hero.playLeft").arg(Shared.formatDuration(playBankRemSec))
     if (trackedFocusSec > 0) return strings.t("hero.productive").arg(Commons.I18n.formatNumber(workSharePct))
@@ -101,6 +128,12 @@ Panel {
   }
   readonly property string heroMeta: {
     if (!daemonReady) return strings.t("panel.offline")
+    if (phase === "break") return strings.t("hero.breakMeta")
+    if (phase === "focus") {
+      if (coachInfo.paused === "leisure") return strings.t("hero.pausedLeisure")
+      if (coachInfo.paused === "away") return strings.t("hero.pausedAway")
+      return strings.t("hero.focusMeta")
+    }
     if (trackedFocusSec <= 0) return strings.t("summary.empty")
     return playBankEnabled
       ? strings.t("hero.productive").arg(Commons.I18n.formatNumber(workSharePct))
@@ -111,6 +144,7 @@ Panel {
     if (!daemonReady) return ""
     if (alertLevel === "blocked") return strings.t("bar.blocked")
     if (alertLevel === "warn") return Shared.formatDuration(alertInfo.remainingSec)
+    if (phase !== "idle") return countdown(phaseLeftSec)
     if (playBankEnabled) return Shared.formatDuration(playBankRemSec)
     if (trackedFocusSec > 0) return Commons.I18n.formatNumber(workSharePct) + "%"
     return ""
@@ -134,6 +168,11 @@ Panel {
       .arg(cat)
       .arg(workStr)
       .arg(playStr)
+  }
+
+  // Rounded up, so a 50 minute session opens on 50m and never shows 0m early.
+  function countdown(seconds) {
+    return Shared.formatDuration(Math.ceil(Math.max(0, seconds) / 60) * 60)
   }
 
   function friendlyAppName(appId) {
@@ -174,16 +213,26 @@ Panel {
     if (root.fg && root.hasActiveApp) root.fg.setOverride(key)
   }
 
-  function toggleStudy() {
-    if (!root.fg || !root.hasActiveApp) return
-    if (root.hasStudySession) {
-      root.fg.setAppOverride(root.activeAppName, "auto", 0)
-      return
-    }
-    // A choice made for this one window would win over the session, so clear
-    // it, but only once the session protects the window from its limits.
-    root.fg.setAppOverride(root.activeAppName, "productivity", 60)
-    root.fg.setOverride("auto")
+  function toggleSession() {
+    if (!root.fg) return
+    if (root.phase === "idle") root.fg.session("start", root.focusMinutes, root.breakMinutes)
+    else root.fg.session("stop", 0, 0)
+  }
+
+  function extendSession() {
+    if (root.fg) root.fg.session("extend", 0, 0)
+  }
+
+  // Steps of 5, except for breaks shorter than that.
+  function stepLength(which, direction) {
+    lengthsPicked = true
+    if (which === "focusLength") focusMinutes = Math.max(5, Math.min(240, nextFive(focusMinutes, direction)))
+    else if (direction < 0 ? breakMinutes <= 5 : breakMinutes < 5) breakMinutes = Math.max(1, breakMinutes + direction)
+    else breakMinutes = Math.min(60, nextFive(breakMinutes, direction))
+  }
+
+  function nextFive(minutes, direction) {
+    return direction > 0 ? (Math.floor(minutes / 5) + 1) * 5 : (Math.ceil(minutes / 5) - 1) * 5
   }
 
   function toggleEnforcement() {
@@ -199,8 +248,13 @@ Panel {
   readonly property var cursorTargets: {
     var targets = ["dashboard"]
     if (isAlerting) targets.push("snooze")
-    if (hasActiveApp) targets.push("group", "study")
-    if (daemonReady) targets.push("enforce")
+    if (hasActiveApp) targets.push("group")
+    if (daemonReady) {
+      targets.push("session")
+      if (phase === "idle") targets.push("focusLength", "breakLength")
+      else if (phase === "break") targets.push("extend")
+      targets.push("enforce")
+    }
     return targets
   }
   onCursorTargetsChanged: if (cursorTargets.indexOf(cursorTarget) < 0) cursorTarget = "dashboard"
@@ -220,6 +274,8 @@ Panel {
       if (cursorTarget === "group") groupCursor = Math.max(0, groupKeys.indexOf(chosenGroup))
     } else if (cursorTarget === "group") {
       groupCursor = Math.max(0, Math.min(groupKeys.length - 1, groupCursor + dx))
+    } else if (cursorTarget === "focusLength" || cursorTarget === "breakLength") {
+      stepLength(cursorTarget, dx)
     }
   }
 
@@ -228,7 +284,8 @@ Panel {
     if (cursorTarget === "dashboard") launchDashboard()
     else if (cursorTarget === "snooze") snooze()
     else if (cursorTarget === "group") chooseGroup(groupKeys[groupCursor])
-    else if (cursorTarget === "study") toggleStudy()
+    else if (cursorTarget === "session") toggleSession()
+    else if (cursorTarget === "extend") extendSession()
     else if (cursorTarget === "enforce") toggleEnforcement()
   }
 
@@ -240,6 +297,47 @@ Panel {
     elide: Text.ElideRight
   }
 
+  // "-  Focus 50m  +"
+  component LengthPicker: CursorSurface {
+    id: picker
+    property string target: ""
+    property string label: ""
+    implicitHeight: lessButton.implicitHeight + Style.space(6)
+    foreground: root.foreground
+    bordered: true
+    hasCursor: root.cursorOn(target)
+
+    HoverHandler { onHoveredChanged: if (hovered) root.pointAt(picker.target) }
+
+    PanelActionButton {
+      id: lessButton
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(3)
+      anchors.verticalCenter: parent.verticalCenter
+      iconText: "󰍴"
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+      onClicked: root.stepLength(picker.target, -1)
+    }
+    Label {
+      anchors.left: lessButton.right
+      anchors.right: moreButton.left
+      anchors.verticalCenter: parent.verticalCenter
+      horizontalAlignment: Text.AlignHCenter
+      text: picker.label
+    }
+    PanelActionButton {
+      id: moreButton
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(3)
+      anchors.verticalCenter: parent.verticalCenter
+      iconText: "󰐕"
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+      onClicked: root.stepLength(picker.target, 1)
+    }
+  }
+
   // A labeled on/off row; the whole row is the click target.
   component SwitchRow: CursorSurface {
     id: switchRow
@@ -249,7 +347,9 @@ Panel {
     property bool checked: false
     signal toggled()
 
-    width: parent ? parent.width : implicitWidth
+    // The highlight reaches past the text, so the text lines up with the rest.
+    x: -Style.space(8)
+    width: parent ? parent.width + Style.space(16) : implicitWidth
     implicitHeight: switchLabels.implicitHeight + Style.space(12)
     foreground: root.foreground
     hasCursor: root.cursorOn(target)
@@ -298,6 +398,8 @@ Panel {
     if (!opened) return
     cursorActive = false
     cursorTarget = "dashboard"
+    lengthsPicked = false
+    readLengths()
     if (fg) fg.refresh()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
@@ -306,7 +408,7 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.iconGlyph
+    text: root.phase === "break" ? root.breakGlyph : root.iconGlyph
     labelText: !vertical && (root.minutesVisible || root.alertLevel === "blocked") ? root.barLabel : ""
     active: root.isAlerting
     useActiveColor: true
@@ -348,14 +450,14 @@ Panel {
         spacing: Style.space(12)
 
         PanelHero {
-          foreground: root.playBankEmpty ? root.urgent : root.foreground
+          foreground: root.playBankEmpty && root.phase === "idle" ? root.urgent : root.foreground
           fontFamily: root.fontFamily
           title: root.heroTitle
           meta: root.heroMeta
           iconOpacity: root.daemonReady ? 1.0 : 0.5
           iconComponent: Component {
             Label {
-              text: root.iconGlyph
+              text: root.phase === "break" ? root.breakGlyph : root.iconGlyph
               color: root.isAlerting ? root.alertTint : root.foreground
               font.pixelSize: Style.font.display
             }
@@ -544,6 +646,123 @@ Panel {
               }
             }
           }
+
+          Label {
+            visible: root.hasActiveApp && root.decisionText !== ""
+            width: parent.width
+            maximumLineCount: 1
+            text: root.decisionText
+            color: root.activeInfo.unsure === true ? root.playTint : root.dim
+            font.pixelSize: Style.font.bodySmall
+          }
+        }
+
+        PanelSeparator {
+          visible: root.daemonReady
+          width: parent.width
+          foreground: root.foreground
+        }
+
+        // Focus session: pick the lengths, then watch it run
+        Column {
+          visible: root.daemonReady
+          width: parent.width
+          spacing: Style.space(8)
+
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(sessionLabels.implicitHeight, sessionButtons.implicitHeight)
+
+            Column {
+              id: sessionLabels
+              anchors.left: parent.left
+              anchors.right: sessionButtons.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(2)
+
+              Label {
+                width: parent.width
+                font.bold: true
+                text: root.phase === "break" ? strings.t("session.break") : strings.t("session.title")
+              }
+              Label {
+                width: parent.width
+                color: root.dim
+                font.pixelSize: Style.font.bodySmall
+                text: root.phase === "idle"
+                  ? strings.t("session.idle")
+                  : strings.t("session.of").arg(root.countdown(Number(root.coachInfo.totalSec || 0)))
+              }
+            }
+
+            Row {
+              id: sessionButtons
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+
+              Button {
+                text: root.phase === "idle"
+                  ? strings.t("session.start")
+                  : (root.phase === "break" ? strings.t("session.skip") : strings.t("session.stop"))
+                fontFamily: root.fontFamily
+                fontSize: Style.font.bodySmall
+                foreground: root.foreground
+                bordered: true
+                selected: root.phase === "idle"
+                hasCursor: root.cursorOn("session")
+                onHovered: function(on) { if (on) root.pointAt("session") }
+                onClicked: root.toggleSession()
+              }
+              Button {
+                visible: root.phase === "break"
+                text: strings.t("session.extend")
+                fontFamily: root.fontFamily
+                fontSize: Style.font.bodySmall
+                foreground: root.foreground
+                bordered: true
+                hasCursor: root.cursorOn("extend")
+                onHovered: function(on) { if (on) root.pointAt("extend") }
+                onClicked: root.extendSession()
+              }
+            }
+          }
+
+          Row {
+            id: lengthRow
+            visible: root.phase === "idle"
+            width: parent.width
+            spacing: Style.space(6)
+
+            LengthPicker {
+              width: (lengthRow.width - lengthRow.spacing) / 2
+              target: "focusLength"
+              label: strings.t("session.focusLength").arg(Shared.formatDuration(root.focusMinutes * 60))
+            }
+            LengthPicker {
+              width: (lengthRow.width - lengthRow.spacing) / 2
+              target: "breakLength"
+              label: strings.t("session.breakLength").arg(Shared.formatDuration(root.breakMinutes * 60))
+            }
+          }
+
+          Rectangle {
+            visible: root.phase !== "idle"
+            width: parent.width
+            height: Style.space(4)
+            radius: Style.cornerRadius > 0 ? height / 2 : 0
+            color: Util.alpha(root.foreground, 0.12)
+
+            Rectangle {
+              readonly property real total: Math.max(1, Number(root.coachInfo.totalSec || 0))
+              width: Math.round(parent.width * Math.max(0, Math.min(1, 1 - root.phaseLeftSec / total)))
+              height: parent.height
+              radius: parent.radius
+              color: root.phase === "break" || root.coachInfo.paused ? root.playTint : root.workTint
+              Behavior on width { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
+            }
+          }
         }
 
         PanelSeparator {
@@ -556,17 +775,6 @@ Panel {
           visible: root.daemonReady
           width: parent.width
           spacing: Style.space(2)
-
-          SwitchRow {
-            visible: root.hasActiveApp
-            target: "study"
-            title: strings.t("study.title")
-            hint: root.hasStudySession
-              ? strings.t("study.on").arg(Shared.formatDuration(root.studyRemainingSec))
-              : strings.t("study.off")
-            checked: root.hasStudySession
-            onToggled: root.toggleStudy()
-          }
 
           SwitchRow {
             visible: root.daemonReady

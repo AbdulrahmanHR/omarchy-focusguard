@@ -13,14 +13,21 @@
   },
   "warningsMinutes": [5, 1],
   "snoozeMinutes": 5,
+  "coach": {
+    "focusMinutes": 50,
+    "breakMinutes": 10,
+    "nudgeEnabled": true,
+    "nudgeMinutes": 30,
+    "standEnabled": true,
+    "standMinutes": 60
+  },
   "studyKeywords": [],
   "privacy": {
     "redactPrivateWindows": true
   },
   "ml": {
     "enabled": true,
-    "confidenceThreshold": 0.72,
-    "minExamples": 6
+    "confidenceThreshold": 0.72
   },
   "categories": [
     {

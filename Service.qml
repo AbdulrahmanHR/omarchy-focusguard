@@ -45,6 +45,7 @@ Item {
     playBankEnabled: true
   })
   property string enforcementMode: "enforce"
+  property var coach: ({ phase: "idle", leftSec: 0, totalSec: 0, paused: "", focusMinutes: 50, breakMinutes: 10 })
   property bool afk: false
   property var alert: ({
     level: "none",
@@ -91,6 +92,15 @@ Item {
     var normalized = String(mode) === "remind" ? "remind" : "enforce"
     root.enforcementMode = normalized
     sendCommand({ cmd: "set_enforcement", mode: normalized })
+  }
+
+  // action: start, stop (a break too), skip (a break only), extend, dismiss, or
+  // seen; "stop:12" acts only on session 12.
+  function session(action, focusMinutes, breakMinutes) {
+    var msg = { cmd: "session", action: String(action || "") }
+    if (focusMinutes > 0) msg.focus = Math.round(focusMinutes)
+    if (breakMinutes > 0) msg["break"] = Math.round(breakMinutes)
+    return sendCommand(msg)
   }
 
   function setOverride(group) {
@@ -150,7 +160,7 @@ Item {
         dailyMinutes: Math.max(0, Number(dailyMinutes === undefined ? 30 : dailyMinutes)),
         usePlayBank: false,
         schedule: null,
-        action: m === "remind" ? "notify" : "close"
+        action: "close"
       }
     })
   }
@@ -192,7 +202,12 @@ Item {
         category: String(msg.active.category || "Uncategorized"),
         group: String(msg.active.group || "neutral"),
         override: String(msg.active.override || "auto"),
-        appOverride: appOv
+        appOverride: appOv,
+        source: String(msg.active.source || "default"),
+        confidence: Number(msg.active.confidence || 0),
+        guess: String(msg.active.guess || ""),
+        because: Array.isArray(msg.active.because) ? msg.active.because.slice(0, 3).map(String) : [],
+        unsure: msg.active.unsure === true
       }
     }
     if (msg.today && typeof msg.today === "object") {
@@ -211,6 +226,16 @@ Item {
     }
     if (typeof msg.afk === "boolean") {
       root.afk = msg.afk
+    }
+    if (msg.coach && typeof msg.coach === "object") {
+      root.coach = {
+        phase: String(msg.coach.phase || "idle"),
+        leftSec: Number(msg.coach.leftSec || 0),
+        totalSec: Number(msg.coach.totalSec || 0),
+        paused: String(msg.coach.paused || ""),
+        focusMinutes: Number(msg.coach.focusMinutes || 50),
+        breakMinutes: Number(msg.coach.breakMinutes || 10)
+      }
     }
     if (msg.alert && typeof msg.alert === "object") {
       root.alert = {
@@ -328,6 +353,7 @@ Item {
         afk: root.afk,
         active: root.active,
         today: root.today,
+        coach: root.coach,
         alert: root.alert
       })
     }
@@ -347,6 +373,12 @@ Item {
       }
       root.setOverride(normalized)
       return normalized
+    }
+
+    function session(action: string): string {
+      var known = ["start", "stop", "skip", "extend", "dismiss", "seen"]
+      if (!/^[a-z]+(:[0-9]+)?$/.test(action) || known.indexOf(action.split(":")[0]) < 0) return "use: " + known.join(", ")
+      return root.session(action, 0, 0) ? action : "not-running"
     }
 
     function study(app: string, minutes: int): string {

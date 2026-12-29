@@ -10,11 +10,11 @@
     },
     insights: {
       title: "Insights & AI Model",
-      subtitle: "Focus patterns, distraction triggers, and local self-training classifier",
+      subtitle: "Focus sessions, reminders, distraction triggers, and local self-training classifier",
     },
     limits: {
       title: "Limits & Controls",
-      subtitle: "Enforcement mode, Leisure Bank, study keywords, and limit rules",
+      subtitle: "Enforcement mode, focus sessions, Leisure Bank, study keywords, and limit rules",
     },
     categories: {
       title: "Categories",
@@ -33,6 +33,7 @@
     topSearch: "",
     overview: null,
     insights: null,
+    coach: null,
     config: null,
     heartbeatTimer: null,
   };
@@ -135,7 +136,7 @@
     if (g === "work" || g === "productivity") return "var(--green)";
     if (g === "play") return "var(--red)";
     if (g === "afk") return "color-mix(in srgb, var(--muted) 40%, transparent)";
-    return "var(--accent)";
+    return "var(--neutral)";
   }
 
   function groupPillClass(group) {
@@ -156,7 +157,7 @@
     container.appendChild(toast);
     window.setTimeout(() => {
       if (toast.parentNode) toast.parentNode.removeChild(toast);
-    }, 3200);
+    }, kind === "error" ? 8000 : 3200);
   }
 
   const tooltipNode = $("chart-tooltip");
@@ -221,12 +222,15 @@
     try {
       const theme = await apiGet("/api/theme");
       const rootStyle = document.documentElement.style;
-      const keys = ["bg", "surface", "fg", "muted", "accent", "green", "red", "yellow"];
+      const colors = ["accent", "green", "red", "yellow", "neutral"];
+      const keys = ["bg", "surface", "fg", "muted", "on-accent", "on-red", ...colors, ...colors.map((c) => c + "-text")];
       for (const k of keys) {
         if (typeof theme[k] === "string" && theme[k].trim()) {
           rootStyle.setProperty("--" + k, theme[k].trim());
         }
       }
+      // Lets the browser draw its own parts (time pickers, scrollbars) to match.
+      if (theme["color-scheme"]) rootStyle.colorScheme = theme["color-scheme"];
     } catch (_) {
       // Fallback CSS variables remain active
     }
@@ -261,12 +265,25 @@
     renderOverview();
   }
 
+  function insightDays() {
+    return state.range === "month" ? 30 : state.range === "week" ? 7 : 14;
+  }
+
   async function loadInsights() {
-    const days = state.range === "month" ? 30 : state.range === "week" ? 7 : 14;
-    const data = await apiGet("/api/insights?days=" + days);
+    const data = await apiGet("/api/insights?days=" + insightDays());
     state.insights = data;
     renderInsights();
     renderStreakKpi();
+  }
+
+  async function loadCoach() {
+    try {
+      state.coach = await apiGet("/api/coach?days=" + insightDays());
+    } catch (err) {
+      if (!state.coach) $("coach-empty").textContent = "Could not load your sessions. Press Refresh to try again.";
+      throw err;
+    }
+    renderCoach();
   }
 
   async function loadConfig() {
@@ -278,22 +295,53 @@
 
   async function refreshAll() {
     try {
-      await Promise.all([loadOverview(), loadInsights(), loadConfig()]);
+      await Promise.all([loadOverview(), loadInsights(), loadCoach(), loadConfig()]);
     } catch (err) {
       showToast(err.message || "Failed to load dashboard data", "error");
     }
   }
 
+  // Only what was edited, one level deep into settings groups.
+  function configChanges(before, after) {
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const isGroup = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+    const changes = {};
+    for (const key of Object.keys(after)) {
+      if (same(before[key], after[key])) continue;
+      if (!isGroup(before[key]) || !isGroup(after[key])) {
+        changes[key] = after[key];
+        continue;
+      }
+      changes[key] = {};
+      for (const sub of Object.keys(after[key])) {
+        if (!same(before[key][sub], after[key][sub])) changes[key][sub] = after[key][sub];
+      }
+    }
+    return changes;
+  }
+
   async function saveConfigAndReload(nextCfg, successMsg) {
+    await postConfig({ changes: configChanges(state.config || {}, nextCfg) }, successMsg);
+  }
+
+  // Rules, categories, and keywords are saved one item at a time, so a page that
+  // was open for a while cannot bring back or drop the others.
+  async function saveListItem(edit, successMsg) {
+    return postConfig({ edit }, successMsg);
+  }
+
+  async function postConfig(body, successMsg) {
     try {
-      await apiPost("/api/config", nextCfg);
-      state.config = nextCfg;
+      const res = await apiPost("/api/config", body);
+      state.config = res.config;
       renderLimitsView();
       renderCategoriesView();
       showToast(successMsg || "Configuration saved", "success");
+      return true;
     } catch (err) {
       showToast(err.message || "Failed to save configuration", "error");
       await loadConfig().catch(() => {});
+      return false;
     }
   }
 
@@ -448,7 +496,8 @@
         class: "timeline-span",
       });
 
-      const appName = sp.isAfk ? "Away (AFK)" : (sp.app || "Unknown App");
+      const more = Number(sp.merged || 1) - 1;
+      const appName = sp.isAfk ? "Away (AFK)" : (sp.app || "Unknown App") + (more > 0 ? " and " + more + " more windows" : "");
       const titleText = sp.isAfk ? "Idle / Away" : (sp.title || "(no title)");
       const catText = sp.isAfk ? "AFK" : (sp.category || "Uncategorized");
       const rangeText = fmtClock(s) + " – " + fmtClock(e) + " (" + fmtDuration(e - s) + ")";
@@ -616,16 +665,15 @@
       return;
     }
 
-    const palette = [
-      "var(--green)",
-      "var(--accent)",
-      "var(--red)",
-      "var(--yellow)",
-      "color-mix(in srgb, var(--green) 65%, var(--accent))",
-      "color-mix(in srgb, var(--red) 65%, var(--yellow))",
-      "color-mix(in srgb, var(--accent) 65%, var(--fg))",
-      "var(--muted)",
-    ];
+    // A slice is a shade of its group's color, so Focus never looks like Neutral.
+    const shades = [100, 74, 52, 36];
+    const seenInGroup = new Map();
+    const sliceColor = (group) => {
+      const base = groupColorVar(group);
+      const nth = seenInGroup.get(base) || 0;
+      seenInGroup.set(base, nth + 1);
+      return "color-mix(in srgb, " + base + " " + shades[Math.min(nth, shades.length - 1)] + "%, var(--surface))";
+    };
 
     const size = 180;
     const cx = size / 2;
@@ -646,13 +694,11 @@
     }));
 
     let offset = 0;
-    list.forEach((cat, idx) => {
+    list.forEach((cat) => {
       const sec = Number(cat.seconds || 0);
       const frac = sec / total;
       const dashLen = frac * circ;
-      const color = idx < 4 && cat.group
-        ? (cat.group === "work" ? palette[idx % 2 === 0 ? 0 : 4] : cat.group === "play" ? palette[idx % 2 === 0 ? 2 : 5] : palette[1])
-        : palette[idx % palette.length];
+      const color = sliceColor(cat.group);
 
       const seg = svgEl("circle", {
         cx,
@@ -778,6 +824,275 @@
     renderReviewQueue(data.reviewQueue || []);
   }
 
+  // Reminder kinds in the order a day usually brings them, in the user's words.
+  const COACH_KINDS = [
+    { kind: "nudge", label: "Time to do something useful", hint: "A while without Focus" },
+    { kind: "stand", label: "Get up", hint: "A long time without a pause" },
+    { kind: "drift", label: "You drifted", hint: "Leisure during a session" },
+    { kind: "break", label: "Take the break", hint: "Focus time reached" },
+    { kind: "resume", label: "Break is over", hint: "Time to start again" },
+  ];
+
+  function countOf(value) {
+    return Math.max(0, Math.round(Number(value) || 0));
+  }
+
+  // Splits a reminder count into followed, ignored, and not decided yet.
+  function reminderCounts(raw) {
+    const followed = countOf(raw && raw.followed);
+    const ignored = countOf(raw && raw.ignored);
+    const sent = Math.max(countOf(raw && raw.sent), followed + ignored);
+    return { sent, followed, ignored, open: sent - followed - ignored };
+  }
+
+  function renderCoach() {
+    const data = state.coach;
+    if (!data) return;
+
+    const sessions = data.sessions || {};
+    const kinds = COACH_KINDS.map((k) => ({ ...k, ...reminderCounts((data.reminders || {})[k.kind]) }));
+    const total = { sent: 0, followed: 0, ignored: 0, open: 0 };
+    for (const k of kinds) for (const key of Object.keys(total)) total[key] += k[key];
+
+    const days = countOf(data.days);
+    $("coach-desc").textContent = "Last " + days + " days: how often you finish a session and act on a reminder";
+
+    const empty = countOf(sessions.started) === 0 && total.sent === 0;
+    $("coach-body").classList.toggle("hidden", empty);
+    const emptyNode = $("coach-empty");
+    emptyNode.classList.toggle("hidden", !empty);
+    if (empty) {
+      clearNode(emptyNode);
+      emptyNode.appendChild(el("div", { className: "coach-empty-title", textContent: "No focus sessions in the last " + days + " days" }));
+      emptyNode.appendChild(el("div", {
+        textContent: "Start one from the FocusGuard icon in the bar. Your sessions, breaks, and reminders will show up here.",
+      }));
+      return;
+    }
+
+    renderCoachStats(sessions, total);
+    renderCoachDaily(Array.isArray(data.daily) ? data.daily : []);
+    renderCoachKinds(kinds);
+    renderCoachRecent(Array.isArray(data.recent) ? data.recent : []);
+  }
+
+  function renderCoachStats(sessions, total) {
+    const container = $("coach-stats");
+    clearNode(container);
+
+    const started = countOf(sessions.started);
+    const finished = countOf(sessions.finished);
+    const due = countOf(sessions.breaksDue);
+    const taken = countOf(sessions.breaksTaken);
+    const drift = countOf(sessions.driftSec);
+
+    const tile = (label, value, sub) => el("div", { className: "mini-stat" }, [
+      el("span", { className: "mini-stat-label", textContent: label }),
+      el("span", { className: "mini-stat-val", textContent: value }),
+      el("span", { className: "kpi-sub", textContent: sub }),
+    ]);
+    const outOf = (part, whole) => (whole > 0 ? part + " of " + whole : "None yet");
+
+    container.appendChild(tile(
+      "Sessions finished",
+      outOf(finished, started),
+      started === 0 ? "No session started" : finished >= started ? "Every one you started" : (started - finished) + " not finished"
+    ));
+    container.appendChild(tile(
+      "Focus time in sessions",
+      fmtDuration(sessions.focusSec),
+      drift > 0 ? fmtDuration(drift) + " drifted to Leisure" : "No time lost to Leisure"
+    ));
+    container.appendChild(tile(
+      "Breaks taken",
+      outOf(taken, due),
+      due === 0 ? "No break was due" : taken >= due ? "Every one that was due" : (due - taken) + " not taken"
+    ));
+    container.appendChild(tile(
+      "Reminders followed",
+      outOf(total.followed, total.sent),
+      total.sent === 0 ? "No reminder sent" : total.ignored + " ignored" + (total.open > 0 ? ", " + total.open + " undecided" : "")
+    ));
+  }
+
+  function shortDay(dateStr) {
+    const text = String(dateStr || "");
+    return text.length >= 10 ? text.slice(5) : text;
+  }
+
+  // Followed grows up and ignored grows down from one zero line, on one scale,
+  // so the two read apart without color.
+  function renderCoachDaily(daily) {
+    const container = $("coach-chart");
+    const tbody = $("coach-table-body");
+    clearNode(container);
+    clearNode(tbody);
+
+    const series = daily.map((d) => ({
+      date: String(d.date || ""),
+      sessions: countOf(d.sessions),
+      finished: countOf(d.finished),
+      followed: countOf(d.followed),
+      ignored: countOf(d.ignored),
+    }));
+
+    for (const d of [...series].reverse()) {
+      tbody.appendChild(el("tr", null, [
+        el("th", { scope: "row", textContent: shortDay(d.date) }),
+        el("td", { textContent: d.sessions > 0 ? d.finished + " of " + d.sessions : "–" }),
+        el("td", { textContent: d.followed }),
+        el("td", { textContent: d.ignored }),
+      ]));
+    }
+
+    const followed = series.reduce((acc, d) => acc + d.followed, 0);
+    const ignored = series.reduce((acc, d) => acc + d.ignored, 0);
+    if (followed + ignored === 0) {
+      container.appendChild(el("div", { className: "empty-state", textContent: "No reminder was followed or ignored in these days." }));
+      return;
+    }
+
+    const upMax = Math.max(1, ...series.map((d) => d.followed));
+    const downMax = Math.max(1, ...series.map((d) => d.ignored));
+    const unit = Math.min(24, 132 / (upMax + downMax));
+    const labelEvery = series.length <= 7 ? 1 : Math.ceil(series.length / 5);
+
+    const bar = (count, cls) => {
+      const node = el("div", { className: "coach-bar " + cls });
+      node.style.height = (count * unit).toFixed(1) + "px";
+      return node;
+    };
+    const half = (cls, max, child) => {
+      const node = el("div", { className: "coach-half " + cls }, child);
+      node.style.height = (max * unit).toFixed(1) + "px";
+      return node;
+    };
+
+    const plot = el("div", { className: "coach-plot" });
+    series.forEach((d, idx) => {
+      const labelled = (series.length - 1 - idx) % labelEvery === 0;
+      const col = el("div", { className: "coach-day" }, [
+        half("coach-up", upMax, d.followed > 0 ? bar(d.followed, "coach-bar-followed") : null),
+        half("coach-down", downMax, d.ignored > 0 ? bar(d.ignored, "coach-bar-ignored") : null),
+        el("div", { className: "coach-day-label" }, [el("span", { textContent: labelled ? shortDay(d.date) : "" })]),
+      ]);
+      col.addEventListener("mouseenter", (evt) => {
+        showTooltip(evt, d.date, [
+          "Followed: " + d.followed,
+          "Ignored: " + d.ignored,
+          "Sessions finished: " + (d.sessions > 0 ? d.finished + " of " + d.sessions : "none started"),
+        ]);
+      });
+      col.addEventListener("mousemove", moveTooltip);
+      col.addEventListener("mouseleave", hideTooltip);
+      plot.appendChild(col);
+    });
+
+    container.appendChild(el("div", {
+      className: "coach-chart",
+      role: "img",
+      "aria-label": "Reminders per day over " + series.length + " days: " + followed + " followed, " + ignored + " ignored",
+    }, [
+      el("div", { className: "coach-axis" }, [
+        half("coach-up", upMax, el("span", { textContent: upMax })),
+        el("span", { className: "coach-axis-zero", textContent: "0" }),
+        half("coach-down", downMax, el("span", { textContent: downMax })),
+      ]),
+      plot,
+    ]));
+  }
+
+  function renderCoachKinds(kinds) {
+    const container = $("coach-kinds");
+    clearNode(container);
+    const maxSent = Math.max(1, ...kinds.map((k) => k.sent));
+
+    for (const k of kinds) {
+      const parts = [];
+      if (k.followed > 0) parts.push(k.followed + " followed");
+      if (k.ignored > 0) parts.push(k.ignored + " ignored");
+      if (k.open > 0) parts.push(k.open + " undecided");
+
+      const segments = [["followed", k.followed], ["ignored", k.ignored], ["open", k.open]]
+        .filter(([, count]) => count > 0)
+        .map(([name, count]) => {
+          const seg = el("div", { className: "coach-seg coach-seg-" + name });
+          seg.style.flexGrow = String(count);
+          return seg;
+        });
+      const barNode = el("div", { className: "coach-kind-bar", "aria-hidden": "true" }, segments);
+      barNode.style.width = ((k.sent / maxSent) * 100).toFixed(1) + "%";
+
+      container.appendChild(
+        el("div", { className: "coach-kind" }, [
+          el("div", { className: "coach-kind-top" }, [
+            el("span", { className: "coach-kind-name", textContent: k.label }),
+            el("span", {
+              className: "coach-kind-count" + (k.sent > 0 ? "" : " text-muted"),
+              textContent: parts.length ? parts.join(", ") : "None sent",
+            }),
+          ]),
+          el("div", { className: "ranked-meta", textContent: k.hint }),
+          k.sent > 0 ? barNode : null,
+        ])
+      );
+    }
+  }
+
+  function renderCoachRecent(recent) {
+    const container = $("coach-recent");
+    clearNode(container);
+
+    if (recent.length === 0) {
+      container.appendChild(el("li", { className: "empty-state", textContent: "No reminders in these days." }));
+      return;
+    }
+
+    const now = new Date();
+    const dayText = (ts) => {
+      const d = new Date(Number(ts) * 1000);
+      const start = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+      const ago = Math.round((start(now) - start(d)) / 86400000);
+      if (ago === 0) return "Today";
+      if (ago === 1) return "Yesterday";
+      return String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+    };
+    const outcomes = {
+      followed: ["dot dot-work", "Followed"],
+      ignored: ["dot dot-play", "Ignored"],
+    };
+
+    for (const item of recent.slice(0, 8)) {
+      const known = COACH_KINDS.find((k) => k.kind === item.kind);
+      const [dotClass, outcomeText] = outcomes[item.outcome] || ["dot dot-open", "Undecided"];
+      container.appendChild(
+        el("li", { className: "coach-recent-row" }, [
+          el("span", { className: "coach-recent-time", textContent: dayText(item.ts) + " " + fmtClock(item.ts) }),
+          el("span", { className: "coach-recent-name", textContent: known ? known.label : "Reminder" }),
+          el("span", { className: "legend-item coach-outcome" }, [el("i", { className: dotClass }), outcomeText]),
+        ])
+      );
+    }
+  }
+
+  // Heat cells go from pale to strong, so their text is chosen per cell: the
+  // theme's own if it reads (4.5:1), else black or white, whichever reads better.
+  function setReadableText(node) {
+    const luminance = (color) => {
+      const parts = color.match(/[\d.]+/g).slice(0, 3).map(Number);
+      const linear = parts.map((v) => {
+        const c = color.startsWith("color(") ? v : v / 255;
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+    };
+    const style = getComputedStyle(node);
+    const back = luminance(style.backgroundColor);
+    const text = luminance(style.color);
+    if ((Math.max(back, text) + 0.05) / (Math.min(back, text) + 0.05) >= 4.5) return;
+    node.style.color = back > 0.179 ? "#000" : "#fff";
+  }
+
   function renderHeatmap(peakHours) {
     const container = $("heatmap-container");
     clearNode(container);
@@ -808,7 +1123,6 @@
         }
       } else {
         cell.style.background = "var(--bg)";
-        cell.style.opacity = "0.65";
       }
 
       cell.addEventListener("mouseenter", (evt) => {
@@ -821,6 +1135,7 @@
       cell.addEventListener("mouseleave", hideTooltip);
 
       container.appendChild(cell);
+      setReadableText(cell);
     }
   }
 
@@ -861,13 +1176,11 @@
   }
 
   function renderMlCard(ml) {
-    const total = Number(ml.totalExamples || 0);
-    const userEx = Number(ml.userExamples || 0);
-    const autoEx = Math.max(0, total - userEx);
-
-    $("ml-total-examples").textContent = String(total);
-    $("ml-user-taught").textContent = String(userEx);
-    $("ml-auto-learned").textContent = String(autoEx);
+    const check = ml.selfCheck || {};
+    $("ml-total-examples").textContent = String(Number(ml.totalExamples || 0));
+    $("ml-user-taught").textContent = String(Number(ml.knownWords || 0));
+    $("ml-auto-learned").textContent = check.tested ? check.right + " of " + check.tested : "—";
+    $("ml-auto-learned").title = "How many of your labels it guesses right when each one is hidden from it";
 
     const enabledToggle = $("ml-enabled-toggle");
     if (enabledToggle) enabledToggle.checked = ml.enabled !== false;
@@ -915,7 +1228,8 @@
 
     for (const item of queue) {
       const predText = item.predictedGroup
-        ? "ML guess: " + groupLabel(item.predictedGroup) + " (" + Math.round((item.confidence || 0) * 100) + "%)"
+        ? "AI guess: " + groupLabel(item.predictedGroup) + " (" + Math.round((item.confidence || 0) * 100) + "%)" +
+          ((item.because || []).length ? " from " + item.because.join(", ") : "")
         : "Current: " + groupLabel(item.group);
 
       const teach = async (label, btn) => {
@@ -929,7 +1243,7 @@
           });
           const relab = Number(res.relabeled || 0);
           showToast(
-            "Taught as " + groupLabel(label) + (relab > 0 ? " · relabeled " + relab + " spans" : ""),
+            "Taught as " + groupLabel(label) + (relab > 0 ? " · updated " + relab + " past entries" : ""),
             "success"
           );
           await Promise.all([loadInsights(), loadOverview()]);
@@ -999,6 +1313,19 @@
   }
 
   // ---------- View 3: Limits & Controls ----------
+  const COACH_DEFAULTS = {
+    focusMinutes: 50,
+    breakMinutes: 10,
+    nudgeEnabled: true,
+    nudgeMinutes: 30,
+    standEnabled: true,
+    standMinutes: 60,
+  };
+
+  function coachSettings(cfg) {
+    return { ...COACH_DEFAULTS, ...((cfg && cfg.coach) || {}) };
+  }
+
   function renderLimitsView() {
     const cfg = state.config;
     if (!cfg) return;
@@ -1019,6 +1346,17 @@
     if (redactInput) {
       redactInput.checked = cfg.privacy?.redactPrivateWindows !== false;
     }
+
+    // Focus sessions and reminders
+    const coach = coachSettings(cfg);
+    $("coach-focus").value = String(coach.focusMinutes);
+    $("coach-break").value = String(coach.breakMinutes);
+    $("coach-nudge").value = String(coach.nudgeMinutes);
+    $("coach-stand").value = String(coach.standMinutes);
+    $("coach-nudge-enabled").checked = coach.nudgeEnabled;
+    $("coach-stand-enabled").checked = coach.standEnabled;
+    $("coach-nudge").disabled = !coach.nudgeEnabled;
+    $("coach-stand").disabled = !coach.standEnabled;
 
     // Leisure Bank
     const pb = cfg.playBank || {};
@@ -1045,7 +1383,7 @@
       return;
     }
 
-    keywords.forEach((kw, idx) => {
+    keywords.forEach((kw) => {
       const removeBtn = el("button", {
         type: "button",
         className: "chip-remove",
@@ -1053,9 +1391,7 @@
         textContent: "×",
       });
       removeBtn.addEventListener("click", () => {
-        const next = structuredClone(state.config);
-        next.studyKeywords.splice(idx, 1);
-        saveConfigAndReload(next, "Removed study keyword");
+        saveListItem({ list: "studyKeywords", op: "delete", key: kw, was: kw }, "Removed study keyword");
       });
 
       container.appendChild(
@@ -1076,7 +1412,8 @@
       return;
     }
 
-    limits.forEach((rule, idx) => {
+    limits.forEach((rule) => {
+      const ruleKey = rule.id || rule.name;
       const enabledCheckbox = el("input", { type: "checkbox", checked: rule.enabled !== false });
       const modeSelect = el("select", { className: "input" }, [
         el("option", { value: "remind", textContent: "Remind" }),
@@ -1084,6 +1421,12 @@
         el("option", { value: "block", textContent: "Block" }),
       ]);
       modeSelect.value = rule.mode || "remind";
+
+      const actionSelect = el("select", { className: "input" }, [
+        el("option", { value: "close", textContent: "Close window" }),
+        el("option", { value: "notify", textContent: "Only notify" }),
+      ]);
+      actionSelect.value = rule.action === "close" ? "close" : "notify";
 
       const minsInput = el("input", {
         type: "number",
@@ -1107,27 +1450,39 @@
 
       const usePbCheckbox = el("input", { type: "checkbox", checked: Boolean(rule.usePlayBank) });
 
+      const readRow = () => ({
+        enabled: enabledCheckbox.checked,
+        mode: modeSelect.value,
+        action: actionSelect.value,
+        dailyMinutes: minsInput.value !== "" && minsInput.checkValidity()
+          ? Number(minsInput.value)
+          : Number(rule.dailyMinutes ?? 30),
+        usePlayBank: usePbCheckbox.checked,
+        schedule: schedStart.value && schedEnd.value
+          ? {
+              days: Array.isArray(rule.schedule?.days) ? rule.schedule.days : [1, 2, 3, 4, 5, 6, 7],
+              start: schedStart.value,
+              end: schedEnd.value,
+            }
+          : null,
+      });
+      const before = readRow();
+
+      // Sends only the fields that differ from what this row first showed.
       const commitRule = () => {
-        const next = structuredClone(state.config);
-        const target = next.limits[idx];
-        target.enabled = enabledCheckbox.checked;
-        target.mode = modeSelect.value;
-        target.dailyMinutes = Math.max(0, Number(minsInput.value) || 0);
-        target.usePlayBank = usePbCheckbox.checked;
-        target.action = target.mode === "remind" ? "notify" : (target.action || "close");
-        if (schedStart.value && schedEnd.value) {
-          const prevDays = target.schedule && Array.isArray(target.schedule.days)
-            ? target.schedule.days
-            : [1, 2, 3, 4, 5, 6, 7];
-          target.schedule = { days: prevDays, start: schedStart.value, end: schedEnd.value };
-        } else {
-          target.schedule = null;
+        const set = Object.fromEntries(
+          Object.entries(readRow()).filter(([field, value]) => JSON.stringify(value) !== JSON.stringify(before[field]))
+        );
+        if (Object.keys(set).length === 0) {
+          showToast("Nothing changed in this rule");
+          return;
         }
-        saveConfigAndReload(next, "Updated rule: " + (target.name || target.id));
+        saveListItem({ list: "limits", op: "update", key: ruleKey, was: rule, set }, "Updated rule: " + (rule.name || ruleKey));
       };
 
       enabledCheckbox.addEventListener("change", commitRule);
       modeSelect.addEventListener("change", commitRule);
+      actionSelect.addEventListener("change", commitRule);
       usePbCheckbox.addEventListener("change", commitRule);
 
       const saveBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm", textContent: "Save" });
@@ -1135,9 +1490,7 @@
 
       const delBtn = el("button", { type: "button", className: "btn btn-danger-outline btn-sm", textContent: "Delete" });
       delBtn.addEventListener("click", () => {
-        const next = structuredClone(state.config);
-        next.limits.splice(idx, 1);
-        saveConfigAndReload(next, "Deleted rule");
+        saveListItem({ list: "limits", op: "delete", key: ruleKey, was: rule }, "Deleted rule");
       });
 
       container.appendChild(
@@ -1157,6 +1510,11 @@
           ]),
           el("div", { className: "rule-controls" }, [
             el("label", { className: "field" }, [el("span", { textContent: "Mode" }), modeSelect]),
+            // A reminder never closes anything, so the choice only shows for the other modes.
+            el("label", { className: "field" + (modeSelect.value === "remind" ? " hidden" : "") }, [
+              el("span", { textContent: "At the Limit" }),
+              actionSelect,
+            ]),
             el("label", { className: "field" }, [el("span", { textContent: "Daily Mins" }), minsInput]),
             el("label", { className: "field" }, [el("span", { textContent: "Sched Start" }), schedStart]),
             el("label", { className: "field" }, [el("span", { textContent: "Sched End" }), schedEnd]),
@@ -1174,20 +1532,18 @@
     const container = $("categories-list");
     clearNode(container);
 
-    const cats = (cfg.categories || []).map((c, origIndex) => ({ c, origIndex }));
-    cats.sort((a, b) => Number(b.c.priority || 0) - Number(a.c.priority || 0));
+    const cats = [...(cfg.categories || [])];
+    cats.sort((a, b) => Number(b.priority || 0) - Number(a.priority || 0));
 
     if (!cats.length) {
       container.appendChild(el("div", { className: "empty-state", textContent: "No categories configured." }));
       return;
     }
 
-    for (const { c, origIndex } of cats) {
+    for (const c of cats) {
       const delBtn = el("button", { type: "button", className: "btn btn-danger-outline btn-sm", textContent: "Delete" });
       delBtn.addEventListener("click", () => {
-        const next = structuredClone(state.config);
-        next.categories.splice(origIndex, 1);
-        saveConfigAndReload(next, "Deleted category: " + (c.name || ""));
+        saveListItem({ list: "categories", op: "delete", key: c.id || c.name || "", was: c }, "Deleted category: " + (c.name || ""));
       });
 
       const ambigBadge = c.ambiguous
@@ -1254,7 +1610,7 @@
         document.querySelectorAll("#range-switcher .seg-btn").forEach((b) => {
           b.classList.toggle("active", b.dataset.range === nextRange);
         });
-        Promise.all([loadOverview(), loadInsights()]).catch((err) => {
+        Promise.all([loadOverview(), loadInsights(), loadCoach()]).catch((err) => {
           showToast(err.message || "Failed to refresh range", "error");
         });
       });
@@ -1281,27 +1637,24 @@
       renderTopList();
     });
 
-    // ML Settings: Enable/Disable toggle & Confidence threshold
-    const saveMlSettings = async () => {
-      const enabled = $("ml-enabled-toggle").checked;
-      const pct = Number($("ml-threshold-slider").value || 75);
-      $("ml-threshold-val").textContent = pct + "%";
+    // ML Settings: each control sends only its own setting
+    const saveMlSetting = async (changed) => {
       try {
-        await apiPost("/api/ml/settings", {
-          enabled,
-          confidenceThreshold: Number((pct / 100).toFixed(2)),
-        });
+        await apiPost("/api/ml/settings", changed);
         showToast("ML settings saved", "success");
       } catch (err) {
         showToast(err.message || "Failed to update ML settings", "error");
+        await loadInsights().catch(() => {});
       }
     };
 
-    $("ml-enabled-toggle").addEventListener("change", saveMlSettings);
+    $("ml-enabled-toggle").addEventListener("change", (evt) => saveMlSetting({ enabled: evt.target.checked }));
     $("ml-threshold-slider").addEventListener("input", (evt) => {
       $("ml-threshold-val").textContent = evt.target.value + "%";
     });
-    $("ml-threshold-slider").addEventListener("change", saveMlSettings);
+    $("ml-threshold-slider").addEventListener("change", (evt) => {
+      saveMlSetting({ confidenceThreshold: Number(evt.target.value) / 100 });
+    });
 
     // ML Reset (2-click inline confirmation)
     bindTwoClickConfirm($("btn-ml-reset"), async () => {
@@ -1328,7 +1681,7 @@
         try {
           await apiPost("/api/data/clear", { target });
           showToast(clearLabels[target] || "Data cleared", "success");
-          await Promise.all([loadOverview(), loadInsights()]);
+          await Promise.all([loadOverview(), loadInsights(), loadCoach()]);
         } catch (err) {
           showToast(err.message || "Failed to clear data", "error");
         }
@@ -1412,15 +1765,35 @@
       const input = $("keyword-input");
       const kw = input.value.trim();
       if (!kw) return;
+      saveListItem({ list: "studyKeywords", op: "add", item: kw }, "Added study keyword: " + kw).then((saved) => {
+        if (saved) input.value = "";
+      });
+    });
+
+    // Focus sessions and reminders form + toggles
+    const submitCoach = () => {
+      if (!state.config) return;
       const next = structuredClone(state.config);
-      if (!Array.isArray(next.studyKeywords)) next.studyKeywords = [];
-      if (next.studyKeywords.some((k) => k.toLowerCase() === kw.toLowerCase())) {
-        showToast("Keyword already exists", "error");
-        return;
-      }
-      next.studyKeywords.push(kw);
-      input.value = "";
-      saveConfigAndReload(next, "Added study keyword: " + kw);
+      const saved = coachSettings(next);
+      // A toggle saves at once, so a half-typed number keeps its saved value.
+      const minutes = (id, key) => ($(id).checkValidity() ? Number($(id).value) : saved[key]);
+      next.coach = {
+        ...saved,
+        focusMinutes: minutes("coach-focus", "focusMinutes"),
+        breakMinutes: minutes("coach-break", "breakMinutes"),
+        nudgeEnabled: $("coach-nudge-enabled").checked,
+        nudgeMinutes: minutes("coach-nudge", "nudgeMinutes"),
+        standEnabled: $("coach-stand-enabled").checked,
+        standMinutes: minutes("coach-stand", "standMinutes"),
+      };
+      saveConfigAndReload(next, "Focus session settings saved");
+    };
+
+    $("coach-nudge-enabled").addEventListener("change", submitCoach);
+    $("coach-stand-enabled").addEventListener("change", submitCoach);
+    $("coach-form").addEventListener("submit", (evt) => {
+      evt.preventDefault();
+      submitCoach();
     });
 
     // Leisure Bank form + toggle
@@ -1448,6 +1821,13 @@
     $("btn-toggle-add-rule").addEventListener("click", () => {
       $("add-rule-form").classList.toggle("hidden");
     });
+    const patternHints = { category: "e.g. ^Leisure > Video$", app: "e.g. ^steam$", title: "e.g. youtube", group: "focus, leisure, or neutral" };
+    const syncNewRuleForm = () => {
+      $("new-rule-pattern").placeholder = patternHints[$("new-rule-match-type").value] || "";
+      $("new-rule-action-field").classList.toggle("hidden", $("new-rule-mode").value === "remind");
+    };
+    $("new-rule-match-type").addEventListener("change", syncNewRuleForm);
+    $("new-rule-mode").addEventListener("change", syncNewRuleForm);
     $("btn-cancel-add-rule").addEventListener("click", () => {
       $("add-rule-form").classList.add("hidden");
     });
@@ -1473,15 +1853,16 @@
         dailyMinutes: Math.max(0, Number($("new-rule-minutes").value) || 0),
         usePlayBank: $("new-rule-playbank").checked,
         schedule: start && end ? { days: [1, 2, 3, 4, 5, 6, 7], start, end } : null,
-        action: mode === "remind" ? "notify" : "close",
+        // Kept for a reminder too: it takes effect if the rule becomes a timer or block.
+        action: $("new-rule-action").value === "notify" ? "notify" : "close",
       };
 
-      const next = structuredClone(state.config);
-      if (!Array.isArray(next.limits)) next.limits = [];
-      next.limits.push(rule);
-      $("add-rule-form").reset();
-      $("add-rule-form").classList.add("hidden");
-      saveConfigAndReload(next, "Created rule: " + name);
+      saveListItem({ list: "limits", op: "add", item: rule }, "Created rule: " + name).then((saved) => {
+        if (!saved) return;
+        $("add-rule-form").reset();
+        syncNewRuleForm();
+        $("add-rule-form").classList.add("hidden");
+      });
     });
 
     // Add Category toggle & submit
@@ -1506,12 +1887,11 @@
         ambiguous: $("new-cat-ambiguous").checked,
       };
 
-      const next = structuredClone(state.config);
-      if (!Array.isArray(next.categories)) next.categories = [];
-      next.categories.push(cat);
-      $("add-cat-form").reset();
-      $("add-cat-form").classList.add("hidden");
-      saveConfigAndReload(next, "Created category: " + name);
+      saveListItem({ list: "categories", op: "add", item: cat }, "Created category: " + name).then((saved) => {
+        if (!saved) return;
+        $("add-cat-form").reset();
+        $("add-cat-form").classList.add("hidden");
+      });
     });
   }
 

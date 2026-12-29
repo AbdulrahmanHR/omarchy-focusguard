@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #111318;
   --surface: #181b22;
   --fg: #e6eaf2;
@@ -7,6 +8,15 @@
   --green: #73daca;
   --red: #f7768e;
   --yellow: #e0af68;
+  --neutral: var(--accent);
+  /* The same colors, adjusted by the server until words in them read at 4.5:1. */
+  --accent-text: var(--accent);
+  --green-text: var(--green);
+  --red-text: var(--red);
+  --yellow-text: var(--yellow);
+  --neutral-text: var(--neutral);
+  --on-accent: var(--bg);
+  --on-red: var(--bg);
   --border: color-mix(in srgb, var(--fg) 12%, transparent);
   --surface-hover: color-mix(in srgb, var(--fg) 6%, var(--surface));
   --surface-elevated: color-mix(in srgb, var(--fg) 4%, var(--surface));
@@ -70,7 +80,7 @@ html, body {
   display: grid;
   place-items: center;
   background: color-mix(in srgb, var(--accent) 18%, transparent);
-  color: var(--accent);
+  color: var(--accent-text);
   flex-shrink: 0;
 }
 
@@ -126,7 +136,7 @@ html, body {
 }
 
 .nav-item.active svg {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .nav-badge {
@@ -136,7 +146,7 @@ html, body {
   font-size: 11px;
   font-weight: 700;
   background: color-mix(in srgb, var(--yellow) 22%, transparent);
-  color: var(--yellow);
+  color: var(--yellow-text);
 }
 
 .sidebar-footer {
@@ -285,7 +295,7 @@ html, body {
 .btn-primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: var(--bg);
+  color: var(--on-accent);
 }
 
 .btn-primary:hover {
@@ -304,7 +314,7 @@ html, body {
 .btn-work {
   background: color-mix(in srgb, var(--green) 16%, transparent);
   border-color: color-mix(in srgb, var(--green) 40%, transparent);
-  color: var(--green);
+  color: var(--green-text);
 }
 
 .btn-work:hover {
@@ -314,7 +324,7 @@ html, body {
 .btn-play {
   background: color-mix(in srgb, var(--red) 16%, transparent);
   border-color: color-mix(in srgb, var(--red) 40%, transparent);
-  color: var(--red);
+  color: var(--red-text);
 }
 
 .btn-play:hover {
@@ -334,7 +344,7 @@ html, body {
 .btn-danger-outline {
   background: transparent;
   border-color: color-mix(in srgb, var(--red) 45%, transparent);
-  color: var(--red);
+  color: var(--red-text);
 }
 
 .btn-danger-outline:hover {
@@ -344,7 +354,7 @@ html, body {
 .btn-danger-outline.confirm-armed {
   background: var(--red);
   border-color: var(--red);
-  color: var(--bg);
+  color: var(--on-red);
 }
 
 .btn-danger-outline.confirm-armed:hover {
@@ -362,6 +372,11 @@ html, body {
   font-size: 13px;
   outline: none;
   transition: border-color 0.14s ease;
+}
+
+.input::placeholder {
+  color: var(--muted);
+  opacity: 1;
 }
 
 .input:focus {
@@ -405,10 +420,10 @@ html, body {
   color: var(--muted);
 }
 
-.text-green { color: var(--green); }
-.text-red { color: var(--red); }
-.text-accent { color: var(--accent); }
-.text-yellow { color: var(--yellow); }
+.text-green { color: var(--green-text); }
+.text-red { color: var(--red-text); }
+.text-accent { color: var(--accent-text); }
+.text-yellow { color: var(--yellow-text); }
 .text-muted { color: var(--muted); }
 
 .card {
@@ -502,7 +517,7 @@ html, body {
 
 .dot-work { background: var(--green); }
 .dot-play { background: var(--red); }
-.dot-neutral { background: var(--accent); }
+.dot-neutral { background: var(--neutral); }
 .dot-afk { background: color-mix(in srgb, var(--muted) 45%, transparent); }
 
 .chart-box {
@@ -648,17 +663,17 @@ html, body {
 
 .pill-work {
   background: color-mix(in srgb, var(--green) 16%, transparent);
-  color: var(--green);
+  color: var(--green-text);
 }
 
 .pill-play {
   background: color-mix(in srgb, var(--red) 16%, transparent);
-  color: var(--red);
+  color: var(--red-text);
 }
 
 .pill-neutral {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: var(--accent);
+  background: color-mix(in srgb, var(--neutral) 16%, transparent);
+  color: var(--neutral-text);
 }
 
 /* ---------- Heatmap ---------- */
@@ -685,7 +700,6 @@ html, body {
 .heat-hour {
   font-size: 11px;
   font-family: var(--font-mono);
-  color: var(--muted);
 }
 
 .heat-pct {
@@ -775,12 +789,12 @@ html, body {
 
 .chip-work {
   border-color: color-mix(in srgb, var(--green) 35%, transparent);
-  color: var(--green);
+  color: var(--green-text);
 }
 
 .chip-play {
   border-color: color-mix(in srgb, var(--red) 35%, transparent);
-  color: var(--red);
+  color: var(--red-text);
 }
 
 .chip-remove {
@@ -794,7 +808,7 @@ html, body {
 }
 
 .chip-remove:hover {
-  color: var(--red);
+  color: var(--red-text);
 }
 
 .sandbox-form {
@@ -813,6 +827,298 @@ html, body {
   background: var(--bg);
   border: 1px solid var(--border);
   font-size: 13px;
+}
+
+/* ---------- Focus Sessions & Reminders ---------- */
+.coach-body {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.coach-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.coach-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.coach-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+}
+
+.coach-empty-title {
+  color: var(--fg);
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.dot-open { background: color-mix(in srgb, var(--muted) 45%, transparent); }
+
+.coach-chart {
+  display: flex;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.coach-axis {
+  position: relative;
+  min-width: 16px;
+  text-align: right;
+}
+
+.coach-axis .coach-half {
+  justify-content: flex-end;
+}
+
+.coach-axis .coach-up span {
+  transform: translateY(-50%);
+  height: 11px;
+}
+
+.coach-axis .coach-down span {
+  transform: translateY(50%);
+}
+
+.coach-axis-zero {
+  position: absolute;
+  right: 0;
+  transform: translateY(-50%);
+}
+
+.coach-plot {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  padding-right: 14px;
+}
+
+.coach-day {
+  flex: 1;
+  min-width: 0;
+}
+
+.coach-day:hover .coach-half {
+  background: var(--surface-hover);
+}
+
+.coach-half {
+  display: flex;
+  justify-content: center;
+}
+
+.coach-plot .coach-up {
+  align-items: flex-end;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--muted);
+  box-sizing: content-box;
+}
+
+.coach-plot .coach-down {
+  align-items: flex-start;
+  border-bottom: 1px solid var(--border);
+  box-sizing: content-box;
+}
+
+.coach-axis .coach-down {
+  align-items: flex-end;
+}
+
+.coach-bar {
+  width: 62%;
+  max-width: 24px;
+}
+
+.coach-bar-followed {
+  background: var(--green);
+  border-radius: 4px 4px 0 0;
+}
+
+.coach-bar-ignored {
+  background: var(--red);
+  border-radius: 0 0 4px 4px;
+}
+
+.coach-day-label {
+  display: flex;
+  justify-content: center;
+  height: 12px;
+  margin-top: 8px;
+  white-space: nowrap;
+}
+
+.coach-details summary {
+  width: fit-content;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.coach-details summary:hover {
+  color: var(--fg);
+}
+
+.coach-table-wrap {
+  max-height: 260px;
+  overflow: auto;
+  margin-top: 8px;
+}
+
+.coach-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.coach-table th,
+.coach-table td {
+  padding: 6px 8px;
+  text-align: right;
+  font-weight: 500;
+  border-bottom: 1px solid var(--border);
+}
+
+.coach-table th:first-child {
+  text-align: left;
+}
+
+.coach-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.coach-kinds {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.coach-kind {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.coach-kind-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 10px;
+  flex-wrap: wrap;
+}
+
+.coach-kind-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.coach-kind-count {
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.coach-kind-bar {
+  display: flex;
+  gap: 2px;
+  height: 6px;
+  margin-top: 3px;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.coach-seg {
+  flex: 1 1 0;
+}
+
+.coach-seg-followed { background: var(--green); }
+.coach-seg-ignored { background: var(--red); }
+.coach-seg-open { background: color-mix(in srgb, var(--muted) 45%, transparent); }
+
+.coach-recent {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.coach-recent-row {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.coach-recent-row:last-child {
+  border-bottom: none;
+}
+
+.coach-recent-time {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.coach-outcome {
+  font-size: 12.5px;
+}
+
+.coach-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.coach-lengths {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.coach-reminder {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.coach-reminder .switch-label input {
+  margin: 0;
+}
+
+.coach-after {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 23px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.coach-after .input {
+  width: 76px;
+}
+
+.coach-after .input:disabled {
+  opacity: 0.5;
 }
 
 /* ---------- Review Queue ---------- */
@@ -1027,7 +1333,7 @@ html, body {
 
 .rule-controls {
   display: grid;
-  grid-template-columns: 120px 110px 125px 125px auto auto;
+  grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
   gap: 10px;
   align-items: end;
 }
@@ -1083,7 +1389,7 @@ html, body {
 .export-btn-meta {
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* ---------- Clear Data ---------- */
@@ -1158,8 +1464,10 @@ html, body {
   right: 20px;
   bottom: 20px;
   z-index: 1100;
+  max-width: min(460px, calc(100vw - 40px));
   display: flex;
   flex-direction: column;
+  align-items: flex-end;
   gap: 8px;
 }
 
@@ -1185,7 +1493,8 @@ html, body {
   .two-col-grid {
     grid-template-columns: 1fr;
   }
-  .ml-stats-row {
+  .ml-stats-row,
+  .coach-stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .rule-controls {
@@ -1218,6 +1527,22 @@ html, body {
   }
   .heatmap-grid {
     grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .coach-after {
+    padding-left: 0;
+  }
+  .coach-recent-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 10px;
+  }
+  .coach-recent-name {
+    grid-area: 1 / 1;
+  }
+  .coach-recent-time {
+    grid-area: 2 / 1;
+  }
+  .coach-outcome {
+    grid-area: 1 / 2 / span 2;
   }
   .sandbox-form {
     grid-template-columns: 1fr;

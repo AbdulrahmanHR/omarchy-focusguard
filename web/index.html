@@ -180,6 +180,58 @@
            VIEW 2: INSIGHTS & AI MODEL
       ================================================================ -->
       <section id="view-insights" class="view">
+        <!-- Focus Sessions & Reminders -->
+        <article class="card coach-card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Focus sessions and reminders</h2>
+              <p class="card-desc" id="coach-desc">How often you finish a session and act on a reminder</p>
+            </div>
+          </div>
+          <div id="coach-empty" class="empty-state">Loading your sessions...</div>
+          <div id="coach-body" class="coach-body hidden">
+            <div id="coach-stats" class="coach-stats"></div>
+
+            <section class="coach-section" aria-labelledby="coach-daily-title">
+              <div class="coach-section-head">
+                <h3 class="subcard-title" id="coach-daily-title">Reminders each day</h3>
+                <div class="legend-inline">
+                  <span class="legend-item"><i class="dot dot-work"></i>Followed (up)</span>
+                  <span class="legend-item"><i class="dot dot-play"></i>Ignored (down)</span>
+                </div>
+              </div>
+              <div id="coach-chart"></div>
+              <details class="coach-details">
+                <summary>Show as a table</summary>
+                <div class="coach-table-wrap">
+                  <table class="coach-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Day</th>
+                        <th scope="col">Sessions finished</th>
+                        <th scope="col">Followed</th>
+                        <th scope="col">Ignored</th>
+                      </tr>
+                    </thead>
+                    <tbody id="coach-table-body"></tbody>
+                  </table>
+                </div>
+              </details>
+            </section>
+
+            <div class="two-col-grid">
+              <section class="coach-section" aria-labelledby="coach-kinds-title">
+                <h3 class="subcard-title" id="coach-kinds-title">By reminder</h3>
+                <div id="coach-kinds" class="coach-kinds"></div>
+              </section>
+              <section class="coach-section" aria-labelledby="coach-recent-title">
+                <h3 class="subcard-title" id="coach-recent-title">Latest reminders</h3>
+                <ul id="coach-recent" class="coach-recent"></ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
         <div class="two-col-grid">
           <!-- 24-Hour Focus Heatmap -->
           <article class="card">
@@ -213,8 +265,8 @@
         <article class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">Personal ML Classifier</h2>
-              <p class="card-desc">100% local, offline self-training model for ambiguous window titles</p>
+              <h2 class="card-title">Personal AI Model</h2>
+              <p class="card-desc">Decides what each window counts as. Runs only on this computer, starts with basic words, and learns from your labels</p>
             </div>
             <div class="header-actions">
               <label class="switch-label">
@@ -227,15 +279,15 @@
 
           <div class="ml-stats-row">
             <div class="mini-stat">
-              <span class="mini-stat-label">Total Examples</span>
+              <span class="mini-stat-label">Your Labels</span>
               <span class="mini-stat-val" id="ml-total-examples">0</span>
             </div>
             <div class="mini-stat">
-              <span class="mini-stat-label">User-Taught</span>
+              <span class="mini-stat-label">Built-in Words</span>
               <span class="mini-stat-val text-accent" id="ml-user-taught">0</span>
             </div>
             <div class="mini-stat">
-              <span class="mini-stat-label">Auto-Learned</span>
+              <span class="mini-stat-label">Guesses Your Labels</span>
               <span class="mini-stat-val" id="ml-auto-learned">0</span>
             </div>
             <div class="mini-stat threshold-stat">
@@ -342,6 +394,62 @@
           </article>
         </div>
 
+        <!-- Focus Sessions & Reminders Settings -->
+        <article class="card coach-card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Focus sessions and reminders</h2>
+              <p class="card-desc">Choose how long you focus and rest, and when to be reminded</p>
+            </div>
+          </div>
+          <form id="coach-form" class="coach-form">
+            <div class="two-col-grid">
+              <div class="subcard">
+                <h3 class="subcard-title">Session length</h3>
+                <div class="coach-lengths">
+                  <label class="field">
+                    <span>Focus minutes</span>
+                    <input type="number" id="coach-focus" class="input" min="5" max="240" step="1" required>
+                  </label>
+                  <label class="field">
+                    <span>Break minutes</span>
+                    <input type="number" id="coach-break" class="input" min="1" max="60" step="1" required>
+                  </label>
+                </div>
+                <p class="field-hint">The focus timer pauses while you are on Leisure or away.</p>
+              </div>
+              <div class="subcard">
+                <h3 class="subcard-title">Reminders</h3>
+                <div class="coach-reminder">
+                  <label class="switch-label">
+                    <input type="checkbox" id="coach-nudge-enabled">
+                    <span>Time to do something useful</span>
+                  </label>
+                  <label class="coach-after">
+                    <span>after</span>
+                    <input type="number" id="coach-nudge" class="input" min="5" max="240" step="1" required>
+                    <span>minutes without Focus</span>
+                  </label>
+                </div>
+                <div class="coach-reminder">
+                  <label class="switch-label">
+                    <input type="checkbox" id="coach-stand-enabled">
+                    <span>Get up</span>
+                  </label>
+                  <label class="coach-after">
+                    <span>after</span>
+                    <input type="number" id="coach-stand" class="input" min="15" max="240" step="1" required>
+                    <span>minutes without a pause</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+            <div class="form-footer">
+              <button type="submit" class="btn btn-primary">Save sessions and reminders</button>
+            </div>
+          </form>
+        </article>
+
         <!-- Leisure Bank Controls -->
         <article class="card">
           <div class="card-header">
@@ -407,7 +515,7 @@
                   <option value="category">Category Regex</option>
                   <option value="app">App Regex</option>
                   <option value="title">Title Regex</option>
-                  <option value="group">Group (focus/leisure/neutral)</option>
+                  <option value="group">Group</option>
                 </select>
               </label>
               <label class="field">
@@ -420,6 +528,13 @@
                   <option value="remind">Remind</option>
                   <option value="timer" selected>Timer</option>
                   <option value="block">Block</option>
+                </select>
+              </label>
+              <label class="field" id="new-rule-action-field">
+                <span>At the Limit</span>
+                <select id="new-rule-action" class="input">
+                  <option value="close" selected>Close window</option>
+                  <option value="notify">Only notify</option>
                 </select>
               </label>
               <label class="field">

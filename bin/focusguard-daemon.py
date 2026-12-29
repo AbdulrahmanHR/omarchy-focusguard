@@ -20,7 +20,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -29,6 +29,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from focusguard_core import (  # noqa: E402
     CONFIG_PATH,
     EXPORTS_DIR,
+    AI_CATEGORY_SUFFIX,
     PRIVATE_WINDOW_TITLE,
     VALID_ENFORCEMENT_MODES,
     VALID_GROUPS,
@@ -37,6 +38,7 @@ from focusguard_core import (  # noqa: E402
     Classifier,
     LimitEvaluator,
     PlayBank,
+    config_lock,
     ensure_config,
     local_day_bounds,
     normalize_group,
@@ -46,7 +48,8 @@ from focusguard_core import (  # noqa: E402
     rule_matches,
     save_config,
 )
-from focusguard_ml import PersonalClassifier  # noqa: E402
+from focusguard_coach import SLEEP_SEC, Coach, clean_settings  # noqa: E402
+from focusguard_ml import PersonalClassifier, shows_pages  # noqa: E402
 
 
 # How often the totals are re-sent while focus or leisure time is running.
@@ -117,6 +120,60 @@ def _query_initial_title(address: str) -> Optional[str]:
     return None
 
 
+# What each reminder says, and the buttons under it: (label, session action).
+# Clicking the card itself runs the first button, so that one changes nothing.
+REMINDERS: Dict[str, Tuple[str, str, Tuple[Tuple[str, str], ...]]] = {
+    "nudge": ("{m} minutes without focus", "How about one useful thing? A small step counts.",
+              (("OK", "seen"), ("Start a session", "start"))),
+    "stand": ("Time to get up", "You have been at the PC for {m} minutes. Stretch and look away for a bit.", ()),
+    "drift": ("This looks like leisure", "Your focus session is paused until you go back to it.",
+              (("OK", "seen"), ("End session", "stop"))),
+    "break": ("Focus done. Take a {m} minute break", "Get up and move. The timer is running.",
+              (("OK", "seen"), ("5 more minutes", "extend"), ("Skip break", "skip"))),
+    "resume": ("Break is over", "Ready for another {m} minutes of focus?",
+               (("OK", "seen"), ("Start", "start"), ("Done for now", "dismiss"))),
+}
+
+
+def _cannot_show() -> bool:
+    """Whether the shell would file a notification away unseen: fullscreen or Do Not Disturb."""
+    for cmd, unseen in (
+        (["hyprctl", "activewindow", "-j"], lambda out: bool(int(json.loads(out or "{}").get("fullscreen") or 0) & 2)),
+        (["omarchy-shell", "notifications", "isDnd"], lambda out: out.strip() == "on"),
+    ):
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            done = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0, check=False)
+            if done.returncode == 0 and unseen(done.stdout):
+                return True
+        except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+            continue
+    return False
+
+
+def _send_reminder(kind: str, minutes: int, session: Optional[int] = None) -> None:
+    """Show a coach reminder with buttons that act on the session."""
+    title, body, actions = REMINDERS[kind]
+    title, body = title.format(m=minutes), body.format(m=minutes)
+    notify = shutil.which("omarchy-notification-send")
+    if not notify:
+        _send_notification(title, body)
+        return
+    cmd = [notify, "-g", "\U000f04fe", "-u", "normal"]
+    if kind in ("break", "resume"):
+        cmd.append("--sticky")
+    cmd += [title, body]
+    for label, action in actions:
+        if session is not None and action in ("stop", "skip", "extend"):
+            action = f"{action}:{session}"  # an old card must not touch a newer session
+        cmd += ["--action", label, "omarchy-shell", "focusguard", "session", action]
+    try:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
 def _send_notification(title: str, body: str, urgency: str = "normal") -> None:
     """Send desktop notification using argv list (never shell=True)."""
     omarchy_notify = shutil.which("omarchy-notification-send")
@@ -168,11 +225,7 @@ class FocusGuardDaemon:
         self.config = ensure_config(self.config_path)
         self.store = ActivityStore(db_path)
         ml_cfg = self.config.get("ml") or {}
-        self.ml_model = PersonalClassifier(
-            self.store.conn,
-            min_examples=int(ml_cfg.get("minExamples", 6)),
-        )
-        self._db_mtime = self._get_db_mtime()
+        self.ml_model = PersonalClassifier(self.store.conn)
         self.classifier = Classifier(
             self.config.get("categories", []),
             self.config.get("studyKeywords", []),
@@ -190,9 +243,18 @@ class FocusGuardDaemon:
         self.overrides_by_key: Dict[str, str] = {}
         self.app_overrides: Dict[str, Tuple[str, float]] = {}
         self.last_status_ts = 0.0
+        # How the active window was decided; see Classifier.decide.
+        self.active_reason: Dict[str, Any] = {}
+        # Windows labelled while an app session runs; those labels beat it.
+        self.session_choices: set = set()
+        # Window -> the (app, title) that was labelled when it was marked, for Auto.
+        self.window_labels: Dict[str, List[Tuple[str, str]]] = {}
+        self._last_wake: Optional[Tuple[float, float]] = None
+        self.coach = Coach(self.store.conn, self.config.get("coach"), time.time(), lambda: _cannot_show())
         # Window address -> whether it is a private browser window. Chromium
         # browsers only say so in the first title, so it is remembered.
         self.private_windows: Dict[str, bool] = {}
+        self._opened_private = False
         self.pending_window: Optional[Dict[str, Any]] = None
         self._latest_address = ""
 
@@ -272,58 +334,81 @@ class FocusGuardDaemon:
                     earliest = rem
         return earliest
 
-    def _get_db_mtime(self) -> float:
-        mtime = 0.0
-        for p in (self.store.db_path, Path(f"{self.store.db_path}-wal")):
-            try:
-                st = p.stat()
-                if st.st_mtime > mtime:
-                    mtime = st.st_mtime
-            except OSError:
-                pass
-        return mtime
-
-    def _maybe_reload_ml(self) -> None:
-        cur_mtime = self._get_db_mtime()
-        if cur_mtime > self._db_mtime:
-            self._db_mtime = cur_mtime
-            self.ml_model.load_from_db()
+    def _decide_active(self) -> Dict[str, Any]:
+        return self.classifier.decide(
+            self.active_app,
+            self.active_title,
+            override_group=self.active_override,
+            ml_model=self.ml_model,
+            ml_config=self.config.get("ml"),
+        )
 
     def _refresh_classification(self, now_ts: Optional[float] = None) -> None:
         now = now_ts if now_ts is not None else time.time()
-        self._maybe_reload_ml()
-        self._prune_app_overrides(now)
-        dt_now = _dt.datetime.fromtimestamp(now)
-        ovr = normalize_group(self.overrides_by_key.get(self._window_key()))
-        self.active_override = ovr
-        if self.active_override is not None:
-            self.active_category, self.active_group = self.classifier.classify(
-                self.active_app,
-                self.active_title,
-                override_group=self.active_override,
-                ml_model=self.ml_model,
-                hour=dt_now.hour,
-                dow=dt_now.isoweekday(),
-                ml_config=self.config.get("ml"),
-            )
-            return
-
+        self.ml_model.refresh()  # The Dashboard and CLI teach too.
+        self.active_override = normalize_group(self.overrides_by_key.get(self._window_key()))
         app_ovr = self._active_app_override(self.active_app, now)
-        if app_ovr is not None:
-            ovr_group, _exp_ts = app_ovr
-            self.active_group = ovr_group
-            self.active_category = self._app_override_category(ovr_group)
+        decision = self._decide_active()
+        chosen_since = self.ml_model.window_key(self.active_app, self.active_title) in self.session_choices
+        if self.active_override is None and app_ovr is not None and not (decision["source"] == "taught" and chosen_since):
+            self.active_group = app_ovr[0]
+            self.active_category = self._app_override_category(app_ovr[0])
+            self.active_reason = {"source": "session"}
             return
+        if self.coach.phase == "focus" and decision["unsure"]:
+            # In a focus session the user gets the benefit of the doubt.
+            self.active_category, self.active_group = "Focus > Focus Session", "work"
+            self.active_reason = {**decision, "source": "session", "unsure": False}
+            return
+        self.active_category, self.active_group = decision["category"], decision["group"]
+        self.active_reason = decision
 
-        self.active_category, self.active_group = self.classifier.classify(
-            self.active_app,
-            self.active_title,
-            override_group=None,
-            ml_model=self.ml_model,
-            hour=dt_now.hour,
-            dow=dt_now.isoweekday(),
-            ml_config=self.config.get("ml"),
-        )
+    def _coach_tick(self, now: float, mono: Optional[float] = None) -> bool:
+        """Tell the coach what is going on; return True if the session changed."""
+        phase = self.coach.phase
+        for reminder in self.coach.observe(now, self.active_group, self.is_afk, mono):
+            _send_reminder(reminder["kind"], reminder["minutes"], reminder["session"])
+        if self.coach.phase == phase:
+            return False
+        self._phase_changed(now)
+        return True
+
+    def _woke(self, now: float, mono: float) -> bool:
+        """Account for the time since the last wake, leaving out any the computer slept."""
+        slept = 0.0
+        if self._last_wake is not None:
+            slept = (now - self._last_wake[0]) - (mono - self._last_wake[1])
+        self._last_wake = (now, mono)
+        if slept >= SLEEP_SEC:
+            self._flush_span(max(self.span_start_ts, now - slept))
+            self.span_start_ts = now
+            if self.pending_window is not None:
+                self.pending_window["seenAt"] = self.pending_window["firstSeenAt"] = now
+        return self._coach_tick(now, mono)
+
+    def _phase_changed(self, now: float) -> None:
+        self._flush_span(now)
+        self._refresh_classification(now)
+        # Hand the coach the group as it now stands, without counting time twice.
+        self.coach.observe(now, self.active_group, self.is_afk)
+
+    def _ml_enabled(self) -> bool:
+        ml_cfg = self.config.get("ml")
+        return bool(ml_cfg.get("enabled", True)) if isinstance(ml_cfg, dict) else True
+
+    def _rescore_today(self, now: float) -> None:
+        """Decide again about today's windows nobody labelled."""
+        self._rescore(local_day_bounds(now)[0])
+
+    def _rescore(self, since: float, window: Optional[Tuple[str, str]] = None) -> None:
+        if self._ml_enabled():
+            self.store.rescore_uncertain(self.classifier, self.ml_model, self.config.get("ml"), since, window)
+
+    def _teach(self, app: str, title: str, group: str, now: float) -> None:
+        """Learn a label, and let it settle similar windows from today."""
+        dt_now = _dt.datetime.fromtimestamp(now)
+        self.ml_model.train_example(app, title, group, hour=dt_now.hour, dow=dt_now.isoweekday(), source="user")
+        self._rescore_today(now)
 
     def _flush_span(self, now_ts: Optional[float] = None) -> None:
         now = now_ts if now_ts is not None else time.time()
@@ -338,7 +423,6 @@ class FocusGuardDaemon:
                 is_afk=self.is_afk,
                 override_group=self.active_override,
             )
-            self._db_mtime = self._get_db_mtime()
         self.span_start_ts = now
 
     def _today_summary_with_live(self, now_ts: float) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -369,7 +453,9 @@ class FocusGuardDaemon:
 
     def _rule_used_with_live(self, rule: Dict[str, Any], now_ts: float) -> float:
         used = self.store.usage_for_rule_today(rule, now_ts)
-        if not self.is_afk and rule_matches(rule, self.active_app, self.active_title, self.active_category):
+        if not self.is_afk and rule_matches(
+            rule, self.active_app, self.active_title, self.active_category, self.active_group
+        ):
             day_start, _ = local_day_bounds(now_ts)
             used += max(0.0, now_ts - max(self.span_start_ts, day_start))
         return used
@@ -441,7 +527,15 @@ class FocusGuardDaemon:
                     urgency=urgency,
                 )
 
-        if decision["should_close"]:
+        # A window is never closed on the model's word alone: when only its own
+        # category made the limit match, the limit just reminds.
+        model_only = (
+            self.active_reason.get("source") == "ml"
+            and self.active_category.endswith(AI_CATEGORY_SUFFIX)
+            and matched is not None
+            and matched.get("matchType", "category") in ("category", "group")
+        )
+        if decision["should_close"] and not model_only:
             close_key = self.active_address or self.active_app or "active"
             last_closed = self.last_close_at.get(close_key, 0.0)
             if now - last_closed >= 3.0:
@@ -457,7 +551,9 @@ class FocusGuardDaemon:
 
     def _next_status_wakeup(self, now_ts: float) -> Optional[float]:
         """Seconds until the bar's minutes go stale, or None while they cannot change."""
-        if self.is_afk or self.active_group not in ("work", "play"):
+        if self.coach.phase == "break":
+            pass  # the break runs on while the user is away
+        elif self.is_afk or (self.active_group not in ("work", "play") and self.coach.phase == "idle"):
             return None
         wait = self.last_status_ts + STATUS_REFRESH_SECONDS - now_ts
         return min(STATUS_REFRESH_SECONDS, max(0.0, wait))
@@ -481,13 +577,21 @@ class FocusGuardDaemon:
                     "title": self.active_title,
                     "category": self.active_category,
                     "group": self.active_group,
-                    "override": self.active_override,
+                    "override": self.active_group
+                    if self.active_reason.get("source") == "taught"
+                    else self.active_override,
                     "appOverride": app_override_payload,
+                    "source": str(self.active_reason.get("source") or "default"),
+                    "confidence": float(self.active_reason.get("confidence") or 0.0),
+                    "guess": self.active_reason.get("mlGroup"),
+                    "because": list(self.active_reason.get("because") or []),
+                    "unsure": bool(self.active_reason.get("unsure")),
                 },
                 "today": today_payload,
                 "enforcementMode": str(self.config.get("enforcementMode", "enforce")),
                 "afk": self.is_afk,
                 "alert": self.last_alert,
+                "coach": self.coach.status(now),
                 "afkTimeoutSeconds": int(self.config.get("afkTimeoutSeconds", 180)),
                 "configPath": str(self.config_path),
             }
@@ -689,6 +793,7 @@ class FocusGuardDaemon:
 
         pending = self.pending_window
         self.pending_window = None
+        seen_at = max(seen_at, self.span_start_ts)  # that time may be stored already
         self._flush_span(seen_at)
         self.active_app = str(pending["app"])
         self.active_title = str(pending["title"])
@@ -711,6 +816,7 @@ class FocusGuardDaemon:
                 app, title = payload.split(",", 1)
             else:
                 app, title = payload, ""
+            self._opened_private = opens_private_window(app, title)
             title, _ = redact_title_if_private(app, title, self.config)
             # Which window this is arrives next, in activewindowv2; hold the
             # update until then so a private title is never sent out.
@@ -719,6 +825,9 @@ class FocusGuardDaemon:
         elif event == "activewindowv2":
             addr = payload.strip()
             self._latest_address = addr
+            if self._opened_private and addr:
+                self.private_windows[_bare_address(addr)] = True
+            self._opened_private = False
             # The plain activewindow event carries no address, so this is the
             # first point where the title can be tied to its window.
             if self.pending_window is not None:
@@ -784,6 +893,7 @@ class FocusGuardDaemon:
             addr = payload.strip()
             self.overrides_by_key.pop(f"addr:{addr}", None)
             self.private_windows.pop(_bare_address(addr), None)
+            self.window_labels.pop(f"addr:{addr}", None)
             if self.pending_window is not None and self.pending_window.get("address") == addr:
                 self.pending_window = None
             if addr == self.active_address:
@@ -818,7 +928,27 @@ class FocusGuardDaemon:
                 changed = True
         return changed
 
+    # Commands that may save the config.
+    _SAVING = frozenset({"session", "set_enforcement", "toggle_rule", "set_rule_mode", "add_rule", "delete_rule"})
+
     def _handle_command(self, msg: Dict[str, Any]) -> None:
+        if str(msg.get("cmd") or "").strip() not in self._SAVING:
+            self._run_command(msg)
+            return
+        with config_lock(self.config_path):
+            # Start from what is saved now, so an edit the Dashboard just made
+            # survives. A file that cannot be read keeps the settings in use.
+            if self._config_readable():
+                self.config = ensure_config(self.config_path)
+            self._run_command(msg)
+
+    def _config_readable(self) -> bool:
+        try:
+            return isinstance(json.loads(self.config_path.read_text(encoding="utf-8")), dict)
+        except (OSError, ValueError):
+            return False
+
+    def _run_command(self, msg: Dict[str, Any]) -> None:
         cmd = str(msg.get("cmd") or "").strip()
         now = time.time()
 
@@ -834,6 +964,29 @@ class FocusGuardDaemon:
             if new_afk != self.is_afk:
                 self._flush_span(now)
                 self.is_afk = new_afk
+            self._evaluate_limits(now)
+            self._emit_status(now)
+            return
+
+        if cmd == "session":
+            settings = dict(self.config.get("coach") or {})
+            for key, name in (("focus", "focusMinutes"), ("break", "breakMinutes")):
+                value = msg.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                    settings[name] = value
+            settings = clean_settings(settings)
+            if settings != self.config.get("coach"):
+                self.config["coach"] = settings
+                save_config(self.config, self.config_path)
+            self.coach.settings = settings
+            self._coach_tick(now)
+            name, _, wanted = str(msg.get("action") or "").partition(":")
+            session_id = int(wanted) if wanted.isdigit() else None
+            if name in ("stop", "skip", "extend"):
+                getattr(self.coach, name)(now, session_id)
+            elif name in ("start", "dismiss"):
+                getattr(self.coach, name)(now)
+            self._phase_changed(now)
             self._evaluate_limits(now)
             self._emit_status(now)
             return
@@ -857,21 +1010,27 @@ class FocusGuardDaemon:
             group = normalize_group(msg.get("group"))
             self._flush_span(now)
             key = self._window_key()
-            if group is not None:
-                self.overrides_by_key[key] = group
-                if (self.active_app or self.active_title) and self.active_title != PRIVATE_WINDOW_TITLE:
-                    dt_now = _dt.datetime.fromtimestamp(now)
-                    self.ml_model.train_example(
-                        self.active_app,
-                        self.active_title,
-                        group,
-                        hour=dt_now.hour,
-                        dow=dt_now.isoweekday(),
-                        source="user",
-                    )
-                    self._db_mtime = self._get_db_mtime()
+            can_learn = bool(self.active_title) and self.active_title != PRIVATE_WINDOW_TITLE and self._ml_enabled()
+            self.overrides_by_key.pop(key, None)
+            if group is None:
+                current = (self.active_app, self.active_title)
+                undone = [w for w in {*self.window_labels.pop(key, []), current} if w[1] != PRIVATE_WINDOW_TITLE]
+                undone = [w for w in undone if self.ml_model.forget(*w)]
+                for window in undone:
+                    self.session_choices.discard(self.ml_model.window_key(*window))
+                    self._rescore(0.0, window)
+                if undone:
+                    self._rescore_today(now)
             else:
-                self.overrides_by_key.pop(key, None)
+                # In a browser the choice is about this page, which the model
+                # remembers. Elsewhere it also holds for the whole window.
+                if not (can_learn and shows_pages(self.active_app)):
+                    self.overrides_by_key[key] = group
+                    if can_learn:
+                        self.window_labels.setdefault(key, []).append((self.active_app, self.active_title))
+                if can_learn:
+                    self.session_choices.add(self.ml_model.window_key(self.active_app, self.active_title))
+                    self._teach(self.active_app, self.active_title, group, now)
             self._refresh_classification(now)
             self._evaluate_limits(now)
             self._emit_status(now)
@@ -903,18 +1062,10 @@ class FocusGuardDaemon:
                     return
                 expires_at = (now + minutes * 60.0) if minutes > 0 else 0.0
                 self.app_overrides[app_key] = (norm_group, expires_at)
-                if self.active_title != PRIVATE_WINDOW_TITLE:
-                    dt_now = _dt.datetime.fromtimestamp(now)
-                    title_for_ml = self.active_title if self.active_app.strip().lower() == app_key else ""
-                    self.ml_model.train_example(
-                        app_name,
-                        title_for_ml,
-                        norm_group,
-                        hour=dt_now.hour,
-                        dow=dt_now.isoweekday(),
-                        source="user",
-                    )
-                    self._db_mtime = self._get_db_mtime()
+                if self.active_app.strip().lower() == app_key:
+                    # A choice made earlier for this window gives way to the session.
+                    self.overrides_by_key.pop(self._window_key(), None)
+                    self.session_choices.clear()
 
             if self.active_app.strip().lower() == app_key:
                 self._refresh_classification(now)
@@ -984,7 +1135,7 @@ class FocusGuardDaemon:
                     "dailyMinutes": int(msg.get("dailyMinutes", 30) or 0),
                     "usePlayBank": False,
                     "schedule": None,
-                    "action": "notify" if mode_val == "remind" else "close",
+                    "action": "close",  # only used once the rule is a timer or block
                 }
             new_rule = {
                 "id": str(rule.get("id") or f"rule-{uuid.uuid4().hex[:8]}"),
@@ -1048,12 +1199,14 @@ class FocusGuardDaemon:
             return
 
         if cmd == "reload":
+            if self.config_path.exists() and not self._config_readable():
+                # A typo must not swap the user's rules for the defaults.
+                _emit({"event": "error", "message": "config.json has a mistake in it; keeping the settings in use"})
+                return
             self._flush_span(now)
             self.config = ensure_config(self.config_path)
-            ml_cfg = self.config.get("ml") or {}
-            self.ml_model.min_examples = max(2, int(ml_cfg.get("minExamples", 6)))
+            self.coach.settings = clean_settings(self.config.get("coach"))
             self.ml_model.load_from_db()
-            self._db_mtime = self._get_db_mtime()
             self.classifier = Classifier(
                 self.config.get("categories", []),
                 self.config.get("studyKeywords", []),
@@ -1114,6 +1267,13 @@ class FocusGuardDaemon:
         os.set_blocking(stdin_fd, False)
         self.selector.register(stdin_fd, selectors.EVENT_READ, data="stdin")
 
+        # Undo what the pre-1.4.0 model decided about unlabelled windows, once.
+        if self.store.conn.execute("PRAGMA user_version").fetchone()[0] < 2:
+            if self._ml_enabled():
+                self.store.rescore_uncertain(self.classifier, self.ml_model, self.config.get("ml"), 0.0)
+            self.store.conn.execute("PRAGMA user_version = 2")
+            self.store.conn.commit()
+
         # Initial window state
         init_app, init_title, self.active_address, self.active_pid = _query_active_window()
         self.active_address = _bare_address(self.active_address)
@@ -1137,6 +1297,10 @@ class FocusGuardDaemon:
                 if status_wait is not None:
                     timeout = status_wait if timeout is None else min(timeout, status_wait)
 
+                coach_wait = self.coach.next_wakeup(now)
+                if coach_wait is not None:
+                    timeout = coach_wait if timeout is None else min(timeout, coach_wait)
+
                 if self.pending_window is not None:
                     min_dwell = self._min_dwell_seconds()
                     pending_remaining = max(0.0, min_dwell - (now - float(self.pending_window["seenAt"])))
@@ -1149,7 +1313,7 @@ class FocusGuardDaemon:
                 events = self.selector.select(timeout=timeout)
 
                 now = time.time()
-                state_changed = False
+                state_changed = self._woke(now, time.monotonic())
 
                 for key, _ in events:
                     if key.data == "wake":
@@ -1172,6 +1336,9 @@ class FocusGuardDaemon:
                 if self.hypr_sock is None and self.next_reconnect_ts > 0 and now >= self.next_reconnect_ts:
                     self._connect_hyprland()
 
+                if self._coach_tick(now):
+                    state_changed = True
+
                 if state_changed or not events:
                     next_wakeup = self._evaluate_limits(now)
                     self._emit_status(now)
@@ -1179,6 +1346,7 @@ class FocusGuardDaemon:
                     next_wakeup = self._evaluate_limits(now)
         finally:
             self._flush_span(time.time())
+            self.coach.save(time.time())
             self._disconnect_hyprland()
             try:
                 self.selector.unregister(wake_r)

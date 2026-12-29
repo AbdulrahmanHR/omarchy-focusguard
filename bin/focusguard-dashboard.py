@@ -39,13 +39,19 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from focusguard_core import (  # noqa: E402
     DB_PATH,
+    PRIVATE_WINDOW_TITLE,
     ActivityStore,
     Classifier,
     PlayBank,
+    VALID_ACTIONS,
+    VALID_MATCH_TYPES,
+    VALID_RULE_MODES,
+    config_lock,
     ensure_config,
     local_day_bounds,
     normalize_group,
     range_bounds,
+    rule_matches,
     save_config,
 )
 
@@ -67,7 +73,16 @@ STATIC_ROUTES: Dict[str, Tuple[str, str]] = {
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
 }
 
-THEME_PATH = Path.home() / ".config" / "omarchy" / "current" / "theme" / "colors.toml"
+THEME_PATH = next(
+    (
+        path
+        for path in (
+            Path.home() / base / "omarchy" / "current" / "theme" / "colors.toml" for base in (".local/state", ".config")
+        )
+        if path.exists()
+    ),
+    Path.home() / ".local/state/omarchy/current/theme/colors.toml",
+)
 DEFAULT_THEME: Dict[str, str] = {
     "bg": "#111318",
     "surface": "#1a1d24",
@@ -105,6 +120,82 @@ def _lighten_hex(hex_color: str, factor: float = 0.08) -> str:
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
+def _rgb(hex_color: str) -> List[int]:
+    return [int(hex_color.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)]
+
+
+def _mix(a: str, b: str, share: float) -> str:
+    """Blend two colors like CSS color-mix(in srgb, a share, b)."""
+    return "#" + "".join(f"{round(x * share + y * (1 - share)):02x}" for x, y in zip(_rgb(a), _rgb(b)))
+
+
+def _luminance(hex_color: str) -> float:
+    parts = [c / 255.0 for c in _rgb(hex_color)]
+    linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in parts]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def _contrast(a: str, b: str) -> float:
+    low, high = sorted((_luminance(a), _luminance(b)))
+    return (high + 0.05) / (low + 0.05)
+
+
+def _readable(color: str, backgrounds: List[str], minimum: float = 4.6) -> str:
+    """Darken or lighten a color, keeping its hue, until it reads on every background.
+
+    The minimum is a little over WCAG's 4.5:1 to leave room for rounding.
+    """
+    def worst(candidate: str) -> float:
+        return min(_contrast(candidate, back) for back in backgrounds)
+
+    pole = max(("#000000", "#ffffff"), key=worst)
+    steps = [_mix(pole, color, step / 20) for step in range(21)]
+    return next((c for c in steps if worst(c) >= minimum), max(steps, key=worst))
+
+
+def _oklab(hex_color: str) -> Tuple[float, float, float]:
+    r, g, b = (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in (v / 255.0 for v in _rgb(hex_color)))
+    l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b) ** (1 / 3)
+    m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b) ** (1 / 3)
+    s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b) ** (1 / 3)
+    return (
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    )
+
+
+def _color_distance(a: str, b: str) -> float:
+    """How different two colors look; under about 15 they are hard to tell apart."""
+    return 100.0 * sum((x - y) ** 2 for x, y in zip(_oklab(a), _oklab(b))) ** 0.5
+
+
+def _derived_theme(base: Dict[str, str], neutral_candidates: List[str]) -> Dict[str, str]:
+    """Add the neutral color and the text-safe version of each color."""
+    bg, surface, fg = base["bg"], base["surface"], base["fg"]
+
+    # Neutral is drawn beside Focus and Leisure, so it may not look like either.
+    def apart(color: str) -> float:
+        return min(_color_distance(color, base["green"]), _color_distance(color, base["red"]))
+
+    visible = [c for c in neutral_candidates if _contrast(c, surface) >= 2.0] or neutral_candidates
+    neutral = next((c for c in visible if apart(c) >= 15.0), max(visible, key=apart))
+
+    raised = _mix(fg, surface, 0.06)  # The strongest --surface-* step in styles.css.
+    selected = _mix(base["accent"], surface, 0.16)  # An active nav item or mode card.
+    panels = [bg, surface, raised, _mix(surface, "#000000", 0.96)]
+    theme = {**base, "neutral": neutral, "color-scheme": "dark" if _luminance(bg) < _luminance(fg) else "light"}
+    theme["muted"] = _readable(base["muted"], panels + [selected])
+    for name in ("accent", "green", "red", "yellow", "neutral"):
+        # 26% is the strongest tint of itself that a color is written on. Yellow
+        # is the badge, which can sit on the active nav item.
+        tint = _mix(theme[name], selected if name == "yellow" else raised, 0.26)
+        theme[f"{name}-text"] = _readable(theme[name], panels + [tint])
+    for name in ("accent", "red"):
+        theme[f"on-{name}"] = _readable(bg, [theme[name]])
+    return theme
+
+
 def load_omarchy_theme(theme_path: Path = THEME_PATH) -> Dict[str, str]:
     """Parse Omarchy colors.toml into dashboard CSS theme tokens."""
     parsed: Dict[str, str] = {}
@@ -118,24 +209,33 @@ def load_omarchy_theme(theme_path: Path = THEME_PATH) -> Dict[str, str]:
                 if match:
                     parsed[match.group(1).lower()] = match.group(2)
     except OSError:
-        return dict(DEFAULT_THEME)
+        return _derived_theme(DEFAULT_THEME, [DEFAULT_THEME["accent"]])
 
     bg = parsed.get("background") or DEFAULT_THEME["bg"]
+    fg = parsed.get("foreground") or DEFAULT_THEME["fg"]
+    selection = parsed.get("selection")
+    if selection and _contrast(selection, fg) < 4.5:
+        selection = None  # A bright highlight color, not something to put text on.
     surface = (
         parsed.get("lighter_background")
-        or parsed.get("selection")
+        or selection
         or (_lighten_hex(bg, 0.07) if "background" in parsed else DEFAULT_THEME["surface"])
     )
-    return {
+    muted = parsed.get("color8") or parsed.get("muted") or parsed.get("dark_foreground") or DEFAULT_THEME["muted"]
+    base = {
         "bg": bg,
         "surface": surface,
-        "fg": parsed.get("foreground") or DEFAULT_THEME["fg"],
-        "muted": parsed.get("color8") or parsed.get("muted") or parsed.get("dark_foreground") or DEFAULT_THEME["muted"],
+        "fg": fg,
+        "muted": muted,
         "accent": parsed.get("accent") or parsed.get("blue") or DEFAULT_THEME["accent"],
         "green": parsed.get("color2") or parsed.get("green") or DEFAULT_THEME["green"],
         "red": parsed.get("color1") or parsed.get("red") or DEFAULT_THEME["red"],
         "yellow": parsed.get("color3") or parsed.get("yellow") or DEFAULT_THEME["yellow"],
     }
+    base = {key: value[:7] for key, value in base.items()}  # Drop any alpha.
+    others = [parsed.get(a) or parsed.get(b) for a, b in (("color4", "blue"), ("color5", "magenta"), ("color6", "cyan"))]
+    candidates = [base["accent"], *(c[:7] for c in others if c), base["muted"], base["fg"]]
+    return _derived_theme(base, candidates)
 
 
 def _parse_date_str(date_str: Optional[str]) -> _dt.date:
@@ -285,6 +385,30 @@ def _make_classifier(cfg: Dict[str, Any], ml_model: Optional[Any]) -> Classifier
     return Classifier(cfg.get("categories", []), cfg.get("studyKeywords", []), **kwargs)
 
 
+# Whole-minute settings in config["coach"] and the range each one accepts.
+COACH_MINUTE_RANGES: Dict[str, Tuple[int, int]] = {
+    "focusMinutes": (5, 240),
+    "breakMinutes": (1, 60),
+    "nudgeMinutes": (5, 240),
+    "standMinutes": (15, 240),
+}
+
+
+def _validate_coach_config(coach: Any) -> Optional[str]:
+    if not isinstance(coach, dict):
+        return "Config 'coach' must be an object."
+    for key, (low, high) in COACH_MINUTE_RANGES.items():
+        if key not in coach:
+            continue
+        val = coach[key]
+        if isinstance(val, bool) or not isinstance(val, int) or not (low <= val <= high):
+            return f"Config 'coach.{key}' must be a whole number between {low} and {high}."
+    for key in ("nudgeEnabled", "standEnabled"):
+        if key in coach and not isinstance(coach[key], bool):
+            return f"Config 'coach.{key}' must be a boolean."
+    return None
+
+
 def _validate_config_payload(data: Any) -> Optional[str]:
     if not isinstance(data, dict):
         return "Config payload must be a JSON object."
@@ -315,7 +439,97 @@ def _validate_config_payload(data: Any) -> Optional[str]:
             return "Config 'privacy' must be an object."
         if "redactPrivateWindows" in priv and not isinstance(priv.get("redactPrivateWindows"), bool):
             return "Config 'privacy.redactPrivateWindows' must be a boolean."
+    if "coach" in data:
+        return _validate_coach_config(data.get("coach"))
     return None
+
+
+# Lists in the config that are edited one item at a time, and what one is called.
+CONFIG_LISTS = {"limits": "rule", "categories": "category", "studyKeywords": "keyword"}
+
+
+def _item_key(item: Any) -> str:
+    """What the Dashboard calls a list item: a rule's id, a category's name, or the keyword."""
+    if isinstance(item, dict):
+        return str(item.get("id") or item.get("name") or "")
+    return str(item)
+
+
+def _check_list_item(list_name: str, item: Any) -> None:
+    noun = CONFIG_LISTS[list_name]
+    if list_name == "studyKeywords":
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("A keyword must be some text.")
+        return
+    if not isinstance(item, dict) or not _item_key(item):
+        raise ValueError(f"A {noun} must be an object with a name.")
+    if list_name == "categories":
+        if normalize_group(item.get("group")) is None:
+            raise ValueError("A category's group must be focus, leisure, or neutral.")
+        return
+    for key, allowed in (("mode", VALID_RULE_MODES), ("action", VALID_ACTIONS), ("matchType", VALID_MATCH_TYPES)):
+        if key in item and item[key] not in allowed:
+            raise ValueError(f"A rule's '{key}' must be one of: {', '.join(allowed)}.")
+    minutes = item.get("dailyMinutes", 0)
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or not 0 <= minutes <= 1440:
+        raise ValueError("A rule's 'dailyMinutes' must be between 0 and 1440.")
+    if not isinstance(item.get("schedule"), (dict, type(None))):
+        raise ValueError("A rule's 'schedule' must be an object or null.")
+    if item.get("matchType") == "group" and not any(
+        rule_matches(item, "", "", "", group) for group in ("work", "play", "neutral")
+    ):
+        raise ValueError("A group rule needs focus, leisure, or neutral as its pattern.")
+
+
+def _apply_config_edit(config: Dict[str, Any], edit: Any) -> None:
+    """Add, update, or delete one list item in a freshly loaded config.
+
+    edit is {"list", "op", ...} with "item" to add, or "key" (see _item_key) to
+    update (with "set", the changed fields) or delete. "was" is the item as the
+    page showed it; it only settles which one is meant when several share a key.
+    """
+    if not isinstance(edit, dict) or edit.get("list") not in CONFIG_LISTS:
+        raise ValueError(f"An edit needs a 'list': {', '.join(CONFIG_LISTS)}.")
+    list_name, op = edit["list"], edit.get("op")
+    noun = CONFIG_LISTS[list_name]
+    items = config.get(list_name)
+    if not isinstance(items, list):
+        items = config[list_name] = []
+
+    if op == "add":
+        item = edit.get("item")
+        _check_list_item(list_name, item)
+        if list_name == "studyKeywords" and any(_item_key(i).lower() == item.lower() for i in items):
+            raise ValueError(f"The keyword '{item}' is already in the list.")
+        if list_name == "limits" and any(_item_key(i) == _item_key(item) for i in items):
+            raise ValueError(f"A rule with the id '{_item_key(item)}' already exists.")
+        items.append(item)
+        return
+
+    if op not in ("update", "delete"):
+        raise ValueError("An edit's 'op' must be add, update, or delete.")
+    key = str(edit.get("key") or "")
+    found = [i for i, item in enumerate(items) if _item_key(item) == key]
+    if len(found) > 1:
+        found = [i for i in found if items[i] == edit.get("was")][:1]
+    if not found:
+        name = (edit.get("was") or {}).get("name") if isinstance(edit.get("was"), dict) else None
+        raise ValueError(
+            f"The {noun} '{name or key}' was removed or changed somewhere else, so nothing was saved. "
+            "The list now shows what is there."
+        )
+    if op == "delete":
+        del items[found[0]]
+        return
+    changed = edit.get("set")
+    if not isinstance(changed, dict) or not isinstance(items[found[0]], dict):
+        raise ValueError("An update needs 'set' with the changed fields.")
+    if "id" in changed:
+        raise ValueError("An item's 'id' cannot be changed.")
+    updated = {**items[found[0]], **changed}
+    # Only what changed is checked, so an odd hand-written rule can still be switched off.
+    _check_list_item(list_name, {"id": key, **changed} if list_name == "limits" else updated)
+    items[found[0]] = updated
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -329,6 +543,7 @@ class DashboardServer(ThreadingHTTPServer):
         self._last_activity = time.monotonic()
         self.stop_event = threading.Event()
         super().__init__(server_address, DashboardRequestHandler)
+        self.port = self.server_address[1]  # The real one when asked for port 0.
 
     def touch(self) -> None:
         with self._activity_lock:
@@ -361,6 +576,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             f"[::1]:{port}",
         }
         return host in allowed
+
+    def _check_origin(self) -> bool:
+        """A browser names the page a POST comes from; only this server's own pages may send one."""
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True
+        port = self.server.port
+        return origin.strip().lower() in {f"http://{host}:{port}" for host in ("127.0.0.1", "localhost", "[::1]")}
 
     def _send_bytes(
         self,
@@ -438,6 +661,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/insights":
                 self._handle_insights(qs)
                 return
+            if path == "/api/coach":
+                self._handle_coach(qs)
+                return
             if path == "/api/config":
                 self._send_json(ensure_config())
                 return
@@ -454,6 +680,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self.server.touch()
         if not self._check_host():
             self._send_error_json(HTTPStatus.FORBIDDEN, "Forbidden Host header.")
+            return
+        if not self._check_origin():
+            self.close_connection = True  # The body was not read.
+            self._send_error_json(HTTPStatus.FORBIDDEN, "Requests from other sites are not allowed.")
             return
 
         parsed = urllib.parse.urlsplit(self.path)
@@ -543,7 +773,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             top_apps = store.query_top_apps(start_ts, end_ts, limit=12)
             top_titles = store.query_top_titles(start_ts, end_ts, limit=12)
             hourly = store.query_hourly(start_ts, end_ts)
-            timeline = _query_timeline(store, start_ts, end_ts)
+            # The timeline draws one day, whatever range the totals cover.
+            timeline = _query_timeline(store, day_start, day_end)
             daily = _query_daily_series(store, daily_days, anchor_date)
 
         self._send_json(
@@ -561,12 +792,22 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             }
         )
 
-    def _handle_insights(self, qs: Dict[str, List[str]]) -> None:
+    @staticmethod
+    def _days_param(qs: Dict[str, List[str]]) -> int:
         raw_days = qs.get("days", ["14"])[0]
         try:
-            days = max(1, min(365, int(raw_days)))
+            return max(1, min(365, int(raw_days)))
         except ValueError:
             raise ValueError("Invalid 'days' parameter; expected integer.")
+
+    def _handle_coach(self, qs: Dict[str, List[str]]) -> None:
+        days = self._days_param(qs)
+        with ActivityStore() as store:
+            result = store.query_coach(days)
+        self._send_json(result)
+
+    def _handle_insights(self, qs: Dict[str, List[str]]) -> None:
+        days = self._days_param(qs)
 
         cfg = ensure_config()
         ml_cfg = cfg.get("ml") if isinstance(cfg.get("ml"), dict) else None
@@ -574,7 +815,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         with ActivityStore() as store:
             ml = _make_ml(store)
             if hasattr(store, "query_insights"):
-                result = store.query_insights(days=days, ml_model=ml, ml_config=ml_cfg)
+                result = store.query_insights(
+                    days=days, ml_model=ml, ml_config=ml_cfg, classifier=_make_classifier(cfg, ml)
+                )
             else:
                 result = {
                     "days": days,
@@ -591,6 +834,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         title = str(body.get("title") or "").strip()
         if not app and not title:
             raise ValueError("At least one of 'app' or 'title' is required.")
+        if title == PRIVATE_WINDOW_TITLE:
+            raise ValueError("Private windows are never learned from.")
 
         norm_label = normalize_group(body.get("label"))
         if norm_label is None:
@@ -610,10 +855,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             ml.train_example(app, title, norm_label, hour, dow, source="user")
 
             relabeled = 0
-            if relabel_history and hasattr(store, "relabel_events"):
-                res = store.relabel_events(app, title, norm_label)
-                if isinstance(res, int):
-                    relabeled = res
+            if relabel_history:
+                cfg = ensure_config()
+                clf = _make_classifier(cfg, ml)
+                decision = clf.decide(app, title, ml_model=ml, ml_config=cfg.get("ml"))
+                kept = decision["category"] if decision["source"] == "taught" else None
+                relabeled = store.relabel_events(app, title, norm_label, kept)
+                day_start, _ = local_day_bounds(now_dt.timestamp())
+                relabeled += store.rescore_uncertain(clf, ml, cfg.get("ml"), day_start)
             stats = ml.stats()
 
         self._send_json({"ok": True, "relabeled": relabeled, "ml": stats})
@@ -624,98 +873,35 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
         app = str(body.get("app") or "")
         title = str(body.get("title") or "")
-        now_dt = _dt.datetime.now()
-        hour = int(body.get("hour", now_dt.hour)) % 24
-        dow = int(body.get("dow", now_dt.weekday())) % 7
 
         cfg = ensure_config()
         with ActivityStore() as store:
             ml = _make_ml(store)
             clf = _make_classifier(cfg, ml)
 
-            if hasattr(clf, "classify_detailed"):
-                fn = clf.classify_detailed
-                try:
-                    params = inspect.signature(fn).parameters
-                    kwargs: Dict[str, Any] = {}
-                    if "hour" in params:
-                        kwargs["hour"] = hour
-                    if "dow" in params:
-                        kwargs["dow"] = dow
-                    if "ml_model" in params:
-                        kwargs["ml_model"] = ml
-                    if "ml_config" in params:
-                        kwargs["ml_config"] = cfg.get("ml")
-                    res = fn(app, title, **kwargs)
-                except TypeError:
-                    res = fn(app, title)
-
-                if isinstance(res, dict):
-                    self._send_json(
-                        {
-                            "category": res.get("category", "Uncategorized"),
-                            "group": res.get("group", "neutral"),
-                            "source": res.get("source", "rule"),
-                            "mlGroup": res.get("mlGroup", res.get("ml_group")),
-                            "confidence": round(float(res.get("confidence", 0.0) or 0.0), 4),
-                        }
-                    )
-                    return
-                if isinstance(res, (tuple, list)) and len(res) >= 5:
-                    self._send_json(
-                        {
-                            "category": str(res[0] or "Uncategorized"),
-                            "group": str(res[1] or "neutral"),
-                            "source": str(res[2] or "rule"),
-                            "mlGroup": res[3],
-                            "confidence": round(float(res[4] or 0.0), 4),
-                        }
-                    )
-                    return
-
-            cat, grp = clf.classify(app, title)
-            ml_group: Optional[str] = None
-            confidence = 0.0
-            source = "rule" if cat != "Uncategorized" else "default"
-            if ml is not None:
-                pred = ml.predict(app, title, hour, dow)
-                if isinstance(pred, dict):
-                    ml_group = pred.get("group") or pred.get("label")
-                    confidence = float(pred.get("confidence", 0.0) or 0.0)
-                elif isinstance(pred, (tuple, list)) and len(pred) >= 2:
-                    ml_group = pred[0]
-                    confidence = float(pred[1] or 0.0)
-
-        self._send_json(
-            {
-                "category": cat,
-                "group": grp,
-                "source": source,
-                "mlGroup": ml_group,
-                "confidence": confidence,
-            }
-        )
+            self._send_json(clf.decide(app, title, ml_model=ml, ml_config=cfg.get("ml")))
 
     def _handle_ml_settings(self, body: Any) -> None:
         if not isinstance(body, dict):
             raise ValueError("Body must be a JSON object.")
 
-        cfg = ensure_config()
-        ml_cfg = dict(cfg.get("ml")) if isinstance(cfg.get("ml"), dict) else {}
-
+        changed: Dict[str, Any] = {}
         if "enabled" in body:
             if not isinstance(body["enabled"], bool):
                 raise ValueError("'enabled' must be a boolean.")
-            ml_cfg["enabled"] = body["enabled"]
+            changed["enabled"] = body["enabled"]
 
         if "confidenceThreshold" in body:
-            val = float(body["confidenceThreshold"])
-            if not (0.0 <= val <= 1.0):
+            val = body["confidenceThreshold"]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 <= val <= 1.0):
                 raise ValueError("'confidenceThreshold' must be between 0.0 and 1.0.")
-            ml_cfg["confidenceThreshold"] = round(val, 4)
+            changed["confidenceThreshold"] = round(float(val), 4)
 
-        cfg["ml"] = ml_cfg
-        save_config(cfg)
+        with config_lock():
+            cfg = ensure_config()
+            ml_cfg = {**(cfg.get("ml") if isinstance(cfg.get("ml"), dict) else {}), **changed}
+            cfg["ml"] = ml_cfg
+            save_config(cfg)
         self._send_json({"ok": True, "ml": ml_cfg})
 
     def _handle_ml_reset(self) -> None:
@@ -762,11 +948,30 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_config_save(self, body: Any) -> None:
-        err_msg = _validate_config_payload(body)
-        if err_msg is not None:
-            raise ValueError(err_msg)
-        save_config(body)
-        self._send_json({"ok": True})
+        # {"changes": {...}} holds only the settings that were edited, and
+        # {"edit": {...}} one list item, so whatever changed elsewhere since the
+        # page opened (the popup, another window) survives.
+        with config_lock():
+            if isinstance(body, dict) and ("changes" in body or "edit" in body):
+                changes = body.get("changes", {})
+                if not isinstance(changes, dict):
+                    raise ValueError("'changes' must be an object.")
+                config = ensure_config()
+                for key, value in changes.items():
+                    if key in CONFIG_LISTS:
+                        raise ValueError(f"'{key}' is edited one item at a time. Reload the Dashboard and try again.")
+                    if isinstance(value, dict) and isinstance(config.get(key), dict):
+                        config[key] = {**config[key], **value}
+                    else:
+                        config[key] = value
+                if "edit" in body:
+                    _apply_config_edit(config, body["edit"])
+                body = config
+            err_msg = _validate_config_payload(body)
+            if err_msg is not None:
+                raise ValueError(err_msg)
+            save_config(body)
+        self._send_json({"ok": True, "config": body})
 
     def _handle_export(self, qs: Dict[str, List[str]]) -> None:
         fmt = (qs.get("format", ["aw-json"])[0] or "aw-json").strip().lower()

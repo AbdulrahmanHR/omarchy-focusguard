@@ -21,6 +21,7 @@ from focusguard_core import (  # noqa: E402
     Classifier,
     PlayBank,
     ensure_config,
+    PRIVATE_WINDOW_TITLE,
     local_day_bounds,
     normalize_group,
     range_bounds,
@@ -152,11 +153,19 @@ def cmd_test_match(args: argparse.Namespace) -> int:
     cfg = ensure_config()
     clf = Classifier(cfg.get("categories", []), cfg.get("studyKeywords", []))
     override = normalize_group(getattr(args, "override", None))
-    cat, grp = clf.classify(args.app, args.title, override_group=override)
+    with ActivityStore() as store:
+        d = clf.decide(
+            args.app, args.title, override, PersonalClassifier(store.conn), cfg.get("ml")
+        )
+    cat, grp = d["category"], d["group"]
     print(f"app:      {args.app}")
     print(f"title:    {args.title}")
     print(f"category: {cat}")
     print(f"group:    {_display_group(grp)}")
+    print(f"decided:  {d['source']}{' (unsure)' if d['unsure'] else ''}")
+    if d["mlGroup"]:
+        words = f", from: {', '.join(d['because'])}" if d["because"] else ""
+        print(f"model:    {_display_group(d['mlGroup'])} {d['confidence']:.0%}{words}")
     return 0
 
 
@@ -182,11 +191,9 @@ def cmd_ml_stats(args: argparse.Namespace) -> int:
     cfg = ensure_config()
     ml_cfg = cfg.get("ml") or {}
     with ActivityStore() as store:
-        model = PersonalClassifier(
-            store.conn,
-            min_examples=int(ml_cfg.get("minExamples", 6)),
-        )
+        model = PersonalClassifier(store.conn)
         st = model.stats()
+        check = model.self_check()
 
     if args.json:
         print(json.dumps(st, indent=2, ensure_ascii=False))
@@ -195,8 +202,10 @@ def cmd_ml_stats(args: argparse.Namespace) -> int:
     print("FocusGuard Personal ML Model")
     print(f"  Enabled:        {bool(ml_cfg.get('enabled', True))}")
     print(f"  Threshold:      {float(ml_cfg.get('confidenceThreshold', 0.72)):.2f}")
-    print(f"  Min examples:   {int(ml_cfg.get('minExamples', 6))}")
-    print(f"  Total examples: {st['totalExamples']} (user: {st['userExamples']})")
+    print(f"  Your labels:    {st['totalExamples']}")
+    print(f"  Built-in words: {st['knownWords']}")
+    if check["tested"]:
+        print(f"  Self-check:     guesses {check['right']} of your {check['tested']} labels when each is hidden")
     cc = st["classCounts"]
     print(f"  Classes:        Focus={cc['work']}  Leisure={cc['play']}  Neutral={cc['neutral']}")
     if st["topTokens"]["work"]:
@@ -213,14 +222,14 @@ def cmd_ml_teach(args: argparse.Namespace) -> int:
     if norm_group is None:
         print(f"Invalid group: {args.group}", file=sys.stderr)
         return 1
+    if args.title.strip() == PRIVATE_WINDOW_TITLE:
+        print("Private windows are never learned from.", file=sys.stderr)
+        return 1
     cfg = ensure_config()
     ml_cfg = cfg.get("ml") or {}
     now_dt = _dt.datetime.now()
     with ActivityStore() as store:
-        model = PersonalClassifier(
-            store.conn,
-            min_examples=int(ml_cfg.get("minExamples", 6)),
-        )
+        model = PersonalClassifier(store.conn)
         model.train_example(
             args.app,
             args.title,
@@ -229,12 +238,17 @@ def cmd_ml_teach(args: argparse.Namespace) -> int:
             dow=now_dt.isoweekday(),
             source="user",
         )
-        updated = store.relabel_events(args.app, args.title, norm_group)
+        clf = Classifier(cfg.get("categories", []), cfg.get("studyKeywords", []))
+        decision = clf.decide(args.app, args.title, ml_model=model, ml_config=ml_cfg)
+        kept = decision["category"] if decision["source"] == "taught" else None
+        updated = store.relabel_events(args.app, args.title, norm_group, kept)
+        day_start, _ = local_day_bounds(now_dt.timestamp())
+        updated += store.rescore_uncertain(clf, model, ml_cfg, day_start)
         total = model.stats()["totalExamples"]
 
     print(
-        f"Trained: [{_display_group(norm_group)}] app={args.app!r} title={args.title!r} "
-        f"(total examples: {total}, relabeled past spans: {updated})"
+        f"Learned: [{_display_group(norm_group)}] app={args.app!r} title={args.title!r} "
+        f"(labels: {total}, past activity updated: {updated})"
     )
     return 0
 
@@ -250,17 +264,11 @@ def cmd_clear(args: argparse.Namespace) -> int:
         elif args.history:
             deleted_spans = store.clear_history("all")
         elif args.model:
-            model = PersonalClassifier(
-                store.conn,
-                min_examples=int(ml_cfg.get("minExamples", 6)),
-            )
+            model = PersonalClassifier(store.conn)
             model.reset()
         elif args.all:
             deleted_spans = store.clear_history("all")
-            model = PersonalClassifier(
-                store.conn,
-                min_examples=int(ml_cfg.get("minExamples", 6)),
-            )
+            model = PersonalClassifier(store.conn)
             model.reset()
 
     if args.today:
