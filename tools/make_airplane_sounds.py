@@ -46,6 +46,7 @@ ROOMS = {
 
 # tones: (start second, pitch in Hz, seconds long; None lets it ring).
 # say_at: when the voice starts, counted from the first tone.
+# repeat: a short call said several times after the line, with seconds of silence.
 SOUNDS = {
     # Three notes climbing: arrived.
     "break": {
@@ -87,8 +88,10 @@ SOUNDS = {
     "limit": {
         "room": "cockpit",
         "tones": [(0.0, 587.3, 0.13), (0.15, 440.0, 0.13), (0.30, 587.3, 0.13), (0.45, 440.0, 0.13)],
-        "say_at": 0.80, "voice": "bm_george", "speed": 1.05,
-        "line": "Limit reached. Pull up! Pull up!",
+        "say_at": 0.80, "voice": "bm_george", "speed": 1.2,
+        "line": "Limit reached.",
+        # As in a fighter jet: one clipped call, the same clip again right away.
+        "repeat": {"line": "Pull up!", "speed": 1.5, "times": 2, "before": 0.16, "gap": 0.07},
     },
 }
 
@@ -101,12 +104,12 @@ def load_voice():
     return Kokoro.from_session(session, str(KOKORO_DIR / "voices-v1.0.bin"))
 
 
-def speak(kokoro, line, voice, speed):
+def speak(kokoro, line, voice, speed, floor=0.01, margin_sec=0.03):
     """The line at RATE, without the silence around it."""
     audio, _ = kokoro.create(line, voice=voice, speed=speed, lang="en-gb" if voice[0] == "b" else "en-us")
     audio = np.asarray(audio, dtype=np.float64).ravel()
-    loud = np.flatnonzero(np.abs(audio) > 0.01 * np.abs(audio).max())
-    margin = int(0.03 * VOICE_RATE)
+    loud = np.flatnonzero(np.abs(audio) > floor * np.abs(audio).max())
+    margin = int(margin_sec * VOICE_RATE)
     audio = audio[max(0, loud[0] - margin) : loud[-1] + margin]
     fade = np.linspace(0, 1, margin)
     audio[:margin] *= fade
@@ -180,6 +183,15 @@ def loudness(x):
 def render(spec, kokoro):
     room = ROOMS[spec["room"]]
     voice = speak(kokoro, spec["line"], spec["voice"], spec["speed"])
+    if "repeat" in spec:
+        again = spec["repeat"]
+        call = speak(kokoro, again["line"], spec["voice"], again["speed"], 0.04, 0.012)
+        print(f"  {again['line']} {len(call) / RATE:.2f} s each")
+        call *= np.abs(voice).max() / np.abs(call).max()
+        gap = np.zeros(int(again["gap"] * RATE))
+        voice = np.concatenate(
+            [voice, np.zeros(int(again["before"] * RATE)), *[part for _ in range(again["times"]) for part in (call, gap)]]
+        )
     voice = compress(band(voice, *room["band"]))
     voice = np.tanh(room["drive"] * voice / np.abs(voice).max()) / np.tanh(room["drive"])
     voice = band(voice, *room["band"])
