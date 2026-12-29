@@ -18,6 +18,7 @@ BIN_DIR = PLUGIN_DIR / "bin"
 if str(BIN_DIR) not in sys.path:
     sys.path.insert(0, str(BIN_DIR))
 
+import focusguard_sound  # noqa: E402
 from focusguard_coach import Coach, clean_settings  # noqa: E402
 from focusguard_core import (  # noqa: E402
     PRIVATE_WINDOW_TITLE,
@@ -33,6 +34,10 @@ from focusguard_core import (  # noqa: E402
     redact_title_if_private,
 )
 from focusguard_ml import PersonalClassifier, extract_features  # noqa: E402
+
+
+# Tests must never make a sound: no player can be found.
+focusguard_sound.shutil = mock.Mock(which=lambda _name: None)
 
 
 def _load_daemon_module():
@@ -685,7 +690,7 @@ class TestDaemonLearning(unittest.TestCase):
         )
         self.sent: list = []
         for name, side in (
-            ("_emit", self.sent.append), ("_query_initial_title", lambda _a: ""), ("_cannot_show", lambda: False)
+            ("_emit", self.sent.append), ("_query_initial_title", lambda _a: ""), ("_cannot_show", lambda *_a: False)
         ):
             patcher = mock.patch.object(self.mod, name, side_effect=side)
             patcher.start()
@@ -786,6 +791,82 @@ class TestDaemonLearning(unittest.TestCase):
         saved = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual((saved["studyKeywords"], saved["enforcementMode"]), (["zorblax"], "remind"))
         self.assertEqual(len(list(path.parent.glob("config.json.broken-*"))), 1)
+
+    def test_sounds_follow_settings_and_do_not_disturb(self) -> None:
+        sound = self.mod.focusguard_sound
+        self.assertEqual(set(sound.SOUNDS), set(self.mod.REMINDERS) | {"warn", "limit"})
+        for name in sound.SOUNDS:
+            self.assertTrue((sound.SOUNDS_DIR / f"{name}.wav").is_file(), name)
+        with mock.patch.object(sound, "play") as play:
+            self.mod._play_sound("break", {"soundVolume": 35})
+            play.assert_called_once_with("break", 35)
+            self.mod._play_sound("break", {"soundEnabled": False})
+            with mock.patch.object(self.mod, "_cannot_show", return_value=True):
+                self.mod._play_sound("break", {})
+            play.assert_called_once()
+        self.assertFalse(sound.play("../break"))
+
+    def test_snoozes_and_app_timers_survive_a_restart(self) -> None:
+        self.show("code", "a.py")
+        self.daemon._handle_command({"cmd": "snooze", "ruleId": "r1", "minutes": 5})
+        self.daemon._handle_command({"cmd": "app_override", "app": "code", "group": "leisure", "minutes": 30})
+        again = self.mod.FocusGuardDaemon(config_path=self.daemon.config_path, db_path=self.daemon.store.db_path)
+        try:
+            self.assertGreater(again.snoozed_until["r1"], time.time())
+            self.assertEqual(again.app_overrides["code"][0], "play")
+        finally:
+            again.selector.close()
+            again.store.close()
+
+    def test_main_switch_stops_everything_and_is_remembered(self) -> None:
+        spans = lambda: self.daemon.store.conn.execute("SELECT COUNT(*) FROM spans").fetchone()[0]  # noqa: E731
+        with mock.patch.object(self.mod, "_query_active_window", return_value=("steam", "Steam", "0xaa", 1)), mock.patch.object(
+            self.mod, "_send_reminder"
+        ) as remind, mock.patch.object(self.mod, "_close_window") as close, mock.patch.object(self.mod, "_send_notification"):
+            self.show("code", "a.py")
+            now = time.time()
+            self.daemon.span_start_ts = now - 60
+            self.daemon._handle_command({"cmd": "session", "action": "start"})
+            self.daemon._handle_command({"cmd": "power", "on": False})
+            before = spans()
+            state = self.sent[-1]
+            self.assertEqual((state["enabled"], state["active"]["title"], state["coach"]["phase"]), (False, "", "idle"))
+            self.daemon._handle_command({"cmd": "session", "action": "start"})
+            for hours in range(1, 5):
+                self.daemon._woke(now + hours * 3600, hours * 3600.0)
+                self.daemon._evaluate_limits(now + hours * 3600)
+                self.daemon._emit_status(now + hours * 3600)
+            self.daemon._flush_span(now + 5 * 3600)
+            self.assertEqual((spans(), self.daemon._next_status_wakeup(now)), (before, None))
+            self.assertEqual(self.sent[-1]["today"]["neutralSec"], state["today"]["neutralSec"])
+            remind.assert_not_called()
+            close.assert_not_called()
+            self.assertFalse(json.loads(self.daemon.config_path.read_text(encoding="utf-8"))["enabled"])
+            again = self.mod.FocusGuardDaemon(config_path=self.daemon.config_path, db_path=self.daemon.store.db_path)
+            self.assertFalse(again._running)
+            again.selector.close()
+            again.store.close()
+
+            self.daemon._handle_command({"cmd": "power", "on": True})
+            self.assertEqual((self.sent[-1]["enabled"], self.sent[-1]["active"]["app"]), (True, "steam"))
+            self.assertLess(self.daemon.coach.since_focus, 1)
+            self.daemon._disconnect_hyprland()
+
+    def test_card_shown_again_is_heard_once(self) -> None:
+        def due(**extra: object) -> None:
+            reminder = {"kind": "break", "minutes": 5, "session": 1, **extra}
+            with mock.patch.object(self.daemon.coach, "observe", return_value=[reminder]):
+                self.daemon._coach_tick(time.time())
+
+        with mock.patch.object(self.mod, "_send_reminder"), mock.patch.object(self.mod, "_play_sound") as play:
+            play.return_value = True
+            due()
+            due(again=True)
+            self.assertEqual(play.call_count, 1)
+            play.return_value = False  # Do Not Disturb
+            due()
+            due(again=True)
+            self.assertEqual(play.call_count, 3)
 
     def test_app_limit_still_closes_a_page_the_model_decided(self) -> None:
         self.daemon.config["limits"] = [
@@ -934,15 +1015,46 @@ class TestCoach(unittest.TestCase):
         self.spend(11)
         self.assertEqual(self.outcomes(), [("stand", "followed"), ("stand", "ignored")])
 
-    def test_survives_restart_but_not_a_long_gap_or_sleep(self) -> None:
+    def test_restart_loses_nothing(self) -> None:
         self.coach.start(self.now)
         self.spend(10)
-        again = Coach(self.store.conn, None, self.now + 60)
-        self.assertEqual((again.phase, round(again.done_sec)), ("focus", 600))
+        self.coach.save(self.now)
+        self.coach = Coach(self.store.conn, self.coach.settings, self.now + 20)
+        self.now += 20
+        self.coach.observe(self.now, "work", False, 5.0)
+        self.assertEqual((self.coach.phase, round(self.coach.done_sec)), ("focus", 620))
+        self.assertEqual(self.spend(14), [])
+        self.assertEqual(self.spend(1), ["break"])
+
+        self.coach = Coach(self.store.conn, self.coach.settings, self.now + 5)
+        self.now += 5
+        self.assertEqual((self.coach.phase, [p["kind"] for p in self.coach.pending]), ("break", ["break"]))
+        self.assertEqual(self.spend(5, afk=True), ["resume"])
+        self.assertIn(("break", "followed"), self.outcomes())
+
+    def test_reminder_counters_survive_a_restart(self) -> None:
+        self.spend(29, "play")
+        self.coach.save(self.now)
+        self.coach = Coach(self.store.conn, self.coach.settings, self.now + 10)
+        self.assertEqual(self.spend(2, "play"), ["nudge"])
+        self.spend(5, "play")
+        self.coach = Coach(self.store.conn, self.coach.settings, self.now)
+        self.spend(6, "play")
+        self.assertEqual(self.outcomes(), [("nudge", "ignored")])
+
+    def test_ten_minutes_gone_is_a_pause(self) -> None:
+        self.spend(58)
+        self.now += 600
+        self.coach = Coach(self.store.conn, self.coach.settings, self.now)
+        self.assertEqual(self.spend(30), [])
+
+    def test_long_gap_starts_afresh_and_a_medium_one_is_not_counted(self) -> None:
+        self.coach.start(self.now)
+        self.spend(10)
+        later = Coach(self.store.conn, None, self.now + 600)
+        later.observe(self.now + 600, "work", False)
+        self.assertLessEqual(round(later.done_sec), 600)
         self.assertEqual(Coach(self.store.conn, None, self.now + 3600).phase, "idle")
-        self.coach.observe(self.now, "work", False, mono=100.0)
-        self.coach.observe(self.now + 7200, "work", False, mono=110.0)
-        self.assertLess(self.coach.done_sec, 620)
 
     def test_sleep_is_time_away(self) -> None:
         self.coach.settings["nudgeEnabled"] = False

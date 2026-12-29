@@ -1320,6 +1320,8 @@
     nudgeMinutes: 30,
     standEnabled: true,
     standMinutes: 60,
+    soundEnabled: true,
+    soundVolume: 60,
   };
 
   function coachSettings(cfg) {
@@ -1357,6 +1359,10 @@
     $("coach-stand-enabled").checked = coach.standEnabled;
     $("coach-nudge").disabled = !coach.nudgeEnabled;
     $("coach-stand").disabled = !coach.standEnabled;
+    $("coach-sound-enabled").checked = coach.soundEnabled;
+    $("coach-volume").value = String(coach.soundVolume);
+    $("coach-volume").disabled = !coach.soundEnabled;
+    $("coach-volume-val").textContent = coach.soundVolume + "%";
 
     // Leisure Bank
     const pb = cfg.playBank || {};
@@ -1785,12 +1791,29 @@
         nudgeMinutes: minutes("coach-nudge", "nudgeMinutes"),
         standEnabled: $("coach-stand-enabled").checked,
         standMinutes: minutes("coach-stand", "standMinutes"),
+        soundEnabled: $("coach-sound-enabled").checked,
+        soundVolume: Number($("coach-volume").value),
       };
       saveConfigAndReload(next, "Focus session settings saved");
     };
 
     $("coach-nudge-enabled").addEventListener("change", submitCoach);
     $("coach-stand-enabled").addEventListener("change", submitCoach);
+    $("coach-sound-enabled").addEventListener("change", submitCoach);
+    $("coach-volume").addEventListener("change", submitCoach);
+    $("coach-volume").addEventListener("input", (evt) => {
+      $("coach-volume-val").textContent = evt.target.value + "%";
+    });
+    $("coach-sounds").addEventListener("click", async (evt) => {
+      const btn = evt.target.closest("[data-sound]");
+      if (!btn) return;
+      try {
+        const res = await apiPost("/api/sound", { name: btn.dataset.sound, volume: Number($("coach-volume").value) });
+        if (!res.ok) showToast("No sound player found (pw-play or paplay)", "error");
+      } catch (err) {
+        showToast(err.message || "Could not play the sound", "error");
+      }
+    });
     $("coach-form").addEventListener("submit", (evt) => {
       evt.preventDefault();
       submitCoach();

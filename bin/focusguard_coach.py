@@ -18,8 +18,10 @@ DEFAULTS: Dict[str, Any] = {
     "nudgeMinutes": 30,
     "standEnabled": True,
     "standMinutes": 60,
+    "soundEnabled": True,
+    "soundVolume": 60,
 }
-LIMITS = {"focusMinutes": (5, 240), "breakMinutes": (1, 60), "nudgeMinutes": (5, 240), "standMinutes": (15, 240)}
+LIMITS = {"focusMinutes": (5, 240), "breakMinutes": (1, 60), "nudgeMinutes": (5, 240), "standMinutes": (15, 240), "soundVolume": (5, 100)}
 KINDS = ("nudge", "stand", "drift", "break", "resume")
 
 DRIFT_SEC = 120.0  # leisure inside a session before a reminder
@@ -33,7 +35,9 @@ ANSWER_SEC = {"drift": 300.0}  # time at the PC to act on a reminder...
 ANSWER_DEFAULT_SEC = 600.0  # ...and for the other kinds
 QUIET_SEC = 300.0  # never two reminders outside a session closer than this
 EXTEND_SEC = 300.0
-RESUME_GAP_SEC = 900.0  # a session survives a restart shorter than this
+RESUME_GAP_SEC = 900.0  # everything survives a restart shorter than this
+RESTART_SEC = 120.0  # a restart this short is counted as if it never happened
+SAVE_SEC = 10.0  # no need to save more often than this while nothing changes
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS coach_sessions (
@@ -87,6 +91,8 @@ class Coach:
         # Asked before a reminder: true in fullscreen or Do Not Disturb.
         self._cannot_show = cannot_show
         self.hold_until = 0.0
+        # Other timers the tracker wants kept across a restart.
+        self.extra: Dict[str, Any] = {}
         self.pending: List[Dict[str, Any]] = []
         self._group, self._afk = "neutral", False
         self._last_now: Optional[float] = None
@@ -138,6 +144,15 @@ class Coach:
         self.goal_sec = self.done_sec + EXTEND_SEC
         self._save(now)
 
+    def switch_off(self, now: float) -> None:
+        """End everything that is running; time until observe() is called again is not counted."""
+        self.stop(now)
+        self._answer(KINDS, None)
+        self._reset_counters()
+        self._group, self._afk = "neutral", False
+        self._last_now = self._last_mono = None
+        self._save(now)
+
     def dismiss(self, now: float) -> None:
         """Done for now: the open question was neither followed nor ignored."""
         self._answer(("nudge", "resume"), None)
@@ -162,6 +177,7 @@ class Coach:
             self._last_mono = mono
         self._last_now = now
         reminders = self._count(now, elapsed) if elapsed > 0.0 else []
+        changed = (group, afk) != (self._group, self._afk)
         self._group, self._afk = group, afk
         if self.phase == "break" and now >= self.break_end:
             self._end_break(now, cut_short=False)
@@ -170,7 +186,7 @@ class Coach:
             reminders.append(self._remind(now, "resume"))
             self._save(now)
         reminders += self._show_missed(now)
-        if now - self._saved_at >= 60.0 and self.phase != "idle":
+        if reminders or changed or now - self._saved_at >= SAVE_SEC:
             self._save(now)
         return reminders
 
@@ -199,7 +215,7 @@ class Coach:
         for p in missed:
             p["missed"] = False
             p["active"] = min(p["active"], 0.0)
-        return [{"kind": p["kind"], "minutes": self._minutes_for(p["kind"]), "session": self.session_id} for p in missed]
+        return [{"kind": p["kind"], "minutes": self._minutes_for(p["kind"]), "session": self.session_id, "again": True} for p in missed]
 
     def _count(self, now: float, dt: float) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
@@ -384,12 +400,15 @@ class Coach:
         self.since_focus = self.focus_run = self.since_pause = self.away_run = self.drift_run = self.off_run = 0.0
         self.drift_told = False
 
-    _KEPT = ("phase", "session_id", "goal_sec", "done_sec", "drift_sec", "break_sec", "break_end", "break_work_sec")
+    _KEPT = (
+        "phase", "session_id", "goal_sec", "done_sec", "drift_sec", "break_sec", "break_end", "break_work_sec",
+        "since_focus", "focus_run", "since_pause", "away_run", "drift_run", "off_run", "drift_told",
+        "last_drift", "last_reminder", "extra",
+    )
 
     def save(self, now: float) -> None:
         """Keep the running session for the next start."""
-        if self.phase != "idle":
-            self._save(now)
+        self._save(now)
 
     def _save(self, now: float) -> None:
         self._saved_at = now
@@ -397,32 +416,42 @@ class Coach:
             self._write_session(now)
         self._conn.execute(
             "INSERT OR REPLACE INTO coach_state (id, saved_ts, state) VALUES (1, ?, ?)",
-            (now, json.dumps({k: getattr(self, k) for k in self._KEPT})),
+            (
+                now,
+                json.dumps(
+                    {
+                        **{k: getattr(self, k) for k in self._KEPT},
+                        "group": self._group,
+                        "afk": self._afk,
+                        # JSON has no infinity, which a break's open question uses.
+                        "pending": [{**p, "active": max(p["active"], -1e12)} for p in self.pending],
+                    }
+                ),
+            ),
         )
         self._conn.commit()
 
     def _load(self, now: float) -> None:
-        # Reminders left open by the last run can no longer be judged, except a break in progress.
         row = self._conn.execute("SELECT saved_ts, state FROM coach_state WHERE id = 1").fetchone()
         try:
             state = json.loads(row[1]) if row else {}
         except (TypeError, ValueError):
-            state = {}
-        if state.get("phase") not in ("focus", "break") or now - float(row[0] or 0.0) > RESUME_GAP_SEC:
             return
-        if state["phase"] == "break" and now >= float(state.get("break_end") or 0.0):
+        gap = now - float(row[0] or 0.0) if row else 0.0
+        if not isinstance(state, dict) or "phase" not in state or not 0.0 <= gap <= RESUME_GAP_SEC:
             return
         for key in self._KEPT:
             if key in state:
                 setattr(self, key, state[key])
-        if self.phase == "break":
-            open_break = self._conn.execute(
-                "SELECT id FROM coach_prompts WHERE kind = 'break' AND outcome IS NULL ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-            if open_break:
-                self.pending.append(
-                    {"id": open_break[0], "kind": "break", "good": 0.0, "missed": False, **self._UNTIL_BREAK_ENDS}
-                )
+        self.pending = [p for p in state.get("pending") or [] if {"id", "kind", "active", "good", "need", "missed"} <= set(p)]
+        if gap <= RESTART_SEC:
+            # The first observe() counts the gap, as whatever was going on before it.
+            self._group, self._afk = str(state.get("group") or "neutral"), bool(state.get("afk"))
+            self._last_now = float(row[0])
+        else:
+            self.since_pause = self.focus_run = self.drift_run = 0.0
+            if gap >= LONG_AWAY_SEC:
+                self.since_focus = 0.0
 
     def status(self, now: float) -> Dict[str, Any]:
         paused = ""

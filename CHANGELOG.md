@@ -5,6 +5,15 @@ All notable changes to FocusGuard (`abdo.focusguard`) will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-29
+
+### Added
+- A gentle sound with every reminder and limit warning, different for each, so you can tell them apart without looking. On/off, volume, and a button to hear each one are in **Dashboard > Limits & Controls**. Do Not Disturb keeps them quiet. `focusguard sound break` plays one from a terminal.
+- A main switch at the top of the popup turns everything off: no tracking, limits, reminders, or sounds. It ends a running session and stays off after a restart. `omarchy-shell focusguard power off` does the same.
+
+### Fixed
+- Restarting or refreshing the bar no longer costs any session time: the seconds the restart takes are counted too. The reminder counters, open reminders, snoozes, and `study` timers now carry on as well.
+
 ## [1.5.0] - 2026-12-29
 
 ### Added

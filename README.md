@@ -10,7 +10,7 @@ Lightweight, event-driven activity tracker, Leisure Bank, and per-app reminder/t
   - **Remind:** Gentle desktop notifications at configurable intervals.
   - **Timer:** Daily allowance with countdown warnings and optional enforcement when exhausted.
   - **Block:** Immediate hard block during focus sessions or scheduled windows.
-- **Bar popup:** Shows leisure time left, today's focus and leisure time, and the window in front, with **Focus / Leisure / Auto** buttons to label it (in a browser, the page) and the reason behind the current decision, a **Focus session** with a break timer, an **Enforce limits** switch, and a button to the Dashboard. Works with the mouse or the keyboard. Right-click the bar icon to show or hide the minutes (`showMinutes` in the widget settings).
+- **Bar popup:** Shows leisure time left, today's focus and leisure time, and the window in front, with **Focus / Leisure / Auto** buttons to label it (in a browser, the page) and the reason behind the current decision, a **Focus session** with a break timer, an **Enforce limits** switch, a button to the Dashboard, and a main switch that turns everything off. Works with the mouse or the keyboard. Right-click the bar icon to show or hide the minutes (`showMinutes` in the widget settings).
 - **Standalone Web Dashboard:** Click **Dashboard** in the bar popup (or run `focusguard dashboard` / `omarchy-shell focusguard dashboard`) to launch the offline, Omarchy-themed analytics web app with a 24-hour ActivityWatch-style timeline, 7d/30d trend charts, focus heatmap, distraction triggers, visual rule & category editors, Personal ML controls, and 1-click exports. The local server automatically shuts down shortly after you close the window for zero idle resource usage.
 - **Personal AI model:** Decides what each window counts as, tells you why, and asks when it is not sure. It starts with basic words in English, Arabic, and Turkish, learns from every **Focus** / **Leisure** you press, and runs only on your computer: plain Python, no downloads, under a millisecond per window. It never closes a window on its own guess.
 - **Private / Incognito Window Redaction:** Enabled by default (`privacy.redactPrivateWindows: true`). Detects private/incognito browser windows and logs them as `Private Window`—never saving page titles to history or training the Personal ML model on them.
@@ -136,6 +136,9 @@ omarchy-shell focusguard override auto
 omarchy-shell focusguard study "" 60
 omarchy-shell focusguard study brave-browser 90
 
+# Everything on or off (also: toggle)
+omarchy-shell focusguard power off
+
 # Focus session: start (with the saved lengths), stop, extend, dismiss
 omarchy-shell focusguard session start
 
@@ -154,6 +157,10 @@ focusguard clear --all       # Clear all activity history and reset AI model
 Pick a focus length and a break length in the popup and press **Start**. The countdown runs while you focus and pauses while you are on leisure or away, so 50 minutes means 50 minutes of focus. Then FocusGuard tells you to get up, times the break, and calls you back.
 
 Outside a session it speaks up in two cases: 30 minutes at the PC without focus, and 60 minutes at the PC without a pause. Change the times or switch either off in **Dashboard > Limits & Controls**.
+
+Each reminder has its own gentle sound. Volume, on/off, and a button to hear each one are in the same place, and Do Not Disturb keeps them quiet.
+
+Restarting the bar does not stop a session or reset a counter.
 
 Reminders wait while something is fullscreen or Do Not Disturb is on. The computer sleeping counts as time away.
 

@@ -37,6 +37,7 @@ WEB_DIR = PLUGIN_DIR / "web"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import focusguard_sound  # noqa: E402
 from focusguard_core import (  # noqa: E402
     DB_PATH,
     PRIVATE_WINDOW_TITLE,
@@ -391,6 +392,7 @@ COACH_MINUTE_RANGES: Dict[str, Tuple[int, int]] = {
     "breakMinutes": (1, 60),
     "nudgeMinutes": (5, 240),
     "standMinutes": (15, 240),
+    "soundVolume": (5, 100),
 }
 
 
@@ -403,7 +405,7 @@ def _validate_coach_config(coach: Any) -> Optional[str]:
         val = coach[key]
         if isinstance(val, bool) or not isinstance(val, int) or not (low <= val <= high):
             return f"Config 'coach.{key}' must be a whole number between {low} and {high}."
-    for key in ("nudgeEnabled", "standEnabled"):
+    for key in ("nudgeEnabled", "standEnabled", "soundEnabled"):
         if key in coach and not isinstance(coach[key], bool):
             return f"Config 'coach.{key}' must be a boolean."
     return None
@@ -711,6 +713,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(err[0], err[1])
                 return
 
+            if path == "/api/sound":
+                # Plays here rather than in the page, so it sounds like the real reminder.
+                name = str(body.get("name") or "") if isinstance(body, dict) else ""
+                volume = body.get("volume", 60) if isinstance(body, dict) else 60
+                if name not in focusguard_sound.SOUNDS or isinstance(volume, bool) or not isinstance(volume, (int, float)):
+                    raise ValueError("Unknown sound.")
+                self._send_json({"ok": focusguard_sound.play(name, volume)})
+                return
             if path == "/api/ml/teach":
                 self._handle_ml_teach(body)
                 return

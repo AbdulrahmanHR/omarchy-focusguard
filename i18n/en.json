@@ -52,5 +52,10 @@
   "session.skip": "Skip",
   "session.extend": "5 more min",
   "session.focusLength": "Focus %1",
-  "session.breakLength": "Break %1"
+  "session.breakLength": "Break %1",
+  "hero.off": "FocusGuard is off",
+  "hero.offMeta": "Nothing is tracked",
+  "bar.tooltip.off": "FocusGuard is off",
+  "power.turnOff": "Turn everything off",
+  "power.turnOn": "Turn FocusGuard on"
 }

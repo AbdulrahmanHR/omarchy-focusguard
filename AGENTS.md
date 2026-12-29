@@ -12,7 +12,8 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
 - `i18n/en.json` — Translation catalog consumed by `Commons.Translations` in `Panel.qml`.
 - `bin/focusguard_core.py` — Pure stdlib core: config loading/saving, private-window ingress redaction (`redact_title_if_private`), priority regex `Classifier`, `PlayBank`, `LimitEvaluator`, and SQLite WAL `ActivityStore` (`~/.local/share/focusguard/activity.db`) with AW JSON/CSV export.
 - `bin/focusguard_ml.py` — `PersonalClassifier`: every title word votes with the log of how lopsided its history is; `judge()` returns group, confidence, and the words behind it. Labels live in the `ml_examples` table. A browser class is never evidence.
-- `bin/focusguard_coach.py` — `Coach`: focus sessions, breaks, and reminders. Told what is going on through `observe()`, says when to wake through `next_wakeup()`, stores outcomes in `coach_sessions` / `coach_prompts` and the running session in `coach_state`.
+- `bin/focusguard_coach.py` — `Coach`: focus sessions, breaks, and reminders. Told what is going on through `observe()`, says when to wake through `next_wakeup()`, stores outcomes in `coach_sessions` / `coach_prompts` and every running timer in `coach_state`, so a restart loses nothing.
+- `bin/focusguard_sound.py`, `sounds/`, `tools/make_sounds.py` — Reminder sounds: the player, the WAV files, and the script that makes them. Change the script, not the files.
 - `bin/focusguard_seed.py` — built-in starter words. Only general vocabulary that fits one group; measure changes on titles you did not write the words for.
 - `bin/focusguard-daemon.py` — Long-lived headless tracker listening on Hyprland `socket2.sock` + `stdin` via `selectors.DefaultSelector()`, enforcing `minDwellSeconds` pass-over debounce, limits, notifications, and `hyprctl dispatch closewindow`.
 - `bin/focusguard-dashboard.py` — On-demand local HTTP server (`127.0.0.1:47621`) and `omarchy-launch-webapp` launcher with 45s idle auto-shutdown and Omarchy `colors.toml` theme parsing.
@@ -28,6 +29,7 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
   - `set_enforcement` (`mode: "enforce"|"remind"`)
   - `override` / `set_override` (`group: "work"|"play"|"neutral"|"auto"` — `"focus"` / `"productivity"` mean `"work"`, `"leisure"` means `"play"`; the UI says Focus and Leisure, the code keeps `work` / `play`)
   - `app_override` (`app`, `group`, `minutes`)
+  - `power` (`on: bool`, saved as `enabled`; off stops tracking, limits, reminders, and the Hyprland connection)
   - `session` (`action: "start"|"stop"|"skip"|"extend"|"dismiss"|"seen"`, with `:<session id>` to act only on that session, optional `focus` / `break` minutes, which are saved)
   - `snooze` (`ruleId`, `minutes`), `toggle_rule` (`ruleId`, optional `enabled`), `set_rule_mode` (`ruleId`, `mode`), `add_rule` (`rule` or `app`/`mode`/`dailyMinutes`), `delete_rule` (`ruleId`)
   - `export` (`format: "aw-json"|"csv"`, `range`, optional `out`), `reload`
@@ -39,14 +41,14 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
 
 ### Dashboard REST API (`bin/focusguard-dashboard.py`, `127.0.0.1` only)
 - **GET:** `/api/health`, `/api/theme`, `/api/overview`, `/api/insights`, `/api/coach`, `/api/config`, `/api/export` (plus strict static allowlist `/`, `/styles.css`, `/app.js`).
-- **POST** (Host-validated, 1 MiB body cap): `/api/heartbeat`, `/api/ml/teach`, `/api/ml/test`, `/api/ml/settings`, `/api/ml/reset`, `/api/data/clear`, `/api/config`. Requests with a foreign `Origin` are refused. `/api/config` takes `{"changes": {...}}` for settings and `{"edit": {...}}` for one rule, keyword, or category; anything that saves the config does so from a fresh copy inside `config_lock()`.
+- **POST** (Host-validated, 1 MiB body cap): `/api/heartbeat`, `/api/ml/teach`, `/api/ml/test`, `/api/ml/settings`, `/api/ml/reset`, `/api/data/clear`, `/api/sound`, `/api/config`. Requests with a foreign `Origin` are refused. `/api/config` takes `{"changes": {...}}` for settings and `{"edit": {...}}` for one rule, keyword, or category; anything that saves the config does so from a fresh copy inside `config_lock()`.
 
 ## Hard Invariants
 
 1. **Python 3 stdlib only:** Never add `pip` / third-party runtime dependencies in `bin/`.
 2. **Offline, zero-CDN `web/`:** No external fonts, scripts, stylesheets, or network calls. Never use `innerHTML` or `window.confirm` in `web/app.js`—construct DOM/SVG nodes via `createElement` / `createElementNS` and use inline 2-click confirmations.
 3. **Zero idle CPU / no polling:**
-   - `focusguard-daemon.py` must sleep in `selectors.DefaultSelector.select(timeout)` using dynamic next-wakeup deadlines (pending `minDwellSeconds` commit, limit warning/block, app override expiry, reconnect, or the 60s totals refresh while `work` / `play` time is counting or a session is on, and the next coach deadline), never fixed tick polling.
+   - `focusguard-daemon.py` must sleep in `selectors.DefaultSelector.select(timeout)` using dynamic next-wakeup deadlines (pending `minDwellSeconds` commit, limit warning/block, app override expiry, reconnect, or the 60s totals refresh while `work` / `play` time is counting or a session is on, the next coach deadline, and a store of what was counted every 60s, or 300s while away), never fixed tick polling.
    - `Panel.qml` must not introduce background `Timer` loops.
    - `focusguard-dashboard.py` runs only on demand and exits automatically after 45s without a `/api/heartbeat`.
 4. **QML safety & Omarchy conventions (`Panel.qml`):**
@@ -59,7 +61,7 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
 
 ## Versioning & Release Workflow
 
-- Follow [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`):
+- Follow [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`), and do not rush: fixes and small additions are a `PATCH`; save `MINOR` for a large new part. Collect changes made on the same day into one release.
   1. Update `"version"` in `manifest.json`.
   2. Document changes under `[X.Y.Z] - YYYY-MM-DD` in `CHANGELOG.md`.
   3. Create an annotated git tag (`git tag -a vX.Y.Z -m "Release vX.Y.Z"`) on the release commit.

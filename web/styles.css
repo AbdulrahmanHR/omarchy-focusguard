@@ -1117,6 +1117,36 @@ html, body {
   width: 76px;
 }
 
+.coach-sound,
+.coach-sounds {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.coach-sound {
+  justify-content: space-between;
+  gap: 12px 24px;
+}
+
+.coach-volume {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.coach-volume input {
+  accent-color: var(--accent);
+}
+
+#coach-volume-val {
+  min-width: 4ch;
+  color: var(--fg);
+}
+
 .coach-after .input:disabled {
   opacity: 0.5;
 }

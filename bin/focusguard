@@ -14,6 +14,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import focusguard_sound  # noqa: E402
+from focusguard_coach import clean_settings  # noqa: E402
 from focusguard_core import (  # noqa: E402
     CONFIG_PATH,
     EXPORTS_DIR,
@@ -175,6 +177,14 @@ def cmd_config_path(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sound(args: argparse.Namespace) -> int:
+    settings = clean_settings(ensure_config().get("coach"))
+    if focusguard_sound.play(args.name, settings["soundVolume"]):
+        return 0
+    print("No sound player found (pw-play or paplay).", file=sys.stderr)
+    return 1
+
+
 def cmd_dashboard(_args: argparse.Namespace) -> int:
     dashboard_script = SCRIPT_DIR / "focusguard-dashboard.py"
     if not dashboard_script.exists():
@@ -318,6 +328,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dash = sub.add_parser("dashboard", help="Launch the standalone FocusGuard web dashboard")
     p_dash.set_defaults(func=cmd_dashboard)
+
+    p_sound = sub.add_parser("sound", help="Play a reminder sound")
+    p_sound.add_argument("name", choices=list(focusguard_sound.SOUNDS))
+    p_sound.set_defaults(func=cmd_sound)
 
     p_ml = sub.add_parser("ml", help="Inspect or teach the personal ML classifier")
     ml_sub = p_ml.add_subparsers(dest="ml_command", required=True)

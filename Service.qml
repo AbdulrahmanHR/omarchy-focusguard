@@ -45,6 +45,8 @@ Item {
     playBankEnabled: true
   })
   property string enforcementMode: "enforce"
+  // The main switch. Off: nothing is tracked, limited, or reminded.
+  property bool switchedOn: true
   property var coach: ({ phase: "idle", leftSec: 0, totalSec: 0, paused: "", focusMinutes: 50, breakMinutes: 10 })
   property bool afk: false
   property var alert: ({
@@ -92,6 +94,10 @@ Item {
     var normalized = String(mode) === "remind" ? "remind" : "enforce"
     root.enforcementMode = normalized
     sendCommand({ cmd: "set_enforcement", mode: normalized })
+  }
+
+  function setPower(on) {
+    return sendCommand({ cmd: "power", on: on === true })
   }
 
   // action: start, stop (a break too), skip (a break only), extend, dismiss, or
@@ -227,6 +233,7 @@ Item {
     if (typeof msg.afk === "boolean") {
       root.afk = msg.afk
     }
+    if (typeof msg.enabled === "boolean") root.switchedOn = msg.enabled
     if (msg.coach && typeof msg.coach === "object") {
       root.coach = {
         phase: String(msg.coach.phase || "idle"),
@@ -354,6 +361,7 @@ Item {
         active: root.active,
         today: root.today,
         coach: root.coach,
+        switchedOn: root.switchedOn,
         alert: root.alert
       })
     }
@@ -373,6 +381,12 @@ Item {
       }
       root.setOverride(normalized)
       return normalized
+    }
+
+    function power(state: string): string {
+      if (["on", "off", "toggle"].indexOf(state) < 0) return "use: on, off, toggle"
+      var on = state === "toggle" ? !root.switchedOn : state === "on"
+      return root.setPower(on) ? (on ? "on" : "off") : "not-running"
     }
 
     function session(action: string): string {

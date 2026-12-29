@@ -444,6 +444,30 @@
                 </div>
               </div>
             </div>
+            <div class="subcard">
+              <h3 class="subcard-title">Sounds</h3>
+              <div class="coach-sound">
+                <label class="switch-label">
+                  <input type="checkbox" id="coach-sound-enabled">
+                  <span>Play a gentle sound with each reminder</span>
+                </label>
+                <label class="coach-volume">
+                  <span>Volume</span>
+                  <input type="range" id="coach-volume" min="5" max="100" step="5">
+                  <span id="coach-volume-val">60%</span>
+                </label>
+              </div>
+              <p class="field-hint">Each reminder has its own sound. Press one to hear it. Do Not Disturb keeps them quiet.</p>
+              <div class="coach-sounds" id="coach-sounds">
+                <button type="button" class="btn btn-secondary btn-sm" data-sound="break">Focus done</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-sound="resume">Break is over</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-sound="nudge">Do something useful</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-sound="stand">Get up</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-sound="drift">You drifted</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-sound="warn">Limit is close</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-sound="limit">Limit reached</button>
+              </div>
+            </div>
             <div class="form-footer">
               <button type="submit" class="btn btn-primary">Save sessions and reminders</button>
             </div>

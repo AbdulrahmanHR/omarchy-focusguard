@@ -39,13 +39,15 @@ Panel {
   // Material Design Nerd Font glyphs
   readonly property string iconGlyph: "󰓾"
   readonly property string breakGlyph: "󰅶"
-  readonly property string dashboardGlyph: "󰊓"
+  readonly property string dashboardGlyph: "󰄨"
 
   // Right-click on the bar icon flips this and saves it with the widget.
   readonly property bool minutesVisible: Boolean(setting("showMinutes", true))
 
   // Live service bindings
   readonly property bool daemonReady: fg ? Boolean(fg.daemonReady) : false
+  readonly property bool switchedOn: !fg || fg.switchedOn !== false
+  readonly property bool live: daemonReady && switchedOn
   readonly property bool isAfk: fg ? Boolean(fg.afk) : false
   readonly property string enforcementMode: fg && fg.enforcementMode ? String(fg.enforcementMode) : "enforce"
   readonly property var activeInfo: fg && fg.active
@@ -61,7 +63,7 @@ Panel {
   readonly property var coachInfo: fg && fg.coach
     ? fg.coach
     : ({ phase: "idle", leftSec: 0, totalSec: 0, paused: "", focusMinutes: 50, breakMinutes: 10 })
-  readonly property string phase: daemonReady ? String(coachInfo.phase || "idle") : "idle"
+  readonly property string phase: live ? String(coachInfo.phase || "idle") : "idle"
   readonly property int phaseLeftSec: Math.max(0, Number(coachInfo.leftSec || 0))
   // Lengths being picked; saved when the session starts.
   property int focusMinutes: 50
@@ -75,7 +77,7 @@ Panel {
   }
 
   readonly property string alertLevel: String(alertInfo.level || "none")
-  readonly property bool isAlerting: daemonReady && (alertLevel === "warn" || alertLevel === "blocked")
+  readonly property bool isAlerting: live && (alertLevel === "warn" || alertLevel === "blocked")
   readonly property color alertTint: alertLevel === "blocked" ? root.urgent : root.playTint
 
   readonly property int workSec: Math.max(0, Number(todayInfo.workSec || 0))
@@ -86,7 +88,7 @@ Panel {
 
   readonly property bool playBankEnabled: todayInfo.playBankEnabled !== false
   readonly property int playBankRemSec: Math.max(0, Number(todayInfo.playBankRemainingSec || 0))
-  readonly property bool playBankEmpty: daemonReady && playBankEnabled && playBankRemSec <= 0
+  readonly property bool playBankEmpty: live && playBankEnabled && playBankRemSec <= 0
 
   readonly property string activeAppName: String(activeInfo.app || "").trim()
   readonly property string activeWindowTitle: String(activeInfo.title || "").trim()
@@ -109,7 +111,7 @@ Panel {
     return ""
   }
 
-  readonly property bool hasActiveApp: daemonReady && !isAfk && activeAppName !== ""
+  readonly property bool hasActiveApp: live && !isAfk && activeAppName !== ""
 
   readonly property string modeBadgeText: enforcementMode === "remind"
     ? strings.t("panel.mode.remind")
@@ -119,6 +121,7 @@ Panel {
 
   readonly property string heroTitle: {
     if (!daemonReady) return strings.t("panel.title")
+    if (!switchedOn) return strings.t("hero.off")
     if (phase === "focus") return strings.t("hero.focusLeft").arg(countdown(phaseLeftSec))
     if (phase === "break") return strings.t("hero.breakLeft").arg(countdown(phaseLeftSec))
     if (playBankEmpty) return strings.t("hero.playEmpty")
@@ -128,6 +131,7 @@ Panel {
   }
   readonly property string heroMeta: {
     if (!daemonReady) return strings.t("panel.offline")
+    if (!switchedOn) return strings.t("hero.offMeta")
     if (phase === "break") return strings.t("hero.breakMeta")
     if (phase === "focus") {
       if (coachInfo.paused === "leisure") return strings.t("hero.pausedLeisure")
@@ -141,7 +145,7 @@ Panel {
   }
 
   readonly property string barLabel: {
-    if (!daemonReady) return ""
+    if (!live) return ""
     if (alertLevel === "blocked") return strings.t("bar.blocked")
     if (alertLevel === "warn") return Shared.formatDuration(alertInfo.remainingSec)
     if (phase !== "idle") return countdown(phaseLeftSec)
@@ -152,6 +156,7 @@ Panel {
 
   readonly property string barTooltip: {
     if (!daemonReady) return strings.t("bar.tooltip.offline")
+    if (!switchedOn) return strings.t("bar.tooltip.off")
     var workStr = Shared.formatDuration(workSec)
     var playStr = Shared.formatDuration(playSec)
     if (isAfk) {
@@ -235,6 +240,10 @@ Panel {
     return direction > 0 ? (Math.floor(minutes / 5) + 1) * 5 : (Math.ceil(minutes / 5) - 1) * 5
   }
 
+  function togglePower() {
+    if (root.fg) root.fg.setPower(!root.switchedOn)
+  }
+
   function toggleEnforcement() {
     if (root.fg) root.fg.setEnforcement(root.enforcementMode === "remind" ? "enforce" : "remind")
   }
@@ -247,9 +256,10 @@ Panel {
   property int groupCursor: 0
   readonly property var cursorTargets: {
     var targets = ["dashboard"]
+    if (daemonReady) targets.push("power")
     if (isAlerting) targets.push("snooze")
     if (hasActiveApp) targets.push("group")
-    if (daemonReady) {
+    if (live) {
       targets.push("session")
       if (phase === "idle") targets.push("focusLength", "breakLength")
       else if (phase === "break") targets.push("extend")
@@ -282,6 +292,7 @@ Panel {
   function activateCursor() {
     if (!cursorActive) return
     if (cursorTarget === "dashboard") launchDashboard()
+    else if (cursorTarget === "power") togglePower()
     else if (cursorTarget === "snooze") snooze()
     else if (cursorTarget === "group") chooseGroup(groupKeys[groupCursor])
     else if (cursorTarget === "session") toggleSession()
@@ -414,7 +425,7 @@ Panel {
     useActiveColor: true
     activeColor: root.urgent
     foreground: root.isAlerting ? root.urgent : root.foreground
-    dimmed: !root.daemonReady
+    dimmed: !root.live
     tooltipText: root.barTooltip
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) {
@@ -454,7 +465,7 @@ Panel {
           fontFamily: root.fontFamily
           title: root.heroTitle
           meta: root.heroMeta
-          iconOpacity: root.daemonReady ? 1.0 : 0.5
+          iconOpacity: root.live ? 1.0 : 0.5
           iconComponent: Component {
             Label {
               text: root.phase === "break" ? root.breakGlyph : root.iconGlyph
@@ -463,16 +474,39 @@ Panel {
             }
           }
           trailingControl: Component {
-            Button {
-              iconText: root.dashboardGlyph
-              text: strings.t("panel.dashboard")
-              fontFamily: root.fontFamily
-              fontSize: Style.font.bodySmall
-              foreground: root.foreground
-              bordered: true
-              hasCursor: root.cursorOn("dashboard")
-              onHovered: function(on) { if (on) root.pointAt("dashboard") }
-              onClicked: root.launchDashboard()
+            Row {
+              spacing: Style.space(4)
+
+              PanelActionButton {
+                anchors.verticalCenter: parent.verticalCenter
+                iconText: root.dashboardGlyph
+                tooltipText: strings.t("panel.dashboard")
+                size: Style.space(28)
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                hasCursor: root.cursorOn("dashboard")
+                onHovered: function(on) { if (on) root.pointAt("dashboard") }
+                onClicked: root.launchDashboard()
+              }
+
+              // Everything on or off
+              ToggleSwitch {
+                id: powerSwitch
+                visible: root.daemonReady
+                anchors.verticalCenter: parent.verticalCenter
+                checked: root.switchedOn
+                foreground: root.foreground
+                hasCursor: root.cursorOn("power")
+                onHovered: function(on) { if (on) root.pointAt("power") }
+                onToggled: root.togglePower()
+
+                PanelToolTip {
+                  visible: powerSwitch.containsMouse
+                  text: root.switchedOn ? strings.t("power.turnOff") : strings.t("power.turnOn")
+                  fontFamily: root.fontFamily
+                }
+              }
             }
           }
         }
@@ -519,7 +553,7 @@ Panel {
 
         // Focus and leisure time so far today
         Column {
-          visible: root.trackedFocusSec > 0
+          visible: root.switchedOn && root.trackedFocusSec > 0
           width: parent.width
           spacing: Style.space(6)
 
@@ -569,10 +603,11 @@ Panel {
           }
         }
 
-        PanelSeparator { width: parent.width; foreground: root.foreground }
+        PanelSeparator { visible: root.switchedOn; width: parent.width; foreground: root.foreground }
 
         // The window in front, and how its time counts
         Column {
+          visible: root.switchedOn
           width: parent.width
           spacing: Style.space(8)
 
@@ -658,14 +693,14 @@ Panel {
         }
 
         PanelSeparator {
-          visible: root.daemonReady
+          visible: root.live
           width: parent.width
           foreground: root.foreground
         }
 
         // Focus session: pick the lengths, then watch it run
         Column {
-          visible: root.daemonReady
+          visible: root.live
           width: parent.width
           spacing: Style.space(8)
 
@@ -766,18 +801,18 @@ Panel {
         }
 
         PanelSeparator {
-          visible: root.daemonReady
+          visible: root.live
           width: parent.width
           foreground: root.foreground
         }
 
         Column {
-          visible: root.daemonReady
+          visible: root.live
           width: parent.width
           spacing: Style.space(2)
 
           SwitchRow {
-            visible: root.daemonReady
+            visible: root.live
             target: "enforce"
             title: strings.t("limits.title")
             hint: root.enforcementMode === "remind" ? strings.t("limits.off") : strings.t("limits.on")

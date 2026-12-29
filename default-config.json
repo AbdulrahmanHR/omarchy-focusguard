@@ -1,5 +1,6 @@
 {
   "schemaVersion": 1,
+  "enabled": true,
   "afkTimeoutSeconds": 180,
   "minDwellSeconds": 3,
   "enforcementMode": "enforce",
@@ -19,7 +20,9 @@
     "nudgeEnabled": true,
     "nudgeMinutes": 30,
     "standEnabled": true,
-    "standMinutes": 60
+    "standMinutes": 60,
+    "soundEnabled": true,
+    "soundVolume": 60
   },
   "studyKeywords": [],
   "privacy": {
