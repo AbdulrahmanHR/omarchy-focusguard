@@ -94,21 +94,13 @@ Panel {
   readonly property string activeWindowTitle: String(activeInfo.title || "").trim()
   readonly property string activeGroup: String(activeInfo.group || "neutral").toLowerCase()
   readonly property string activeOverride: String(activeInfo.override || "auto").toLowerCase()
-  // How the front window was decided, in one line.
-  readonly property string decisionText: {
-    var source = String(activeInfo.source || "default")
-    if (source === "override" || source === "taught") return strings.t("why.you")
-    if (source === "session") return strings.t("why.session")
-    if (source === "keyword") return strings.t("why.keyword")
-    if (source === "privacy") return strings.t("why.private")
-    if (activeInfo.unsure === true) return strings.t("why.unsure")
-    if (source === "ml") {
-      var sure = Commons.I18n.formatNumber(Math.round(Number(activeInfo.confidence || 0) * 100))
-      var words = (activeInfo.because || []).join(", ")
-      return words !== "" ? strings.t("why.aiWords").arg(sure).arg(words) : strings.t("why.ai").arg(sure)
-    }
-    if (source === "rule") return strings.t("why.rule")
-    return ""
+  // Said only when there is something to say: a clear guess just lights its button.
+  readonly property string activity: String(activeInfo.activity || "")
+  readonly property bool unsure: activeInfo.unsure === true || activeInfo.activityUnsure === true
+  readonly property string statusNote: {
+    if (activeInfo.source === "privacy") return strings.t("note.private")
+    if (unsure) return strings.t("note.unsure")
+    return activeGroup === "neutral" ? strings.t("note.neutral") : ""
   }
 
   readonly property bool hasActiveApp: live && !isAfk && activeAppName !== ""
@@ -166,7 +158,7 @@ Panel {
         .arg(playStr)
     }
     var app = Shared.neutralizeMarkup(activeAppLabel || strings.t("panel.noActiveWindow"))
-    var cat = groupLabel(activeGroup)
+    var cat = activity !== "" ? strings.t("activity." + activity) : strings.t("note.neutral")
     return strings.t("bar.tooltip.active")
       .arg(modeBadgeText)
       .arg(app)
@@ -182,18 +174,6 @@ Panel {
 
   function friendlyAppName(appId) {
     return Shared.appLabel(appId, DesktopEntries.applications.values)
-  }
-
-  function groupTint(group) {
-    if (group === "work" || group === "productivity") return root.workTint
-    if (group === "play") return root.playTint
-    return root.dim
-  }
-
-  function groupLabel(group) {
-    if (group === "work" || group === "productivity") return strings.t("group.work")
-    if (group === "play") return strings.t("group.play")
-    return strings.t("group.neutral")
   }
 
   function toggleMinutes() {
@@ -214,8 +194,10 @@ Panel {
     if (root.fg) root.fg.snoozeRule(root.alertInfo.ruleId, 5)
   }
 
-  function chooseGroup(key) {
-    if (root.fg && root.hasActiveApp) root.fg.setOverride(key)
+  // Pressing your own choice again takes it back.
+  function chooseActivity(name) {
+    if (!root.fg || !root.hasActiveApp) return
+    root.fg.setOverride(root.activeInfo.chosen === true && !root.unsure && root.activity === name ? "auto" : name)
   }
 
   function toggleSession() {
@@ -249,16 +231,15 @@ Panel {
   }
 
   // One cursor shared by keyboard and mouse.
-  readonly property var groupKeys: ["work", "play", "auto"]
-  readonly property string chosenGroup: activeOverride === "productivity" ? "work" : activeOverride
+  readonly property var activities: ["working", "studying", "playing", "chilling"]
   property bool cursorActive: false
   property string cursorTarget: "dashboard"
-  property int groupCursor: 0
+  property int activityCursor: 0
   readonly property var cursorTargets: {
     var targets = ["dashboard"]
     if (daemonReady) targets.push("power")
     if (isAlerting) targets.push("snooze")
-    if (hasActiveApp) targets.push("group")
+    if (hasActiveApp) targets.push("activity")
     if (live) {
       targets.push("session")
       if (phase === "idle") targets.push("focusLength", "breakLength")
@@ -281,9 +262,9 @@ Panel {
     if (dy !== 0) {
       var next = cursorTargets.indexOf(cursorTarget) + dy
       cursorTarget = cursorTargets[Math.max(0, Math.min(cursorTargets.length - 1, next))]
-      if (cursorTarget === "group") groupCursor = Math.max(0, groupKeys.indexOf(chosenGroup))
-    } else if (cursorTarget === "group") {
-      groupCursor = Math.max(0, Math.min(groupKeys.length - 1, groupCursor + dx))
+      if (cursorTarget === "activity") activityCursor = Math.max(0, activities.indexOf(activity))
+    } else if (cursorTarget === "activity") {
+      activityCursor = Math.max(0, Math.min(activities.length - 1, activityCursor + dx))
     } else if (cursorTarget === "focusLength" || cursorTarget === "breakLength") {
       stepLength(cursorTarget, dx)
     }
@@ -294,7 +275,7 @@ Panel {
     if (cursorTarget === "dashboard") launchDashboard()
     else if (cursorTarget === "power") togglePower()
     else if (cursorTarget === "snooze") snooze()
-    else if (cursorTarget === "group") chooseGroup(groupKeys[groupCursor])
+    else if (cursorTarget === "activity") chooseActivity(activities[activityCursor])
     else if (cursorTarget === "session") toggleSession()
     else if (cursorTarget === "extend") extendSession()
     else if (cursorTarget === "enforce") toggleEnforcement()
@@ -551,7 +532,7 @@ Panel {
           }
         }
 
-        // Focus and leisure time so far today
+        // Focus and chill time so far today
         Column {
           visible: root.switchedOn && root.trackedFocusSec > 0
           width: parent.width
@@ -622,8 +603,8 @@ Panel {
               Label {
                 id: appLabel
                 anchors.left: parent.left
-                anchors.right: groupText.visible ? groupText.left : parent.right
-                anchors.rightMargin: groupText.visible ? Style.space(8) : 0
+                anchors.right: noteText.visible ? noteText.left : parent.right
+                anchors.rightMargin: noteText.visible ? Style.space(8) : 0
                 font.bold: true
                 color: root.hasActiveApp ? root.foreground : root.dim
                 text: root.isAfk
@@ -631,13 +612,13 @@ Panel {
                   : (root.activeAppLabel || strings.t("panel.noActiveWindow"))
               }
               Label {
-                id: groupText
-                visible: root.hasActiveApp
+                id: noteText
+                visible: root.hasActiveApp && root.statusNote !== ""
                 elide: Text.ElideNone
                 anchors.right: parent.right
                 anchors.baseline: appLabel.baseline
-                text: root.groupLabel(root.activeGroup)
-                color: root.groupTint(root.activeGroup)
+                text: root.statusNote
+                color: root.unsure ? root.playTint : root.dim
                 font.pixelSize: Style.font.bodySmall
               }
             }
@@ -653,42 +634,36 @@ Panel {
           }
 
           Row {
-            id: groupRow
+            id: activityRow
             visible: root.hasActiveApp
             width: parent.width
             spacing: Style.space(6)
 
             Repeater {
-              model: root.groupKeys
+              model: root.activities
 
               Button {
                 required property string modelData
                 required property int index
-                width: (groupRow.width - groupRow.spacing * 2) / 3
-                text: strings.t("override." + modelData)
+                width: (activityRow.width - activityRow.spacing * 3) / 4
+                horizontalPadding: Style.space(4)
+                text: strings.t("activity." + modelData)
                 fontFamily: root.fontFamily
                 fontSize: Style.font.bodySmall
                 foreground: root.foreground
                 bordered: true
-                selected: root.chosenGroup === modelData
-                hasCursor: root.cursorOn("group") && root.groupCursor === index
+                readonly property bool isNow: root.activity === modelData && !root.unsure
+                selected: isNow
+                tooltipText: isNow && root.activeInfo.chosen === true ? strings.t("activity.undo") : ""
+                hasCursor: root.cursorOn("activity") && root.activityCursor === index
                 onHovered: function(on) {
                   if (!on) return
-                  root.groupCursor = index
-                  root.pointAt("group")
+                  root.activityCursor = index
+                  root.pointAt("activity")
                 }
-                onClicked: root.chooseGroup(modelData)
+                onClicked: root.chooseActivity(modelData)
               }
             }
-          }
-
-          Label {
-            visible: root.hasActiveApp && root.decisionText !== ""
-            width: parent.width
-            maximumLineCount: 1
-            text: root.decisionText
-            color: root.activeInfo.unsure === true ? root.playTint : root.dim
-            font.pixelSize: Style.font.bodySmall
           }
         }
 

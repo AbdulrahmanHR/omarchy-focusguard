@@ -23,7 +23,9 @@ from focusguard_core import (  # noqa: E402
     Classifier,
     PlayBank,
     ensure_config,
+    ACTIVITIES,
     PRIVATE_WINDOW_TITLE,
+    normalize_activity,
     local_day_bounds,
     normalize_group,
     range_bounds,
@@ -31,12 +33,16 @@ from focusguard_core import (  # noqa: E402
 from focusguard_ml import PersonalClassifier  # noqa: E402
 
 
+# What the user can type for a group or activity.
+LABELS = [*ACTIVITIES, "focus", "chill", "neutral", "leisure", "productivity", "work", "play"]
+
+
 def _display_group(group: str) -> str:
     norm = normalize_group(group) or group
     if norm == "work":
         return "Focus"
     if norm == "play":
-        return "Leisure"
+        return "Chill"
     if norm == "neutral":
         return "Neutral"
     return str(group)
@@ -90,12 +96,13 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
     print(f"FocusGuard Stats ({args.range})")
     print(f"  Focus:        {_fmt_duration(summary['workSec'])}")
-    print(f"  Leisure:      {_fmt_duration(summary['playSec'])}")
+    print(f"  Chill:        {_fmt_duration(summary['playSec'])}")
+    print("  " + "  ".join(f"{name.capitalize()} {_fmt_duration(sec)}" for name, sec in summary["activities"].items()))
     print(f"  Neutral:      {_fmt_duration(summary['neutralSec'])}")
     print(f"  AFK:          {_fmt_duration(summary['afkSec'])}")
     if pb["enabled"]:
         print(
-            f"  Leisure Bank (today): {_fmt_duration(int(round(pb['remaining_sec'])))} left "
+            f"  Chill Bank (today): {_fmt_duration(int(round(pb['remaining_sec'])))} left "
             f"/ {_fmt_duration(int(round(pb['earned_sec'])))} earned"
         )
     if categories:
@@ -139,7 +146,7 @@ def cmd_rules_list(_args: argparse.Namespace) -> int:
         state = "ON " if rule.get("enabled") else "OFF"
         mode = rule.get("mode", "remind")
         mins = rule.get("dailyMinutes", 0)
-        pb = " +LeisureBank" if rule.get("usePlayBank") else ""
+        pb = " +ChillBank" if rule.get("usePlayBank") else ""
         sched = ""
         if rule.get("schedule"):
             sc = rule["schedule"]
@@ -154,7 +161,7 @@ def cmd_rules_list(_args: argparse.Namespace) -> int:
 def cmd_test_match(args: argparse.Namespace) -> int:
     cfg = ensure_config()
     clf = Classifier(cfg.get("categories", []), cfg.get("studyKeywords", []))
-    override = normalize_group(getattr(args, "override", None))
+    override = getattr(args, "override", None)
     with ActivityStore() as store:
         d = clf.decide(
             args.app, args.title, override, PersonalClassifier(store.conn), cfg.get("ml")
@@ -164,6 +171,8 @@ def cmd_test_match(args: argparse.Namespace) -> int:
     print(f"title:    {args.title}")
     print(f"category: {cat}")
     print(f"group:    {_display_group(grp)}")
+    if d["activity"]:
+        print(f"activity: {d['activity'].capitalize()}{' (unsure)' if d['activityUnsure'] else ''}")
     print(f"decided:  {d['source']}{' (unsure)' if d['unsure'] else ''}")
     if d["mlGroup"]:
         words = f", from: {', '.join(d['because'])}" if d["because"] else ""
@@ -179,7 +188,7 @@ def cmd_config_path(_args: argparse.Namespace) -> int:
 
 def cmd_sound(args: argparse.Namespace) -> int:
     settings = clean_settings(ensure_config().get("coach"))
-    if focusguard_sound.play(args.name, settings["soundVolume"]):
+    if focusguard_sound.play(args.name, settings["soundVolume"], args.profile or settings["soundProfile"]):
         return 0
     print("No sound player found (pw-play or paplay).", file=sys.stderr)
     return 1
@@ -217,18 +226,18 @@ def cmd_ml_stats(args: argparse.Namespace) -> int:
     if check["tested"]:
         print(f"  Self-check:     guesses {check['right']} of your {check['tested']} labels when each is hidden")
     cc = st["classCounts"]
-    print(f"  Classes:        Focus={cc['work']}  Leisure={cc['play']}  Neutral={cc['neutral']}")
+    print(f"  Classes:        Focus={cc['work']}  Chill={cc['play']}  Neutral={cc['neutral']}")
     if st["topTokens"]["work"]:
         toks = ", ".join(f"{t['token']} ({t['weight']})" for t in st["topTokens"]["work"][:8])
         print(f"  Top Focus:      {toks}")
     if st["topTokens"]["play"]:
         toks = ", ".join(f"{t['token']} ({t['weight']})" for t in st["topTokens"]["play"][:8])
-        print(f"  Top Leisure:    {toks}")
+        print(f"  Top Chill:      {toks}")
     return 0
 
 
 def cmd_ml_teach(args: argparse.Namespace) -> int:
-    norm_group = normalize_group(args.group)
+    norm_group = normalize_activity(args.group) or normalize_group(args.group)
     if norm_group is None:
         print(f"Invalid group: {args.group}", file=sys.stderr)
         return 1
@@ -251,7 +260,7 @@ def cmd_ml_teach(args: argparse.Namespace) -> int:
         clf = Classifier(cfg.get("categories", []), cfg.get("studyKeywords", []))
         decision = clf.decide(args.app, args.title, ml_model=model, ml_config=ml_cfg)
         kept = decision["category"] if decision["source"] == "taught" else None
-        updated = store.relabel_events(args.app, args.title, norm_group, kept)
+        updated = store.relabel_events(args.app, args.title, norm_group, kept, decision["activity"])
         day_start, _ = local_day_bounds(now_dt.timestamp())
         updated += store.rescore_uncertain(clf, model, ml_cfg, day_start)
         total = model.stats()["totalExamples"]
@@ -317,9 +326,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_match.add_argument("title", help="Window title")
     p_match.add_argument(
         "--override",
-        choices=["focus", "leisure", "neutral", "productivity", "work", "play"],
+        choices=LABELS,
         default=None,
-        help="Optional group override (focus, leisure or neutral)",
+        help="Optional group override (an activity, focus, chill or neutral)",
     )
     p_match.set_defaults(func=cmd_test_match)
 
@@ -331,6 +340,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sound = sub.add_parser("sound", help="Play a reminder sound")
     p_sound.add_argument("name", choices=list(focusguard_sound.SOUNDS))
+    p_sound.add_argument("--profile", help="Sound profile, such as gentle or airplane")
     p_sound.set_defaults(func=cmd_sound)
 
     p_ml = sub.add_parser("ml", help="Inspect or teach the personal ML classifier")
@@ -345,7 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ml_teach.add_argument("title", help="Window title")
     p_ml_teach.add_argument(
         "group",
-        choices=["focus", "leisure", "neutral", "productivity", "work", "play"],
+        choices=LABELS,
         help="Target group",
     )
     p_ml_teach.set_defaults(func=cmd_ml_teach)

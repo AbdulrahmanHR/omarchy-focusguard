@@ -1,9 +1,10 @@
-"""Personal focus/leisure model for FocusGuard.
+"""Personal focus/chill model for FocusGuard.
 
-Every word of a window title votes for focus, leisure, or neutral. A vote's
+Every word of a window title votes for focus, chill, or neutral. A vote's
 strength is the log of how lopsided that word's history is, so the result can
 be explained word by word. The model starts from small built-in word lists
 (focusguard_seed.py) and learns from the user's own labels, which count far more.
+Once the group is known, the same words decide between its two activities.
 Pure Python standard library: training is counting, so it takes milliseconds.
 """
 
@@ -16,8 +17,8 @@ import time
 import unicodedata
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from focusguard_core import normalize_group
-from focusguard_seed import NEUTRAL_TITLES, SEED_APPS, SEED_WORDS
+from focusguard_core import ACTIVITIES, add_activity_column, normalize_activity, normalize_group
+from focusguard_seed import NEUTRAL_TITLES, SEED_ACTIVITY_APPS, SEED_ACTIVITY_WORDS, SEED_APPS, SEED_WORDS
 
 CLASSES: Tuple[str, ...] = ("work", "play", "neutral")
 USER_WEIGHT = 4.0
@@ -122,9 +123,9 @@ def extract_features(
     return feats
 
 
-def _build_seed() -> Dict[str, Dict[str, float]]:
+def _build_seed(words_by_name: Dict[str, str]) -> Dict[str, Dict[str, float]]:
     counts: Dict[str, Dict[str, float]] = {}
-    for group, text in SEED_WORDS.items():
+    for group, text in words_by_name.items():
         for raw in set(text.split()):
             word = _norm_word(raw)
             counts.setdefault(word, {})[group] = 1.0
@@ -135,7 +136,9 @@ def _build_seed() -> Dict[str, Dict[str, float]]:
     return counts
 
 
-_SEED_COUNTS = _build_seed()
+_SEED_COUNTS = _build_seed(SEED_WORDS)
+_SEED_ACTIVITY_COUNTS = _build_seed(SEED_ACTIVITY_WORDS)
+_SEED_APP_ACTIVITY = {name: act for act, names in SEED_ACTIVITY_APPS.items() for name in names.split()}
 _SEED_APP_GROUP = {name: group for group, names in SEED_APPS.items() for name in names.split()}
 
 
@@ -169,11 +172,15 @@ class PersonalClassifier:
             CREATE INDEX IF NOT EXISTS idx_ml_examples_app_title ON ml_examples(app, title);
             """
         )
+        add_activity_column(self._conn, "ml_examples")
         self._conn.commit()
 
     def _reset_memory(self) -> None:
         self._user: Dict[str, Dict[str, float]] = {}
         self._taught: Dict[Tuple[str, str], str] = {}
+        # The same two tables again, one level down.
+        self._user_activity: Dict[str, Dict[str, float]] = {}
+        self._taught_activity: Dict[Tuple[str, str], str] = {}
         self._class_counts: Dict[str, int] = {c: 0 for c in CLASSES}
         self._loaded_state: Optional[Tuple[int, int]] = None
 
@@ -187,15 +194,24 @@ class PersonalClassifier:
         row = self._conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM ml_examples").fetchone()
         return int(row[0]), int(row[1])
 
-    def _add(self, app: str, title: str, label: str, sign: float = 1.0) -> None:
+    def _add(self, app: str, title: str, label: str, sign: float = 1.0, activity: bool = False) -> None:
         feats = extract_features(app, title)
         words = sum(1 for name, _ in feats if not name.startswith(("s:", "app:")) and "_" not in name)
         # A long title spreads its label over many words, most of them incidental.
         share = USER_WEIGHT / math.sqrt(max(1, words))
         for name, part in feats:
             weight = _APP_WEIGHT if name.startswith("app:") else share * part
-            slot = self._user.setdefault(name, {})
+            slot = (self._user_activity if activity else self._user).setdefault(name, {})
             slot[label] = max(0.0, slot.get(label, 0.0) + sign * weight)
+
+    def _learn_activity(self, app: str, title: str, activity: Optional[str]) -> None:
+        key = self._key(app, title)
+        earlier = self._taught_activity.pop(key, None)
+        if earlier is not None:
+            self._add(app, title, earlier, -1.0, activity=True)
+        if activity is not None:
+            self._taught_activity[key] = activity
+            self._add(app, title, activity, activity=True)
 
     def _learn(self, app: str, title: str, label: str) -> None:
         """Apply one label; a later label for the same window replaces the earlier one."""
@@ -221,14 +237,15 @@ class PersonalClassifier:
         weight: Optional[float] = None,
         ts: Optional[float] = None,
     ) -> bool:
-        """Store a label and learn from it."""
-        norm = normalize_group(label)
+        """Store a label (a group or an activity) and learn from it."""
+        norm, activity = normalize_group(label), normalize_activity(label)
         if norm is None:
             raise ValueError(f"Invalid ML label: {label!r}")
         app_s, title_s = (app or "").strip(), (title or "").strip()
         self.refresh()
         self._conn.execute(
-            "INSERT INTO ml_examples (ts, app, title, hour, dow, label, weight, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO ml_examples (ts, app, title, hour, dow, label, weight, source, activity)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 float(ts) if ts is not None else time.time(),
                 app_s,
@@ -238,10 +255,12 @@ class PersonalClassifier:
                 norm,
                 float(weight) if weight is not None else 3.0,
                 (source or "user").strip().lower(),
+                activity,
             ),
         )
         self._conn.commit()
         self._learn(app_s, title_s, norm)
+        self._learn_activity(app_s, title_s, activity)
         self._loaded_state = self._db_state()
         return True
 
@@ -263,10 +282,13 @@ class PersonalClassifier:
     def load_from_db(self) -> int:
         """Rebuild what was learned from the stored labels."""
         self._reset_memory()
-        for app, title, label in self._conn.execute("SELECT app, title, label FROM ml_examples ORDER BY id"):
+        for app, title, label, activity in self._conn.execute(
+            "SELECT app, title, label, activity FROM ml_examples ORDER BY id"
+        ):
             norm = normalize_group(label)
             if norm is not None:
                 self._learn(app, title, norm)
+                self._learn_activity(app, title, normalize_activity(activity))
         self._loaded_state = self._db_state()
         return len(self._taught)
 
@@ -348,6 +370,39 @@ class PersonalClassifier:
             "because": [name for _, name in reasons if not name.startswith("app:")][:3],
         }
 
+    def activity(
+        self, app: str, title: str, group: Optional[str], hint: Optional[str] = None, hint_strength: float = 0.0
+    ) -> Tuple[Optional[str], float]:
+        """Which activity of a group this is, and how sure that is (0.5 is a coin toss)."""
+        pair = [name for name, parent in ACTIVITIES.items() if parent == group]
+        if len(pair) != 2:
+            return None, 0.0
+        taught = self._taught_activity.get(self._key(app, title))
+        if taught in pair:
+            return taught, 1.0
+        # Positive leans to the first activity. A small lean settles a tie.
+        lean = 0.0
+        for name, part in extract_features(app, title):
+            user = self._user_activity.get(name, {})
+            counts = [user.get(a, 0.0) for a in pair]
+            if not any(counts):
+                seed = _SEED_ACTIVITY_COUNTS.get(name, {})
+                counts = [seed.get(a, 0.0) for a in pair]
+            if any(counts):
+                if "_" in name and not name.startswith("app:"):
+                    part *= 0.5
+                lean += part * math.log((counts[0] + self.alpha) / (counts[1] + self.alpha))
+        app_norm = (app or "").strip().lower()
+        if not _BROWSER_RE.match(app_norm) and not any(self._user_activity.get(f"app:{app_norm}", {}).values()):
+            known = [_SEED_APP_ACTIVITY.get(token) for token in re.split(r"[^a-z0-9]+", app_norm)]
+            lean += next((1.5 if a == pair[0] else -1.5 for a in known if a in pair), 0.0)
+        if hint in pair:
+            lean += hint_strength if hint == pair[0] else -hint_strength
+        first = 1.0 / (1.0 + math.exp(-max(-50.0, min(50.0, lean))))
+        if abs(lean) < 1e-9:
+            return ("working" if group == "work" else "chilling"), 0.5
+        return (pair[0], round(first, 4)) if lean > 0 else (pair[1], round(1.0 - first, 4))
+
     def predict(
         self,
         app: str,
@@ -405,6 +460,7 @@ class PersonalClassifier:
             "totalExamples": total_examples,
             "userExamples": total_examples,
             "classCounts": dict(self._class_counts),
+            "activityCounts": {a: list(self._taught_activity.values()).count(a) for a in ACTIVITIES},
             "topTokens": top,
             "knownWords": sum(1 for w in _SEED_COUNTS if not w.startswith("s:")),
         }

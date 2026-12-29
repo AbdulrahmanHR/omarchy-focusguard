@@ -14,7 +14,7 @@
     },
     limits: {
       title: "Limits & Controls",
-      subtitle: "Enforcement mode, focus sessions, Leisure Bank, study keywords, and limit rules",
+      subtitle: "Enforcement mode, focus sessions, Chill Bank, study keywords, and limit rules",
     },
     categories: {
       title: "Categories",
@@ -35,8 +35,17 @@
     insights: null,
     coach: null,
     config: null,
+    sounds: null,
     heartbeatTimer: null,
   };
+
+  // The two activities of each group, the first in the group's own color.
+  const ACTIVITIES = [
+    { id: "working", group: "work", label: "Working", color: "var(--green)" },
+    { id: "studying", group: "work", label: "Studying", color: "var(--green-2)" },
+    { id: "playing", group: "play", label: "Playing", color: "var(--red)" },
+    { id: "chilling", group: "play", label: "Chilling", color: "var(--red-2)" },
+  ];
 
   // ---------- DOM & SVG Helpers (Safe, zero innerHTML) ----------
   function el(tag, attrs, children) {
@@ -126,7 +135,7 @@
   function groupLabel(group) {
     const g = String(group || "neutral").toLowerCase();
     if (g === "work" || g === "productivity") return "Focus";
-    if (g === "play") return "Leisure";
+    if (g === "play") return "Chill";
     if (g === "afk") return "AFK";
     return "Neutral";
   }
@@ -144,6 +153,34 @@
     if (g === "work" || g === "productivity") return "pill pill-work";
     if (g === "play") return "pill pill-play";
     return "pill pill-neutral";
+  }
+
+  function activityInfo(activity) {
+    return ACTIVITIES.find((a) => a.id === activity) || null;
+  }
+
+  // What a window counts as: its activity if known, else its group.
+  function labelText(group, activity) {
+    const info = activityInfo(activity);
+    return info ? info.label : groupLabel(group);
+  }
+
+  function labelPill(group, activity) {
+    const info = activityInfo(activity);
+    const dot = info ? el("i", { className: "dot" }) : null;
+    if (dot) dot.style.background = info.color;
+    return el("span", { className: groupPillClass(group) }, [dot, labelText(group, activity)]);
+  }
+
+  // Fills a select with "Automatic" (the name and the model decide) and the activities of one group.
+  function fillActivitySelect(select, group, chosen) {
+    clearNode(select);
+    select.appendChild(el("option", { value: "", textContent: "Automatic" }));
+    for (const a of ACTIVITIES.filter((x) => x.group === group)) {
+      select.appendChild(el("option", { value: a.id, textContent: a.label }));
+    }
+    select.value = chosen || "";
+    if (select.selectedIndex < 0) select.value = "";
   }
 
   // ---------- Toast & Tooltip ----------
@@ -223,7 +260,7 @@
       const theme = await apiGet("/api/theme");
       const rootStyle = document.documentElement.style;
       const colors = ["accent", "green", "red", "yellow", "neutral"];
-      const keys = ["bg", "surface", "fg", "muted", "on-accent", "on-red", ...colors, ...colors.map((c) => c + "-text")];
+      const keys = ["bg", "surface", "fg", "muted", "on-accent", "on-red", "green-2", "red-2", ...colors, ...colors.map((c) => c + "-text")];
       for (const k of keys) {
         if (typeof theme[k] === "string" && theme[k].trim()) {
           rootStyle.setProperty("--" + k, theme[k].trim());
@@ -293,9 +330,14 @@
     renderCategoriesView();
   }
 
+  async function loadSounds() {
+    state.sounds = await apiGet("/api/sounds");
+    renderSounds();
+  }
+
   async function refreshAll() {
     try {
-      await Promise.all([loadOverview(), loadInsights(), loadCoach(), loadConfig()]);
+      await Promise.all([loadOverview(), loadInsights(), loadCoach(), loadConfig(), loadSounds()]);
     } catch (err) {
       showToast(err.message || "Failed to load dashboard data", "error");
     }
@@ -379,22 +421,73 @@
     $("kpi-play").textContent = fmtDuration(playSec);
     $("kpi-play-sub").textContent = "AFK: " + fmtDuration(afkSec);
     $("kpi-pct").textContent = prodPct + "%";
-    $("kpi-pct-sub").textContent = focusTotal > 0 ? fmtDuration(focusTotal) + " Focus + Leisure" : "No tracked focus yet";
+    $("kpi-pct-sub").textContent = focusTotal > 0 ? fmtDuration(focusTotal) + " Focus + Chill" : "No tracked focus yet";
 
     const pb = data.playBank || {};
     if (pb.enabled === false) {
       $("kpi-playbank").textContent = "Off";
-      $("kpi-playbank-sub").textContent = "Leisure Bank disabled";
+      $("kpi-playbank-sub").textContent = "Chill Bank disabled";
     } else {
       $("kpi-playbank").textContent = fmtDuration(pb.remainingSec || 0);
       $("kpi-playbank-sub").textContent = "Earned " + fmtDuration(pb.earnedSec || 0) + " today";
     }
 
     renderStreakKpi();
+    renderActivities(summary);
     renderTimeline(data.timeline || [], data.date);
     renderDailyTrend(data.daily || []);
     renderDonut(data.categories || []);
     renderTopList();
+  }
+
+  function renderActivities(summary) {
+    const container = $("activities-container");
+    clearNode(container);
+    const when = { today: "Today", week: "Last 7 days", month: "Last 30 days" }[state.range];
+    $("activities-desc").textContent = when + ": what your Focus and Chill time went to";
+
+    const seconds = summary.activities || {};
+    for (const group of ["work", "play"]) {
+      const parts = ACTIVITIES.filter((a) => a.group === group).map((a) => ({ ...a, sec: Number(seconds[a.id] || 0) }));
+      const total = parts.reduce((acc, a) => acc + a.sec, 0);
+      const pct = (sec) => (total > 0 ? Math.round((sec / total) * 100) : 0);
+
+      const bar = el("div", {
+        className: "activity-bar" + (total > 0 ? "" : " is-empty"),
+        role: "img",
+        "aria-label": groupLabel(group) + ": " + parts.map((a) => a.label + " " + fmtDuration(a.sec)).join(", "),
+      }, parts.filter((a) => a.sec > 0).map((a) => {
+        const seg = el("div", { className: "activity-seg" });
+        seg.style.flexGrow = String(a.sec);
+        seg.style.background = a.color;
+        seg.addEventListener("mouseenter", (evt) => {
+          showTooltip(evt, a.label, [fmtDuration(a.sec) + ", " + pct(a.sec) + "% of " + groupLabel(group)]);
+        });
+        seg.addEventListener("mousemove", moveTooltip);
+        seg.addEventListener("mouseleave", hideTooltip);
+        return seg;
+      }));
+
+      container.appendChild(el("div", { className: "activity-group" }, [
+        el("div", { className: "activity-head" }, [
+          el("span", { textContent: groupLabel(group) }),
+          el("span", { textContent: total > 0 ? fmtDuration(total) : "No time yet" }),
+        ]),
+        bar,
+        el("div", { className: "activity-row" }, parts.map((a) => {
+          const dot = el("i", { className: "dot" });
+          dot.style.background = a.color;
+          return el("div", { className: "activity-item" }, [
+            dot,
+            el("span", { className: "activity-name", textContent: a.label }),
+            el("span", { className: "activity-val" }, [
+              fmtDuration(a.sec),
+              total > 0 ? el("small", { textContent: pct(a.sec) + "%" }) : null,
+            ]),
+          ]);
+        })),
+      ]));
+    }
   }
 
   function renderTimeline(spans, dateStr) {
@@ -505,7 +598,8 @@
       rect.addEventListener("mouseenter", (evt) => {
         showTooltip(evt, appName, [
           titleText,
-          "Category: " + catText + " · " + groupLabel(grp),
+          "Category: " + catText,
+          "Counts as: " + groupLabel(grp) + (!sp.isAfk && activityInfo(sp.activity) ? " · " + labelText(grp, sp.activity) : ""),
           "Time: " + rangeText,
         ]);
       });
@@ -519,6 +613,13 @@
     container.appendChild(svg);
   }
 
+  // ", Working 1h 05m, Studying 20m" for a tooltip line, or nothing without data.
+  function activitySplit(seconds, group) {
+    return ACTIVITIES.filter((a) => a.group === group && Number((seconds || {})[a.id] || 0) > 0)
+      .map((a) => ", " + a.label + " " + fmtDuration(seconds[a.id]))
+      .join("");
+  }
+
   function renderDailyTrend(daily) {
     const container = $("trend-container");
     clearNode(container);
@@ -526,7 +627,7 @@
     const series = Array.isArray(daily) ? daily : [];
     const titleEl = $("trend-title");
     if (titleEl) {
-      titleEl.textContent = "Daily Trend (" + series.length + " Days · Focus vs Leisure)";
+      titleEl.textContent = "Daily Trend (" + series.length + " Days · Focus vs Chill)";
     }
 
     if (series.length === 0) {
@@ -625,8 +726,8 @@
       const pct = totalFocus > 0 ? Math.round((workSec / totalFocus) * 100) : 0;
       g.addEventListener("mouseenter", (evt) => {
         showTooltip(evt, dateText, [
-          "Focus: " + fmtDuration(workSec) + " (" + pct + "%)",
-          "Leisure: " + fmtDuration(playSec),
+          "Focus: " + fmtDuration(workSec) + " (" + pct + "%)" + activitySplit(d.activities, "work"),
+          "Chill: " + fmtDuration(playSec) + activitySplit(d.activities, "play"),
           "Neutral: " + fmtDuration(d.neutralSec || 0),
         ]);
       });
@@ -770,7 +871,7 @@
     const q = state.topSearch.trim().toLowerCase();
     const filtered = q
       ? raw.filter((item) => {
-          const hay = [item.app, item.title, item.category].filter(Boolean).join(" ").toLowerCase();
+          const hay = [item.app, item.title, item.category, groupLabel(item.group), labelText(item.group, item.activity)].filter(Boolean).join(" ").toLowerCase();
           return hay.includes(q);
         })
       : raw;
@@ -797,13 +898,14 @@
 
       const fill = el("div", { className: "bar-fill" });
       fill.style.width = pct + "%";
-      fill.style.background = groupColorVar(item.group);
+      const activity = activityInfo(item.activity);
+      fill.style.background = activity ? activity.color : groupColorVar(item.group);
 
       container.appendChild(
         el("div", { className: "ranked-item" }, [
           el("div", { className: "ranked-top" }, [
             el("span", { className: "ranked-name", textContent: primary, title: primary }),
-            el("span", { className: groupPillClass(item.group), textContent: groupLabel(item.group) }),
+            labelPill(item.group, item.activity),
             el("span", { className: "ranked-val", textContent: fmtDuration(sec) }),
           ]),
           el("div", { className: "ranked-meta", textContent: meta }),
@@ -828,7 +930,7 @@
   const COACH_KINDS = [
     { kind: "nudge", label: "Time to do something useful", hint: "A while without Focus" },
     { kind: "stand", label: "Get up", hint: "A long time without a pause" },
-    { kind: "drift", label: "You drifted", hint: "Leisure during a session" },
+    { kind: "drift", label: "You drifted", hint: "Chill during a session" },
     { kind: "break", label: "Take the break", hint: "Focus time reached" },
     { kind: "resume", label: "Break is over", hint: "Time to start again" },
   ];
@@ -901,7 +1003,7 @@
     container.appendChild(tile(
       "Focus time in sessions",
       fmtDuration(sessions.focusSec),
-      drift > 0 ? fmtDuration(drift) + " drifted to Leisure" : "No time lost to Leisure"
+      drift > 0 ? fmtDuration(drift) + " drifted to Chill" : "No time lost to Chill"
     ));
     container.appendChild(tile(
       "Breaks taken",
@@ -1128,7 +1230,7 @@
       cell.addEventListener("mouseenter", (evt) => {
         showTooltip(evt, String(hour).padStart(2, "0") + ":00 – " + String((hour + 1) % 24).padStart(2, "0") + ":00", [
           "Focus: " + fmtDuration(workSec) + " (" + (hasData ? pct + "%" : "no data") + ")",
-          "Leisure: " + fmtDuration(playSec),
+          "Chill: " + fmtDuration(playSec),
         ]);
       });
       cell.addEventListener("mousemove", moveTooltip);
@@ -1146,7 +1248,7 @@
     if (!triggers || triggers.length === 0) {
       container.appendChild(el("div", {
         className: "empty-state",
-        textContent: "No focus → leisure distraction triggers detected yet.",
+        textContent: "No focus → chill distraction triggers detected yet.",
       }));
       return;
     }
@@ -1178,6 +1280,10 @@
   function renderMlCard(ml) {
     const check = ml.selfCheck || {};
     $("ml-total-examples").textContent = String(Number(ml.totalExamples || 0));
+    const counts = ml.activityCounts || {};
+    $("ml-activity-counts").textContent = ACTIVITIES.filter((a) => counts[a.id] > 0)
+      .map((a) => a.label + " " + counts[a.id])
+      .join(" · ");
     $("ml-user-taught").textContent = String(Number(ml.knownWords || 0));
     $("ml-auto-learned").textContent = check.tested ? check.right + " of " + check.tested : "—";
     $("ml-auto-learned").title = "How many of your labels it guesses right when each one is hidden from it";
@@ -1192,7 +1298,7 @@
 
     const topTokens = ml.topTokens || {};
     renderWordChips($("ml-work-words"), topTokens.work || [], "chip-work", "No focus words learned yet.");
-    renderWordChips($("ml-play-words"), topTokens.play || [], "chip-play", "No leisure words learned yet.");
+    renderWordChips($("ml-play-words"), topTokens.play || [], "chip-play", "No chill words learned yet.");
   }
 
   function renderWordChips(container, tokens, extraClass, emptyText) {
@@ -1227,10 +1333,12 @@
     }
 
     for (const item of queue) {
+      // The percentage is how sure the model is of the group, not of the activity.
       const predText = item.predictedGroup
-        ? "AI guess: " + groupLabel(item.predictedGroup) + " (" + Math.round((item.confidence || 0) * 100) + "%)" +
+        ? "AI guess: " + (item.predictedActivityUnsure ? "maybe " : "") + labelText(item.predictedGroup, item.predictedActivity) +
+          " (" + (item.predictedActivity ? groupLabel(item.predictedGroup) + " " : "") + Math.round((item.confidence || 0) * 100) + "%)" +
           ((item.because || []).length ? " from " + item.because.join(", ") : "")
-        : "Current: " + groupLabel(item.group);
+        : "Current: " + labelText(item.group, item.activity);
 
       const teach = async (label, btn) => {
         btn.disabled = true;
@@ -1243,7 +1351,7 @@
           });
           const relab = Number(res.relabeled || 0);
           showToast(
-            "Taught as " + groupLabel(label) + (relab > 0 ? " · updated " + relab + " past entries" : ""),
+            "Taught as " + labelText(label, label) + (relab > 0 ? " · updated " + relab + " past entries" : ""),
             "success"
           );
           await Promise.all([loadInsights(), loadOverview()]);
@@ -1253,13 +1361,17 @@
         }
       };
 
-      const btnWork = el("button", { type: "button", className: "btn btn-sm btn-work", textContent: "Focus" });
-      const btnPlay = el("button", { type: "button", className: "btn btn-sm btn-play", textContent: "Leisure" });
-      const btnNeutral = el("button", { type: "button", className: "btn btn-sm btn-neutral", textContent: "Neutral" });
-
-      btnWork.addEventListener("click", () => teach("work", btnWork));
-      btnPlay.addEventListener("click", () => teach("play", btnPlay));
-      btnNeutral.addEventListener("click", () => teach("neutral", btnNeutral));
+      const guess = item.predictedActivity || item.predictedGroup;
+      const buttons = [...ACTIVITIES, { id: "neutral", group: "neutral", label: "Neutral" }].map((choice) => {
+        const guessed = choice.id === guess;
+        const btn = el("button", {
+          type: "button",
+          className: "btn btn-sm btn-" + choice.group + (guessed ? " btn-guess" : ""),
+          title: guessed ? "The model's guess. Press to confirm" : null,
+        }, [choice.label, guessed ? el("span", { className: "guess-tag", textContent: "AI guess" }) : null]);
+        btn.addEventListener("click", () => teach(choice.id, btn));
+        return btn;
+      });
 
       container.appendChild(
         el("div", { className: "queue-item" }, [
@@ -1270,7 +1382,7 @@
               textContent: (item.app || "Unknown") + " · " + fmtDuration(item.seconds || 0) + " · " + predText,
             }),
           ]),
-          el("div", { className: "queue-actions" }, [btnWork, btnPlay, btnNeutral]),
+          el("div", { className: "queue-actions" }, buttons),
         ])
       );
     }
@@ -1322,6 +1434,7 @@
     standMinutes: 60,
     soundEnabled: true,
     soundVolume: 60,
+    soundProfile: "gentle",
   };
 
   function coachSettings(cfg) {
@@ -1364,7 +1477,9 @@
     $("coach-volume").disabled = !coach.soundEnabled;
     $("coach-volume-val").textContent = coach.soundVolume + "%";
 
-    // Leisure Bank
+    renderSounds();
+
+    // Chill Bank
     const pb = cfg.playBank || {};
     $("pb-enabled").checked = pb.enabled !== false;
     $("pb-mode").value = pb.mode === "fixed" ? "fixed" : "ratio";
@@ -1378,6 +1493,43 @@
 
     // Limit Rules
     renderRulesList(cfg.limits || []);
+  }
+
+  // Drawn again when either the profiles or the settings arrive.
+  function renderSounds() {
+    if (!state.sounds || !state.config) return;
+    const profiles = state.sounds.profiles || [];
+    const saved = coachSettings(state.config).soundProfile;
+    const known = profiles.some((p) => p.id === saved);
+    const active = known ? saved : "gentle";
+
+    const cards = $("sound-profiles");
+    const hadFocus = cards.contains(document.activeElement);
+    clearNode(cards);
+    for (const p of profiles) {
+      cards.appendChild(el("button", {
+        type: "button",
+        className: "mode-card" + (p.id === active ? " active" : ""),
+        "aria-pressed": String(p.id === active),
+        dataset: { profile: p.id },
+      }, [
+        el("div", { className: "mode-card-title", textContent: p.name || p.id }),
+        el("div", { className: "mode-card-desc", textContent: p.description || (p.custom ? "Your own sounds" : "") }),
+      ]));
+    }
+    if (hadFocus) cards.querySelector(".active")?.focus();
+
+    const missing = $("sound-profile-missing");
+    missing.classList.toggle("hidden", known);
+    missing.textContent = "Your sound profile '" + saved + "' was not found, so the gentle sounds play.";
+
+    const events = state.sounds.events || {};
+    const hear = $("coach-sounds");
+    clearNode(hear);
+    for (const [id, label] of Object.entries(events)) {
+      hear.appendChild(el("button", { type: "button", className: "btn btn-secondary btn-sm", dataset: { sound: id }, textContent: label }));
+    }
+    $("sound-file-names").textContent = Object.keys(events).join(", ");
   }
 
   function renderKeywordsList(keywords) {
@@ -1407,6 +1559,15 @@
         ])
       );
     });
+  }
+
+  // A group rule may still hold an older name, so it is shown in today's words.
+  function rulePatternText(rule) {
+    const pattern = String(rule.pattern || "");
+    if (rule.matchType !== "group") return pattern;
+    const word = pattern.trim().replace(/^\^|\$$/g, "").toLowerCase();
+    const groups = { focus: "work", work: "work", productivity: "work", chill: "play", leisure: "play", play: "play", neutral: "neutral" };
+    return activityInfo(word) || groups[word] ? labelText(groups[word], word) : pattern;
   }
 
   function renderRulesList(limits) {
@@ -1509,7 +1670,7 @@
               ]),
               el("span", {
                 className: "rule-pattern",
-                textContent: (rule.matchType || "match") + ": " + (rule.pattern || ""),
+                textContent: (rule.matchType || "match") + ": " + rulePatternText(rule),
               }),
             ]),
             el("div", { className: "queue-actions" }, [saveBtn, delBtn]),
@@ -1524,7 +1685,7 @@
             el("label", { className: "field" }, [el("span", { textContent: "Daily Mins" }), minsInput]),
             el("label", { className: "field" }, [el("span", { textContent: "Sched Start" }), schedStart]),
             el("label", { className: "field" }, [el("span", { textContent: "Sched End" }), schedEnd]),
-            el("label", { className: "field checkbox-field" }, [usePbCheckbox, el("span", { textContent: "Use Leisure Bank" })]),
+            el("label", { className: "field checkbox-field" }, [usePbCheckbox, el("span", { textContent: "Use Chill Bank" })]),
           ]),
         ])
       );
@@ -1556,6 +1717,19 @@
         ? el("span", { className: "pill pill-neutral", textContent: "Ambiguous (ML)" })
         : null;
 
+      let activityField = null;
+      if (ACTIVITIES.some((a) => a.group === c.group)) {
+        const select = el("select", { className: "input" });
+        fillActivitySelect(select, c.group, c.activity);
+        select.addEventListener("change", () => {
+          saveListItem(
+            { list: "categories", op: "update", key: c.id || c.name || "", was: c, set: { activity: select.value || null } },
+            "Updated category: " + (c.name || "")
+          );
+        });
+        activityField = el("label", { className: "field cat-activity" }, [el("span", { textContent: "Activity" }), select]);
+      }
+
       container.appendChild(
         el("div", { className: "cat-row" }, [
           el("div", { className: "cat-row-top" }, [
@@ -1565,7 +1739,7 @@
               el("span", { className: groupPillClass(c.group), textContent: groupLabel(c.group) }),
               ambigBadge,
             ]),
-            delBtn,
+            el("div", { className: "cat-actions" }, [activityField, delBtn]),
           ]),
           el("div", { className: "cat-meta-grid" }, [
             el("div", { className: "field" }, [
@@ -1707,7 +1881,7 @@
         const res = await apiPost("/api/ml/test", { app, title });
         const box = $("ml-sandbox-result");
         clearNode(box);
-        box.appendChild(el("span", { className: groupPillClass(res.group), textContent: groupLabel(res.group) }));
+        box.appendChild(labelPill(res.group, res.activity));
         box.appendChild(el("strong", { textContent: res.category || "Uncategorized" }));
         box.appendChild(el("span", { className: "text-muted", textContent: "Source: " + (res.source || "rule") }));
         if (res.mlGroup) {
@@ -1716,6 +1890,10 @@
             className: "text-accent",
             textContent: "ML: " + groupLabel(res.mlGroup) + " (" + confPct + "%)",
           }));
+        }
+        if (res.activity && res.activityUnsure) {
+          const pair = ACTIVITIES.filter((a) => a.group === res.group).map((a) => a.label);
+          box.appendChild(el("span", { className: "text-muted", textContent: "Not sure if " + pair.join(" or ") }));
         }
         box.classList.remove("hidden");
       } catch (err) {
@@ -1777,7 +1955,7 @@
     });
 
     // Focus sessions and reminders form + toggles
-    const submitCoach = () => {
+    const submitCoach = (soundProfile) => {
       if (!state.config) return;
       const next = structuredClone(state.config);
       const saved = coachSettings(next);
@@ -1793,22 +1971,31 @@
         standMinutes: minutes("coach-stand", "standMinutes"),
         soundEnabled: $("coach-sound-enabled").checked,
         soundVolume: Number($("coach-volume").value),
+        soundProfile: soundProfile || saved.soundProfile,
       };
-      saveConfigAndReload(next, "Focus session settings saved");
+      saveConfigAndReload(next, soundProfile ? "Sound profile saved" : "Focus session settings saved");
     };
 
-    $("coach-nudge-enabled").addEventListener("change", submitCoach);
-    $("coach-stand-enabled").addEventListener("change", submitCoach);
-    $("coach-sound-enabled").addEventListener("change", submitCoach);
-    $("coach-volume").addEventListener("change", submitCoach);
+    $("coach-nudge-enabled").addEventListener("change", () => submitCoach());
+    $("coach-stand-enabled").addEventListener("change", () => submitCoach());
+    $("coach-sound-enabled").addEventListener("change", () => submitCoach());
+    $("coach-volume").addEventListener("change", () => submitCoach());
     $("coach-volume").addEventListener("input", (evt) => {
       $("coach-volume-val").textContent = evt.target.value + "%";
+    });
+    $("sound-profiles").addEventListener("click", (evt) => {
+      const card = evt.target.closest("[data-profile]");
+      if (card && card.dataset.profile !== coachSettings(state.config).soundProfile) submitCoach(card.dataset.profile);
     });
     $("coach-sounds").addEventListener("click", async (evt) => {
       const btn = evt.target.closest("[data-sound]");
       if (!btn) return;
       try {
-        const res = await apiPost("/api/sound", { name: btn.dataset.sound, volume: Number($("coach-volume").value) });
+        const res = await apiPost("/api/sound", {
+          name: btn.dataset.sound,
+          volume: Number($("coach-volume").value),
+          profile: $("sound-profiles").querySelector(".active")?.dataset.profile,
+        });
         if (!res.ok) showToast("No sound player found (pw-play or paplay)", "error");
       } catch (err) {
         showToast(err.message || "Could not play the sound", "error");
@@ -1819,7 +2006,7 @@
       submitCoach();
     });
 
-    // Leisure Bank form + toggle
+    // Chill Bank form + toggle
     const submitPlayBank = () => {
       if (!state.config) return;
       const next = structuredClone(state.config);
@@ -1831,7 +2018,7 @@
         dailyMaxPlayMinutes: Math.max(0, Number($("pb-max").value) || 0),
         fixedDailyPlayMinutes: Math.max(0, Number($("pb-fixed").value) || 0),
       };
-      saveConfigAndReload(next, "Leisure Bank settings saved");
+      saveConfigAndReload(next, "Chill Bank settings saved");
     };
 
     $("pb-enabled").addEventListener("change", submitPlayBank);
@@ -1844,9 +2031,10 @@
     $("btn-toggle-add-rule").addEventListener("click", () => {
       $("add-rule-form").classList.toggle("hidden");
     });
-    const patternHints = { category: "e.g. ^Leisure > Video$", app: "e.g. ^steam$", title: "e.g. youtube", group: "focus, leisure, or neutral" };
+    const patternHints = { category: "e.g. ^Chill > Video$", app: "e.g. ^steam$", title: "e.g. youtube", group: "e.g. playing" };
     const syncNewRuleForm = () => {
       $("new-rule-pattern").placeholder = patternHints[$("new-rule-match-type").value] || "";
+      $("new-rule-group-hint").classList.toggle("hidden", $("new-rule-match-type").value !== "group");
       $("new-rule-action-field").classList.toggle("hidden", $("new-rule-mode").value === "remind");
     };
     $("new-rule-match-type").addEventListener("change", syncNewRuleForm);
@@ -1889,6 +2077,13 @@
     });
 
     // Add Category toggle & submit
+    const syncNewCategoryForm = () => {
+      const group = $("new-cat-group").value;
+      fillActivitySelect($("new-cat-activity"), group, $("new-cat-activity").value);
+      $("new-cat-activity-field").classList.toggle("hidden", !ACTIVITIES.some((a) => a.group === group));
+    };
+    $("new-cat-group").addEventListener("change", syncNewCategoryForm);
+    syncNewCategoryForm();
     $("btn-toggle-add-cat").addEventListener("click", () => {
       $("add-cat-form").classList.toggle("hidden");
     });
@@ -1909,10 +2104,12 @@
         titleRegex: $("new-cat-title-regex").value.trim(),
         ambiguous: $("new-cat-ambiguous").checked,
       };
+      if ($("new-cat-activity").value) cat.activity = $("new-cat-activity").value;
 
       saveListItem({ list: "categories", op: "add", item: cat }, "Created category: " + name).then((saved) => {
         if (!saved) return;
         $("add-cat-form").reset();
+        syncNewCategoryForm();
         $("add-cat-form").classList.add("hidden");
       });
     });

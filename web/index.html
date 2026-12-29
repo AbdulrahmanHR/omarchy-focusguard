@@ -89,17 +89,17 @@
             <div class="kpi-sub" id="kpi-work-sub">Focused work &amp; study</div>
           </article>
           <article class="kpi-card">
-            <div class="kpi-label">Leisure</div>
+            <div class="kpi-label">Chill</div>
             <div class="kpi-value text-red" id="kpi-play">0m</div>
             <div class="kpi-sub" id="kpi-play-sub">Gaming, video &amp; social</div>
           </article>
           <article class="kpi-card">
             <div class="kpi-label">Focus %</div>
             <div class="kpi-value text-accent" id="kpi-pct">0%</div>
-            <div class="kpi-sub" id="kpi-pct-sub">Share of Focus + Leisure</div>
+            <div class="kpi-sub" id="kpi-pct-sub">Share of Focus + Chill</div>
           </article>
           <article class="kpi-card">
-            <div class="kpi-label">Leisure Bank</div>
+            <div class="kpi-label">Chill Bank</div>
             <div class="kpi-value text-yellow" id="kpi-playbank">0m</div>
             <div class="kpi-sub" id="kpi-playbank-sub">Remaining today</div>
           </article>
@@ -110,6 +110,17 @@
           </article>
         </div>
 
+        <!-- Activities: how Focus and Chill split -->
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Activities</h2>
+              <p class="card-desc" id="activities-desc">What your Focus and Chill time went to</p>
+            </div>
+          </div>
+          <div id="activities-container" class="activity-groups"></div>
+        </article>
+
         <!-- 24-Hour Swimlane Timeline -->
         <article class="card">
           <div class="card-header">
@@ -119,7 +130,7 @@
             </div>
             <div class="legend-inline">
               <span class="legend-item"><i class="dot dot-work"></i>Focus</span>
-              <span class="legend-item"><i class="dot dot-play"></i>Leisure</span>
+              <span class="legend-item"><i class="dot dot-play"></i>Chill</span>
               <span class="legend-item"><i class="dot dot-neutral"></i>Neutral</span>
               <span class="legend-item"><i class="dot dot-afk"></i>AFK</span>
             </div>
@@ -131,12 +142,12 @@
         <article class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title" id="trend-title">Daily Trend (Focus vs Leisure)</h2>
+              <h2 class="card-title" id="trend-title">Daily Trend (Focus vs Chill)</h2>
               <p class="card-desc" id="trend-desc">Hours per day across the selected range</p>
             </div>
             <div class="legend-inline">
               <span class="legend-item"><i class="dot dot-work"></i>Focus</span>
-              <span class="legend-item"><i class="dot dot-play"></i>Leisure</span>
+              <span class="legend-item"><i class="dot dot-play"></i>Chill</span>
             </div>
           </div>
           <div id="trend-container" class="chart-box trend-box"></div>
@@ -281,6 +292,7 @@
             <div class="mini-stat">
               <span class="mini-stat-label">Your Labels</span>
               <span class="mini-stat-val" id="ml-total-examples">0</span>
+              <span class="kpi-sub" id="ml-activity-counts"></span>
             </div>
             <div class="mini-stat">
               <span class="mini-stat-label">Built-in Words</span>
@@ -306,7 +318,7 @@
               <div id="ml-work-words" class="chip-list"></div>
             </div>
             <div class="subcard">
-              <h3 class="subcard-title text-red">Top Learned Leisure Words</h3>
+              <h3 class="subcard-title text-red">Top Learned Chill Words</h3>
               <div id="ml-play-words" class="chip-list"></div>
             </div>
           </div>
@@ -328,7 +340,7 @@
           <div class="card-header">
             <div>
               <h2 class="card-title">Review &amp; Teach Queue</h2>
-              <p class="card-desc">Uncertain or ambiguous titles — 1-click label to train your model and relabel history</p>
+              <p class="card-desc">Titles the model is not sure about. Press what you were doing: it learns, and past time is updated</p>
             </div>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-queue">Refresh Queue</button>
           </div>
@@ -352,7 +364,7 @@
             <div class="mode-cards">
               <button type="button" class="mode-card" id="mode-enforce-btn" data-mode="enforce">
                 <div class="mode-card-title">Enforce Blocks</div>
-                <div class="mode-card-desc">Actively enforce hard blocks and close windows when timer or Leisure Bank runs out.</div>
+                <div class="mode-card-desc">Actively enforce hard blocks and close windows when timer or Chill Bank runs out.</div>
               </button>
               <button type="button" class="mode-card" id="mode-remind-btn" data-mode="remind">
                 <div class="mode-card-title">Reminders Only</div>
@@ -416,7 +428,7 @@
                     <input type="number" id="coach-break" class="input" min="1" max="60" step="1" required>
                   </label>
                 </div>
-                <p class="field-hint">The focus timer pauses while you are on Leisure or away.</p>
+                <p class="field-hint">The focus timer pauses during Chill time or while you are away.</p>
               </div>
               <div class="subcard">
                 <h3 class="subcard-title">Reminders</h3>
@@ -449,7 +461,7 @@
               <div class="coach-sound">
                 <label class="switch-label">
                   <input type="checkbox" id="coach-sound-enabled">
-                  <span>Play a gentle sound with each reminder</span>
+                  <span>Play a sound with each reminder</span>
                 </label>
                 <label class="coach-volume">
                   <span>Volume</span>
@@ -457,16 +469,14 @@
                   <span id="coach-volume-val">60%</span>
                 </label>
               </div>
-              <p class="field-hint">Each reminder has its own sound. Press one to hear it. Do Not Disturb keeps them quiet.</p>
-              <div class="coach-sounds" id="coach-sounds">
-                <button type="button" class="btn btn-secondary btn-sm" data-sound="break">Focus done</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-sound="resume">Break is over</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-sound="nudge">Do something useful</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-sound="stand">Get up</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-sound="drift">You drifted</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-sound="warn">Limit is close</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-sound="limit">Limit reached</button>
-              </div>
+              <div id="sound-profiles" class="mode-cards sound-profiles" role="group" aria-label="Sound profile"></div>
+              <p id="sound-profile-missing" class="field-hint hidden"></p>
+              <p class="field-hint">Press a reminder to hear it. Do Not Disturb keeps them quiet.</p>
+              <div class="coach-sounds" id="coach-sounds"></div>
+              <details class="sound-own">
+                <summary>Add your own sounds</summary>
+                <p class="field-hint">Make a folder <code>~/.config/focusguard/sounds/&lt;name&gt;/</code> and put WAV, OGG, or FLAC files in it, named <code id="sound-file-names">break, resume, nudge, stand, drift, warn, limit</code>. A missing one uses the gentle sound. Then press Refresh.</p>
+              </details>
             </div>
             <div class="form-footer">
               <button type="submit" class="btn btn-primary">Save sessions and reminders</button>
@@ -474,16 +484,16 @@
           </form>
         </article>
 
-        <!-- Leisure Bank Controls -->
+        <!-- Chill Bank Controls -->
         <article class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">Leisure Bank Settings</h2>
-              <p class="card-desc">Earn Leisure minutes from Focus hours, or set a fixed daily allowance</p>
+              <h2 class="card-title">Chill Bank Settings</h2>
+              <p class="card-desc">Earn Chill minutes from Focus hours, or set a fixed daily allowance</p>
             </div>
             <label class="switch-label">
               <input type="checkbox" id="pb-enabled">
-              <span>Leisure Bank Enabled</span>
+              <span>Chill Bank Enabled</span>
             </label>
           </div>
           <form id="playbank-form" class="form-grid">
@@ -511,7 +521,7 @@
               <input type="number" id="pb-fixed" class="input" min="0" max="720" step="1">
             </label>
             <div class="field field-actions">
-              <button type="submit" class="btn btn-primary">Save Leisure Bank</button>
+              <button type="submit" class="btn btn-primary">Save Chill Bank</button>
             </div>
           </form>
         </article>
@@ -521,7 +531,7 @@
           <div class="card-header">
             <div>
               <h2 class="card-title">Limit Rules</h2>
-              <p class="card-desc">Configure per-app, category, or title reminders, timers, and scheduled blocks</p>
+              <p class="card-desc">Reminders, timers, and scheduled blocks for an app, category, title, group, or activity</p>
             </div>
             <button type="button" class="btn btn-primary btn-sm" id="btn-toggle-add-rule">+ Add Rule</button>
           </div>
@@ -539,12 +549,12 @@
                   <option value="category">Category Regex</option>
                   <option value="app">App Regex</option>
                   <option value="title">Title Regex</option>
-                  <option value="group">Group</option>
+                  <option value="group">Group or activity</option>
                 </select>
               </label>
               <label class="field">
                 <span>Pattern</span>
-                <input type="text" id="new-rule-pattern" class="input" placeholder="e.g. ^Leisure > Video$" required>
+                <input type="text" id="new-rule-pattern" class="input" placeholder="e.g. ^Chill > Video$" required>
               </label>
               <label class="field">
                 <span>Mode</span>
@@ -575,9 +585,10 @@
               </label>
               <label class="field checkbox-field">
                 <input type="checkbox" id="new-rule-playbank">
-                <span>Use Leisure Bank</span>
+                <span>Use Chill Bank</span>
               </label>
             </div>
+            <p id="new-rule-group-hint" class="field-hint hidden">Type a group: focus, chill, or neutral. Or type one activity: working, studying, playing, or chilling.</p>
             <div class="form-footer">
               <button type="button" class="btn btn-secondary btn-sm" id="btn-cancel-add-rule">Cancel</button>
               <button type="submit" class="btn btn-primary btn-sm">Create Rule</button>
@@ -596,7 +607,7 @@
           <div class="card-header">
             <div>
               <h2 class="card-title">Classification Categories</h2>
-              <p class="card-desc">Higher priority rules match first. Mark browser/mixed categories as ambiguous to let the ML classifier refine them.</p>
+              <p class="card-desc">Higher priority rules match first. Mark mixed categories as ambiguous so the model can refine them. Setting an activity is optional.</p>
             </div>
             <button type="button" class="btn btn-primary btn-sm" id="btn-toggle-add-cat">+ Add Category</button>
           </div>
@@ -612,9 +623,13 @@
                 <span>Group</span>
                 <select id="new-cat-group" class="input">
                   <option value="work">Focus</option>
-                  <option value="play">Leisure</option>
+                  <option value="play">Chill</option>
                   <option value="neutral">Neutral</option>
                 </select>
+              </label>
+              <label class="field" id="new-cat-activity-field">
+                <span>Activity (optional)</span>
+                <select id="new-cat-activity" class="input"></select>
               </label>
               <label class="field">
                 <span>Priority</span>

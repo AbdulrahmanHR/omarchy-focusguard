@@ -116,33 +116,33 @@ class TestConfigFile(TempDirCase):
 class TestGroupRules(TempDirCase):
     def test_group_rule_matches_current_and_old_names(self) -> None:
         cases = {
-            "leisure": "play", "Leisure": "play", "play": "play", "^leisure$": "play",
+            "chill": "play", "leisure": "play", "Leisure": "play", "play": "play", "^leisure$": "play",
             "focus": "work", "work": "work", "productivity": "work", "neutral": "neutral",
         }
         for pattern, group in cases.items():
             for actual in ("work", "play", "neutral"):
                 rule = {"matchType": "group", "pattern": pattern}
                 self.assertEqual(rule_matches(rule, "", "", "", actual), actual == group, (pattern, actual))
-        either = {"matchType": "group", "pattern": "leisure|neutral"}
+        either = {"matchType": "group", "pattern": "chill|neutral"}
         self.assertEqual([rule_matches(either, "", "", "", g) for g in ("work", "play", "neutral")], [False, True, True])
-        self.assertFalse(rule_matches({"matchType": "group", "pattern": "leisure"}, "", "", ""))
+        self.assertFalse(rule_matches({"matchType": "group", "pattern": "chill"}, "", "", ""))
 
     def test_group_rule_counts_usage_and_closes(self) -> None:
         now = _dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
         ts = now.timestamp()
-        rule = {"id": "g", "enabled": True, "matchType": "group", "pattern": "leisure", "mode": "timer",
+        rule = {"id": "g", "enabled": True, "matchType": "group", "pattern": "chill", "mode": "timer",
                 "dailyMinutes": 10, "action": "close"}
         with ActivityStore(self.dir / "a.db") as store:
-            # The same window counted as Leisure once and as Focus once.
-            store.record_span(ts - 3000, ts - 2100, "brave", "Video", "Leisure > Video", "play", False)
-            store.record_span(ts - 2100, ts - 1200, "brave", "Video", "Leisure > Video", "work", False)
-            store.record_span(ts - 1200, ts - 600, "brave", "Video", "Leisure > Video", "play", True)
+            # The same window counted as Chill once and as Focus once.
+            store.record_span(ts - 3000, ts - 2100, "brave", "Video", "Chill > Video", "play", False)
+            store.record_span(ts - 2100, ts - 1200, "brave", "Video", "Chill > Video", "work", False)
+            store.record_span(ts - 1200, ts - 600, "brave", "Video", "Chill > Video", "play", True)
             used = store.usage_for_rule_today(rule, ts)
             self.assertEqual(used, 900)
             app_rule = {"matchType": "app", "pattern": "brave"}
             self.assertEqual(store.usage_for_rule_today(app_rule, ts), 1800)
         for group, closes in (("play", True), ("work", False)):
-            out = LimitEvaluator.evaluate([rule], "brave", "Video", "Leisure > Video", group, now, used, None)
+            out = LimitEvaluator.evaluate([rule], "brave", "Video", "Chill > Video", group, now, used, None)
             self.assertEqual(out["should_close"], closes)
 
 
@@ -194,6 +194,10 @@ class TestTheme(TempDirCase):
                 for key in ("muted", "accent-text", "green-text", "red-text", "yellow-text", "neutral-text"):
                     for back in (theme["bg"], theme["surface"]):
                         self.assertGreaterEqual(dash._contrast(theme[key], back), 4.5, (key, back))
+                for key in ("green", "red"):
+                    second = theme[f"{key}-2"]
+                    self.assertGreaterEqual(dash._color_distance(theme[key], second), 15, key)
+                    self.assertGreaterEqual(dash._contrast(second, theme["surface"]), 3, key)
                 self.assertGreaterEqual(dash._contrast(theme["on-accent"], theme["accent"]), 4.5)
         self.assertEqual(parsed["green accent"]["neutral"], "#69a4d9")
         self.assertEqual(parsed["light"]["neutral"], "#1e66f5")
@@ -263,7 +267,7 @@ class TestServer(TempDirCase):
         self.assertEqual(self.edit(list="limits", op="add", item={"id": "social-timer", "name": "Twice"})[0], 400)
         group = {"id": "g", "name": "G", "matchType": "group", "pattern": "games"}
         self.assertEqual(self.edit(list="limits", op="add", item=group)[0], 400)
-        self.assertEqual(self.edit(list="limits", op="add", item={**group, "pattern": "Leisure"})[0], 200)
+        self.assertEqual(self.edit(list="limits", op="add", item={**group, "pattern": "Chill"})[0], 200)
         self.assertEqual(
             [r["id"] for r in self.config()["limits"]], ["gaming-timer", "gaming-study-block", "social-timer", "g"]
         )
@@ -285,6 +289,91 @@ class TestServer(TempDirCase):
         self.assertEqual(self.edit(list="categories", op="delete", key="Twin", was=second)[0], 200)
         self.assertEqual([c for c in self.config()["categories"] if c["name"] == "Twin"], [first])
         self.assertEqual(self.edit(list="categories", op="add", item={"name": "Bad", "group": "x"})[0], 400)
+
+    def test_group_rule_takes_an_activity(self) -> None:
+        rule = {"name": "Games", "matchType": "group"}
+        for i, pattern in enumerate(("playing", "Chilling", "studying|neutral")):
+            self.assertEqual(self.edit(list="limits", op="add", item={**rule, "id": f"g{i}", "pattern": pattern})[0], 200, pattern)
+        status, out = self.edit(list="limits", op="add", item={**rule, "id": "bad", "pattern": "gaming"})
+        self.assertEqual(status, 400)
+        self.assertIn("playing", out["error"])
+
+    def test_category_activity(self) -> None:
+        def saved(name):
+            return next(c for c in self.config()["categories"] if c["name"] == name)
+
+        item = {"name": "Mine", "group": "work", "appRegex": "a"}
+        for bad in ("playing", "gaming", 3):
+            self.assertEqual(self.edit(list="categories", op="add", item={**item, "activity": bad})[0], 400, bad)
+        self.assertEqual(self.edit(list="categories", op="add", item={**item, "group": "neutral", "activity": "working"})[0], 400)
+        self.assertEqual(self.edit(list="categories", op="add", item={**item, "group": "studying"})[0], 400)
+        self.assertEqual(self.edit(list="categories", op="add", item={**item, "activity": "Studying"})[0], 200)
+        self.assertEqual(saved("Mine")["activity"], "studying")
+
+        def update(**fields):
+            return self.edit(list="categories", op="update", key="Mine", set=fields)[0]
+
+        self.assertEqual(update(priority=7), 200)
+        self.assertEqual(saved("Mine"), {**item, "activity": "studying", "priority": 7}, "other edits keep the activity")
+        self.assertEqual(update(activity="chilling"), 400)
+        self.assertEqual(update(activity="working"), 200)
+        self.assertEqual(saved("Mine")["activity"], "working")
+        self.assertEqual(update(group="play"), 200)
+        self.assertNotIn("activity", saved("Mine"), "an activity does not follow into another group")
+        self.assertEqual(update(activity="playing"), 200)
+        self.assertEqual(update(activity=None), 200)
+        self.assertNotIn("activity", saved("Mine"))
+
+        whole = self.config()
+        whole["categories"][0]["activity"] = "chilling"
+        self.assertEqual(self.request("POST", "/api/config", whole)[0], 400)
+
+    def test_teach_takes_activities_and_groups(self) -> None:
+        now = _dt.datetime.now().timestamp()
+        start = max(core.local_day_bounds(now)[0], now - 600)
+        with ActivityStore(self.db_path) as store:
+            store.record_span(start, now, "brave", "Quiet evening zzz", "Uncategorized", "neutral", False)
+        cases = [("studying", "work", "studying"), ("Chilling", "play", "chilling"), ("neutral", "neutral", None), ("focus", "work", None)]
+        for label, group, activity in cases:
+            status, out = self.request("POST", "/api/ml/teach", {"app": "brave", "title": "Quiet evening zzz", "label": label})
+            self.assertEqual(status, 200, out)
+            self.assertGreaterEqual(out["relabeled"], 1)
+            _, seen = self.request("GET", "/api/overview?range=today")
+            self.assertEqual(seen["topTitles"][0]["group"], group)
+            if activity:
+                self.assertEqual({seen[k][0]["activity"] for k in ("topTitles", "topApps", "timeline")}, {activity})
+                self.assertEqual(out["ml"]["activityCounts"][activity], 1)
+                self.assertGreater(seen["summary"]["activities"][activity], 0)
+                self.assertEqual(seen["daily"][-1]["activities"], seen["summary"]["activities"])
+        self.assertEqual(self.request("POST", "/api/ml/teach", {"app": "brave", "title": "x", "label": "gaming"})[0], 400)
+
+    def test_sound_profiles(self) -> None:
+        sound = self.dash.focusguard_sound
+        listed = [
+            {"id": "gentle", "name": "Gentle", "description": "", "custom": False},
+            {"id": "mine", "name": "Mine", "description": "", "custom": True},
+        ]
+        with mock.patch.object(sound, "profiles", lambda: listed), mock.patch.object(sound, "play", return_value=True) as play:
+            _, out = self.request("GET", "/api/sounds")
+            self.assertEqual(out, {"profiles": listed, "events": sound.SOUNDS})
+
+            self.assertEqual(self.request("POST", "/api/sound", {"name": "break", "volume": 30, "profile": "mine"})[1], {"ok": True})
+            play.assert_called_once_with("break", 30, "mine")
+            for bad in ({"name": "x"}, {"name": ["break"]}, {"name": "break", "volume": "9"}, {"name": "break", "profile": 1}, []):
+                self.assertEqual(self.request("POST", "/api/sound", bad)[0], 400, bad)
+            self.assertEqual(play.call_count, 1)
+
+            def choose(**coach):
+                return self.request("POST", "/api/config", {"changes": {"coach": coach}})[0]
+
+            self.assertEqual(choose(soundProfile="mine"), 200)
+            self.assertEqual(self.config()["coach"]["soundProfile"], "mine")
+            for bad in ("gone", "../x", 5, None):
+                self.assertEqual(choose(soundProfile=bad), 400, bad)
+            listed.pop()  # Its folder was deleted: other settings still save, and the choice stays.
+            self.assertEqual(choose(soundVolume=40), 200)
+            coach = self.config()["coach"]
+            self.assertEqual((coach["soundProfile"], coach["soundVolume"]), ("mine", 40))
 
     def test_whole_lists_and_malformed_edits_are_refused(self) -> None:
         ensure_config(self.cfg_path, DEFAULTS)

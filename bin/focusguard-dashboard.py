@@ -39,6 +39,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import focusguard_sound  # noqa: E402
 from focusguard_core import (  # noqa: E402
+    ACTIVITIES,
     DB_PATH,
     PRIVATE_WINDOW_TITLE,
     ActivityStore,
@@ -50,6 +51,7 @@ from focusguard_core import (  # noqa: E402
     config_lock,
     ensure_config,
     local_day_bounds,
+    normalize_activity,
     normalize_group,
     range_bounds,
     rule_matches,
@@ -171,11 +173,23 @@ def _color_distance(a: str, b: str) -> float:
     return 100.0 * sum((x - y) ** 2 for x, y in zip(_oklab(a), _oklab(b))) ** 0.5
 
 
+def _second_shade(color: str, surface: str) -> str:
+    """A clearly different shade of a group's color, for the second of its two activities."""
+    shades = []
+    for pole in ("#000000", "#ffffff"):
+        steps = [_mix(pole, color, step / 20) for step in range(1, 20)]
+        shades += [c for c in steps if _color_distance(c, color) >= 18.0][:1]
+    if not shades:
+        return _readable(color, [surface])
+    # The darker one keeps more of the color, so it wins if it can be seen.
+    return next((c for c in shades if _contrast(c, surface) >= 3.0), max(shades, key=lambda c: _contrast(c, surface)))
+
+
 def _derived_theme(base: Dict[str, str], neutral_candidates: List[str]) -> Dict[str, str]:
-    """Add the neutral color and the text-safe version of each color."""
+    """Add the neutral color, the activity shades, and the text-safe version of each color."""
     bg, surface, fg = base["bg"], base["surface"], base["fg"]
 
-    # Neutral is drawn beside Focus and Leisure, so it may not look like either.
+    # Neutral is drawn beside Focus and Chill, so it may not look like either.
     def apart(color: str) -> float:
         return min(_color_distance(color, base["green"]), _color_distance(color, base["red"]))
 
@@ -192,6 +206,8 @@ def _derived_theme(base: Dict[str, str], neutral_candidates: List[str]) -> Dict[
         # is the badge, which can sit on the active nav item.
         tint = _mix(theme[name], selected if name == "yellow" else raised, 0.26)
         theme[f"{name}-text"] = _readable(theme[name], panels + [tint])
+    for name in ("green", "red"):
+        theme[f"{name}-2"] = _second_shade(theme[name], surface)
     for name in ("accent", "red"):
         theme[f"on-{name}"] = _readable(bg, [theme[name]])
     return theme
@@ -408,6 +424,8 @@ def _validate_coach_config(coach: Any) -> Optional[str]:
     for key in ("nudgeEnabled", "standEnabled", "soundEnabled"):
         if key in coach and not isinstance(coach[key], bool):
             return f"Config 'coach.{key}' must be a boolean."
+    if not isinstance(coach.get("soundProfile", ""), str):
+        return "Config 'coach.soundProfile' must be the name of a sound profile."
     return None
 
 
@@ -457,6 +475,23 @@ def _item_key(item: Any) -> str:
     return str(item)
 
 
+def _check_category_activity(category: Dict[str, Any]) -> None:
+    """A category may name one of the two activities of its own group."""
+    activity = category.get("activity")
+    if activity in (None, ""):
+        return
+    name = normalize_activity(activity)
+    if name is None:
+        raise ValueError(f"A category's activity must be one of: {', '.join(ACTIVITIES)}.")
+    group = normalize_group(category.get("group"))
+    if ACTIVITIES[name] != group:
+        fitting = " or ".join(a for a, parent in ACTIVITIES.items() if parent == group)
+        raise ValueError(
+            f"The activity '{name}' does not fit this category's group. "
+            + (f"Use {fitting}." if fitting else "A Neutral category has no activity.")
+        )
+
+
 def _check_list_item(list_name: str, item: Any) -> None:
     noun = CONFIG_LISTS[list_name]
     if list_name == "studyKeywords":
@@ -466,8 +501,9 @@ def _check_list_item(list_name: str, item: Any) -> None:
     if not isinstance(item, dict) or not _item_key(item):
         raise ValueError(f"A {noun} must be an object with a name.")
     if list_name == "categories":
-        if normalize_group(item.get("group")) is None:
-            raise ValueError("A category's group must be focus, leisure, or neutral.")
+        if normalize_group(item.get("group")) is None or normalize_activity(item.get("group")) is not None:
+            raise ValueError("A category's group must be focus, chill, or neutral.")
+        _check_category_activity(item)
         return
     for key, allowed in (("mode", VALID_RULE_MODES), ("action", VALID_ACTIONS), ("matchType", VALID_MATCH_TYPES)):
         if key in item and item[key] not in allowed:
@@ -478,9 +514,19 @@ def _check_list_item(list_name: str, item: Any) -> None:
     if not isinstance(item.get("schedule"), (dict, type(None))):
         raise ValueError("A rule's 'schedule' must be an object or null.")
     if item.get("matchType") == "group" and not any(
-        rule_matches(item, "", "", "", group) for group in ("work", "play", "neutral")
+        rule_matches(item, "", "", "", group, activity)
+        for activity, group in (*ACTIVITIES.items(), (None, "neutral"))
     ):
-        raise ValueError("A group rule needs focus, leisure, or neutral as its pattern.")
+        raise ValueError(
+            f"A group rule needs focus, chill, neutral, or an activity ({', '.join(ACTIVITIES)}) as its pattern."
+        )
+
+
+def _store_category_activity(category: Dict[str, Any]) -> None:
+    """Keep the activity's plain name, or no field at all when there is none."""
+    name = normalize_activity(category.pop("activity", None))
+    if name is not None:
+        category["activity"] = name
 
 
 def _apply_config_edit(config: Dict[str, Any], edit: Any) -> None:
@@ -505,6 +551,8 @@ def _apply_config_edit(config: Dict[str, Any], edit: Any) -> None:
             raise ValueError(f"The keyword '{item}' is already in the list.")
         if list_name == "limits" and any(_item_key(i) == _item_key(item) for i in items):
             raise ValueError(f"A rule with the id '{_item_key(item)}' already exists.")
+        if list_name == "categories":
+            _store_category_activity(item)
         items.append(item)
         return
 
@@ -529,8 +577,13 @@ def _apply_config_edit(config: Dict[str, Any], edit: Any) -> None:
     if "id" in changed:
         raise ValueError("An item's 'id' cannot be changed.")
     updated = {**items[found[0]], **changed}
+    if list_name == "categories" and "group" in changed and "activity" not in changed:
+        if ACTIVITIES.get(normalize_activity(updated.get("activity")) or "") != normalize_group(updated["group"]):
+            updated.pop("activity", None)  # It belonged to the old group.
     # Only what changed is checked, so an odd hand-written rule can still be switched off.
     _check_list_item(list_name, {"id": key, **changed} if list_name == "limits" else updated)
+    if list_name == "categories":
+        _store_category_activity(updated)
     items[found[0]] = updated
 
 
@@ -669,6 +722,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/config":
                 self._send_json(ensure_config())
                 return
+            if path == "/api/sounds":
+                self._send_json({"profiles": focusguard_sound.profiles(), "events": focusguard_sound.SOUNDS})
+                return
             if path == "/api/export":
                 self._handle_export(qs)
                 return
@@ -715,11 +771,16 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/sound":
                 # Plays here rather than in the page, so it sounds like the real reminder.
-                name = str(body.get("name") or "") if isinstance(body, dict) else ""
-                volume = body.get("volume", 60) if isinstance(body, dict) else 60
-                if name not in focusguard_sound.SOUNDS or isinstance(volume, bool) or not isinstance(volume, (int, float)):
+                if not isinstance(body, dict):
+                    raise ValueError("Body must be a JSON object.")
+                name, volume, profile = body.get("name"), body.get("volume", 60), body.get("profile", "gentle")
+                if not isinstance(name, str) or name not in focusguard_sound.SOUNDS:
                     raise ValueError("Unknown sound.")
-                self._send_json({"ok": focusguard_sound.play(name, volume)})
+                if isinstance(volume, bool) or not isinstance(volume, (int, float)):
+                    raise ValueError("'volume' must be a number.")
+                if not isinstance(profile, str):
+                    raise ValueError("'profile' must be the name of a sound profile.")
+                self._send_json({"ok": focusguard_sound.play(name, volume, profile)})
                 return
             if path == "/api/ml/teach":
                 self._handle_ml_teach(body)
@@ -847,9 +908,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if title == PRIVATE_WINDOW_TITLE:
             raise ValueError("Private windows are never learned from.")
 
-        norm_label = normalize_group(body.get("label"))
-        if norm_label is None:
-            raise ValueError("Invalid 'label'; expected work, play, or neutral.")
+        # An activity says more than its group, so it is kept as it is.
+        label = normalize_activity(body.get("label")) or normalize_group(body.get("label"))
+        if label is None:
+            raise ValueError(f"Invalid 'label'; expected {', '.join(ACTIVITIES)}, neutral, focus, or chill.")
 
         now_dt = _dt.datetime.now()
         hour = int(body.get("hour", now_dt.hour)) % 24
@@ -862,7 +924,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "Personal ML module is unavailable.")
                 return
 
-            ml.train_example(app, title, norm_label, hour, dow, source="user")
+            ml.train_example(app, title, label, hour, dow, source="user")
 
             relabeled = 0
             if relabel_history:
@@ -870,7 +932,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 clf = _make_classifier(cfg, ml)
                 decision = clf.decide(app, title, ml_model=ml, ml_config=cfg.get("ml"))
                 kept = decision["category"] if decision["source"] == "taught" else None
-                relabeled = store.relabel_events(app, title, norm_label, kept)
+                relabeled = store.relabel_events(app, title, label, kept, decision["activity"])
                 day_start, _ = local_day_bounds(now_dt.timestamp())
                 relabeled += store.rescore_uncertain(clf, ml, cfg.get("ml"), day_start)
             stats = ml.stats()
@@ -970,6 +1032,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 for key, value in changes.items():
                     if key in CONFIG_LISTS:
                         raise ValueError(f"'{key}' is edited one item at a time. Reload the Dashboard and try again.")
+                    # Only a new choice is checked: a saved profile may have lost its folder since.
+                    if key == "coach" and isinstance(value, dict) and "soundProfile" in value:
+                        if value["soundProfile"] not in [p["id"] for p in focusguard_sound.profiles()]:
+                            raise ValueError("This sound profile was not found. Press Refresh to see the ones you have.")
                     if isinstance(value, dict) and isinstance(config.get(key), dict):
                         config[key] = {**config[key], **value}
                     else:
@@ -977,6 +1043,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 if "edit" in body:
                     _apply_config_edit(config, body["edit"])
                 body = config
+            elif isinstance(body, dict) and isinstance(body.get("categories"), list):
+                for category in body["categories"]:
+                    if isinstance(category, dict):
+                        _check_category_activity(category)
             err_msg = _validate_config_payload(body)
             if err_msg is not None:
                 raise ValueError(err_msg)

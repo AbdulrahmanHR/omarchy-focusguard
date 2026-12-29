@@ -4,7 +4,7 @@ Pure Python 3 standard library implementation providing:
 - Configuration loading/saving with automatic default bootstrap
 - SQLite (WAL) activity span storage, merging, querying, and exports
 - Regex-based ActivityWatch-style window classifier
-- Leisure Bank calculation (ratio and fixed modes)
+- Chill Bank calculation (ratio and fixed modes)
 - Schedule evaluation (including overnight windows)
 - Limit evaluation with exact next-wakeup computation for zero-polling sleep
 """
@@ -38,10 +38,12 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "default-config.j
 VALID_GROUPS = ("work", "play", "neutral")
 from focusguard_coach import KINDS as COACH_KINDS, SCHEMA as COACH_SCHEMA  # noqa: E402
 
-GROUP_ALIASES = {"focus": "work", "productivity": "work", "leisure": "play"}
+# What the user can say they are doing, and the group each one counts toward.
+ACTIVITIES = {"working": "work", "studying": "work", "playing": "play", "chilling": "play"}
+GROUP_ALIASES = {"focus": "work", "productivity": "work", "chill": "play", "leisure": "play", **ACTIVITIES}
 
-# Category prefixes used before 1.3.0, and what they are called now.
-LEGACY_CATEGORY_PREFIXES = (("Productivity > ", "Focus > "), ("Play > ", "Leisure > "))
+# Category prefixes used before 1.6.0, and what they are called now.
+LEGACY_CATEGORY_PREFIXES = (("Productivity > ", "Focus > "), ("Play > ", "Chill > "), ("Leisure > ", "Chill > "))
 VALID_ENFORCEMENT_MODES = ("enforce", "remind")
 VALID_RULE_MODES = ("remind", "timer", "block")
 VALID_MATCH_TYPES = ("app", "title", "category", "group")
@@ -96,6 +98,12 @@ def normalize_group(group: Optional[str]) -> Optional[str]:
     return norm if norm in VALID_GROUPS else None
 
 
+def normalize_activity(name: Any) -> Optional[str]:
+    """Return a known activity name, or None (also for plain groups)."""
+    norm = str(name or "").strip().lower()
+    return norm if norm in ACTIVITIES else None
+
+
 def local_day_bounds(now_ts: Optional[float] = None) -> Tuple[float, float]:
     """Return (start_ts, end_ts) for the local calendar day containing now_ts."""
     dt = _dt.datetime.fromtimestamp(now_ts if now_ts is not None else _dt.datetime.now().timestamp())
@@ -125,7 +133,7 @@ def load_default_config(default_config_path: Optional[Path] = None) -> Dict[str,
 
 
 def rename_legacy_categories(config: Dict[str, Any]) -> bool:
-    """Rename pre-1.3.0 category names, and the rules that match them, in place."""
+    """Rename pre-1.6.0 category names, and the rules that match them, in place."""
     categories = config.get("categories")
     limits = config.get("limits")
     changed = False
@@ -360,14 +368,21 @@ def _compile_regex(pattern: Optional[str], flags: int = 0) -> Optional[re.Patter
 def group_names(group: Optional[str]) -> Tuple[str, ...]:
     """Every name a group goes by: the current one and the ones used before."""
     norm = normalize_group(group) or "neutral"
-    return (norm, *(alias for alias, name in GROUP_ALIASES.items() if name == norm))
+    return (norm, *(alias for alias, name in GROUP_ALIASES.items() if name == norm and alias not in ACTIVITIES))
 
 
-def rule_matches(rule: Dict[str, Any], app: str, title: str, category: str, group: Optional[str] = None) -> bool:
+def rule_matches(
+    rule: Dict[str, Any],
+    app: str,
+    title: str,
+    category: str,
+    group: Optional[str] = None,
+    activity: Optional[str] = None,
+) -> bool:
     """Return True if the given limit rule matches the window.
 
-    A "group" rule takes a name (focus, leisure, neutral, or the older work,
-    play, productivity) or a regex over those names.
+    A "group" rule takes a name (focus, chill, neutral, an activity such as
+    playing, or an older name) or a regex over those names.
     """
     pattern = rule.get("pattern") or ""
     if not pattern:
@@ -376,11 +391,16 @@ def rule_matches(rule: Dict[str, Any], app: str, title: str, category: str, grou
     if match_type == "group":
         if normalize_group(group) is None:
             return False
-        named = normalize_group(str(pattern).strip().removeprefix("^").removesuffix("$"))
+        plain = str(pattern).strip().removeprefix("^").removesuffix("$")
+        if normalize_activity(plain) is not None:
+            return normalize_activity(plain) == activity
+        named = normalize_group(plain)
         if named is not None:
             return named == normalize_group(group)
         regex = _compile_regex(pattern, re.IGNORECASE)
-        return regex is not None and any(regex.search(name) for name in group_names(group))
+        return regex is not None and any(
+            regex.search(name) for name in (*group_names(group), *((activity,) if activity else ()))
+        )
     if match_type == "app":
         target = app or ""
     elif match_type == "title":
@@ -409,14 +429,25 @@ def ai_category_for_group(group: str) -> str:
     if norm == "work":
         return "Focus > AI Learned"
     if norm == "play":
-        return "Leisure > AI Learned"
+        return "Chill > AI Learned"
     return "Neutral > AI Learned"
 
 
 _BROWSER_APP_RE = re.compile(
     r"(?i)(firefox|brave|chromium|chrome|zen|vivaldi|librewolf|edge|helium|epiphany|qutebrowser|waterfox|opera)"
 )
-_AMBIGUOUS_CATEGORIES = frozenset({"Leisure > Video", "Leisure > Social", "Uncategorized"})
+_AMBIGUOUS_CATEGORIES = frozenset({"Chill > Video", "Chill > Social", "Uncategorized"})
+
+
+# Words in a category's name that say which activity it is.
+_CATEGORY_ACTIVITY = (
+    ("studying", re.compile(r"(?i)stud|research|reading|notes|course|school")),
+    ("working", re.compile(r"(?i)cod|work|office|project|admin")),
+    ("playing", re.compile(r"(?i)gam|play")),
+    ("chilling", re.compile(r"(?i)video|social|music|sport|series|film")),
+)
+CATEGORY_ACTIVITY_STRENGTH = 2.0
+ACTIVITY_SURE = 0.65
 
 
 class Classifier:
@@ -437,12 +468,17 @@ class Classifier:
             key=lambda c: int(c.get("priority", 0)),
             reverse=True,
         )
+        self._category_activity: Dict[str, Optional[str]] = {}
         self._rules: List[
             Tuple[str, str, Optional[re.Pattern[str]], Optional[re.Pattern[str]], bool, bool]
         ] = []
         for cat in sorted_cats:
             name = str(cat.get("name") or "Uncategorized")
             group = normalize_group(cat.get("group")) or "neutral"
+            guess = next(
+                (a for a, words in _CATEGORY_ACTIVITY if ACTIVITIES[a] == group and words.search(name.split(">")[-1])), None
+            )
+            self._category_activity[name] = normalize_activity(cat.get("activity")) or guess
             app_re = _compile_regex(cat.get("appRegex"))
             title_re = _compile_regex(cat.get("titleRegex"))
             match_all = bool(cat.get("matchAll", False))
@@ -452,6 +488,45 @@ class Classifier:
             self._rules.append((name, group, app_re, title_re, match_all, ambiguous))
 
     def decide(
+        self,
+        app: str,
+        title: str,
+        override_group: Optional[str] = None,
+        ml_model: Any = None,
+        ml_config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Decide what a window counts as (see _decide_group) and which activity it is.
+
+        override_group may be a group or an activity. activityUnsure means the
+        group may be clear, but not which of its two activities this is.
+        """
+        out = self._decide_group(app, title, override_group, ml_model, ml_config)
+        group = out["group"]
+        out["activity"], out["activityUnsure"] = None, False
+        if group not in ("work", "play"):
+            return out
+        chosen = normalize_activity(override_group)
+        if chosen is not None:
+            out["activity"] = chosen
+            return out
+        if out["source"] == "keyword":
+            out["activity"] = "studying"
+            return out
+        hint = self._category_activity.get(out["category"])
+        if hint is not None and ACTIVITIES[hint] != group:
+            hint = None
+        if ml_model is None or (isinstance(ml_config, dict) and ml_config.get("enabled") is False):
+            out["activity"] = hint or ("working" if group == "work" else "chilling")
+            out["activityUnsure"] = hint is None
+            return out
+        # An app with one purpose (an editor, a game) outweighs any title.
+        firm = out["source"] == "rule" and not out["unsure"]
+        strength = CATEGORY_ACTIVITY_STRENGTH * (3.0 if firm else 1.0)
+        out["activity"], sure = ml_model.activity(app or "", title or "", group, hint, strength)
+        out["activityUnsure"] = sure < ACTIVITY_SURE
+        return out
+
+    def _decide_group(
         self,
         app: str,
         title: str,
@@ -585,7 +660,7 @@ class Classifier:
 
 
 class PlayBank:
-    """Computes daily Leisure Bank allowance in ratio or fixed mode."""
+    """Computes daily Chill Bank allowance in ratio or fixed mode."""
 
     @staticmethod
     def compute(work_sec: float, play_sec: float, config: Dict[str, Any]) -> Dict[str, Any]:
@@ -637,6 +712,7 @@ class LimitEvaluator:
         snoozed_until_map: Optional[Dict[str, float]] = None,
         warnings_minutes: Optional[Iterable[Union[int, float]]] = None,
         play_bank_enabled: bool = True,
+        activity: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Evaluate rules and return structured decision dict."""
         now_ts = now_dt.timestamp()
@@ -667,7 +743,7 @@ class LimitEvaluator:
         for rule in rules:
             if not rule.get("enabled", False):
                 continue
-            if not rule_matches(rule, app, title, category, group_name):
+            if not rule_matches(rule, app, title, category, group_name, activity):
                 continue
             if not is_in_schedule(rule.get("schedule"), now_dt):
                 continue
@@ -806,6 +882,17 @@ class LimitEvaluator:
         return best
 
 
+def add_activity_column(conn: sqlite3.Connection, table: str) -> None:
+    """Add the activity column to a table from before 1.6.0."""
+    if any(row[1] == "activity" for row in conn.execute(f"PRAGMA table_info({table})")):
+        return
+    try:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN activity TEXT")
+    except sqlite3.OperationalError as err:
+        if "duplicate column" not in str(err):  # another process was quicker
+            raise
+
+
 class ActivityStore:
     """SQLite (WAL) activity span store."""
 
@@ -841,7 +928,8 @@ class ActivityStore:
                 category TEXT NOT NULL,
                 group_name TEXT NOT NULL,
                 is_afk INTEGER NOT NULL DEFAULT 0,
-                override_group TEXT
+                override_group TEXT,
+                activity TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(start_ts, end_ts);
             CREATE INDEX IF NOT EXISTS idx_spans_end ON spans(end_ts);
@@ -849,13 +937,17 @@ class ActivityStore:
             """
             + COACH_SCHEMA
         )
-        if self._conn.execute("PRAGMA user_version;").fetchone()[0] < 1:
+        add_activity_column(self._conn, "spans")
+        version = self._conn.execute("PRAGMA user_version;").fetchone()[0]
+        if version < 3:
             for old, new in LEGACY_CATEGORY_PREFIXES:
                 self._conn.execute(
                     "UPDATE spans SET category = ? || substr(category, ?) WHERE substr(category, 1, ?) = ?",
                     (new, len(old) + 1, len(old), old),
                 )
-            self._conn.execute("PRAGMA user_version = 1;")
+            # 1 was the first rename, 2 the pass over history after 1.4.0; the
+            # daemon moves 3 to 4 once it has gone over history again.
+            self._conn.execute("PRAGMA user_version = 3;")
         self._conn.commit()
 
     @property
@@ -881,6 +973,7 @@ class ActivityStore:
         group_name: str,
         is_afk: bool,
         override_group: Optional[str] = None,
+        activity: Optional[str] = None,
     ) -> bool:
         """Record a span, ignoring <0.5s noise and merging adjacent identical spans within 2s gap."""
         if end_ts - start_ts < 0.5:
@@ -892,9 +985,12 @@ class ActivityStore:
         grp_s = normalize_group(group_name) or "neutral"
         afk_int = 1 if is_afk else 0
         ovr = normalize_group(override_group)
+        act = normalize_activity(activity)
+        if ACTIVITIES.get(act or "") != grp_s:
+            act = None
 
         last = self._conn.execute(
-            "SELECT id, start_ts, end_ts, app, title, category, group_name, is_afk, override_group "
+            "SELECT id, start_ts, end_ts, app, title, category, group_name, is_afk, override_group, activity "
             "FROM spans ORDER BY id DESC LIMIT 1"
         ).fetchone()
 
@@ -906,6 +1002,7 @@ class ActivityStore:
             and last["group_name"] == grp_s
             and last["is_afk"] == afk_int
             and last["override_group"] == ovr
+            and last["activity"] == act
             and 0.0 <= (start_ts - float(last["end_ts"])) <= 2.0
             and end_ts >= float(last["end_ts"])
         ):
@@ -915,35 +1012,37 @@ class ActivityStore:
             )
         else:
             self._conn.execute(
-                "INSERT INTO spans (start_ts, end_ts, app, title, category, group_name, is_afk, override_group) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (float(start_ts), float(end_ts), app_s, title_s, cat_s, grp_s, afk_int, ovr),
+                "INSERT INTO spans (start_ts, end_ts, app, title, category, group_name, is_afk, override_group, activity) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (float(start_ts), float(end_ts), app_s, title_s, cat_s, grp_s, afk_int, ovr, act),
             )
         self._conn.commit()
         return True
 
     def _fetch_clamped_spans(self, start_ts: float, end_ts: float) -> List[sqlite3.Row]:
         return self._conn.execute(
-            "SELECT start_ts, end_ts, app, title, category, group_name, is_afk, override_group "
+            "SELECT start_ts, end_ts, app, title, category, group_name, is_afk, override_group, activity "
             "FROM spans WHERE end_ts > ? AND start_ts < ? ORDER BY start_ts ASC",
             (float(start_ts), float(end_ts)),
         ).fetchall()
 
-    def query_summary(self, start_ts: float, end_ts: float) -> Dict[str, int]:
+    def query_summary(self, start_ts: float, end_ts: float) -> Dict[str, Any]:
         rows = self._conn.execute(
             """
             SELECT
                 is_afk,
                 group_name,
+                activity,
                 SUM(MAX(0.0, MIN(end_ts, ?) - MAX(start_ts, ?))) AS dur
             FROM spans
             WHERE end_ts > ? AND start_ts < ?
-            GROUP BY is_afk, group_name
+            GROUP BY is_afk, group_name, activity
             """,
             (float(end_ts), float(start_ts), float(start_ts), float(end_ts)),
         ).fetchall()
 
         totals = {"work": 0.0, "play": 0.0, "neutral": 0.0, "afk": 0.0}
+        activities = {name: 0.0 for name in ACTIVITIES}
         for row in rows:
             dur = float(row["dur"] or 0.0)
             if row["is_afk"]:
@@ -951,6 +1050,9 @@ class ActivityStore:
             else:
                 grp = row["group_name"] if row["group_name"] in VALID_GROUPS else "neutral"
                 totals[grp] += dur
+                if grp != "neutral":
+                    act = normalize_activity(row["activity"]) or ("working" if grp == "work" else "chilling")
+                    activities[act] += dur
 
         work_sec = int(round(totals["work"]))
         play_sec = int(round(totals["play"]))
@@ -962,6 +1064,7 @@ class ActivityStore:
             "neutralSec": neutral_sec,
             "afkSec": afk_sec,
             "activeSec": work_sec + play_sec + neutral_sec,
+            "activities": {name: int(round(sec)) for name, sec in activities.items()},
         }
 
     def query_categories(self, start_ts: float, end_ts: float) -> List[Dict[str, Any]]:
@@ -995,10 +1098,11 @@ class ActivityStore:
                 app,
                 category,
                 group_name,
+                activity,
                 SUM(MAX(0.0, MIN(end_ts, ?) - MAX(start_ts, ?))) AS dur
             FROM spans
             WHERE is_afk = 0 AND end_ts > ? AND start_ts < ?
-            GROUP BY app, category, group_name
+            GROUP BY app, category, group_name, activity
             ORDER BY dur DESC
             """,
             (float(end_ts), float(start_ts), float(start_ts), float(end_ts)),
@@ -1015,6 +1119,7 @@ class ActivityStore:
                     "app": app,
                     "category": row["category"],
                     "group": row["group_name"],
+                    "activity": row["activity"],
                     "seconds": dur,
                     "_top_dur": dur,
                 }
@@ -1023,6 +1128,7 @@ class ActivityStore:
                 if dur > by_app[app]["_top_dur"]:
                     by_app[app]["category"] = row["category"]
                     by_app[app]["group"] = row["group_name"]
+                    by_app[app]["activity"] = row["activity"]
                     by_app[app]["_top_dur"] = dur
 
         ordered = sorted(by_app.values(), key=lambda x: x["seconds"], reverse=True)[:limit]
@@ -1031,6 +1137,7 @@ class ActivityStore:
                 "app": item["app"],
                 "category": item["category"],
                 "group": item["group"],
+                "activity": item["activity"],
                 "seconds": int(round(item["seconds"])),
             }
             for item in ordered
@@ -1044,10 +1151,11 @@ class ActivityStore:
                 title,
                 category,
                 group_name,
+                activity,
                 SUM(MAX(0.0, MIN(end_ts, ?) - MAX(start_ts, ?))) AS dur
             FROM spans
             WHERE is_afk = 0 AND end_ts > ? AND start_ts < ?
-            GROUP BY app, title, category, group_name
+            GROUP BY app, title, category, group_name, activity
             ORDER BY dur DESC
             LIMIT ?
             """,
@@ -1059,6 +1167,7 @@ class ActivityStore:
                 "title": row["title"],
                 "category": row["category"],
                 "group": row["group_name"],
+                "activity": row["activity"],
                 "seconds": int(round(float(row["dur"] or 0.0))),
             }
             for row in rows
@@ -1114,7 +1223,7 @@ class ActivityStore:
         """
         rows = self._conn.execute(
             """
-            SELECT start_ts, end_ts, app, title, category, group_name, is_afk
+            SELECT start_ts, end_ts, app, title, category, group_name, is_afk, activity
             FROM spans
             WHERE end_ts > ? AND start_ts < ?
             ORDER BY start_ts ASC
@@ -1137,6 +1246,7 @@ class ActivityStore:
                     "title": row["title"],
                     "category": row["category"],
                     "group": row["group_name"],
+                    "activity": row["activity"],
                     "isAfk": bool(row["is_afk"]),
                 }
             )
@@ -1165,7 +1275,7 @@ class ActivityStore:
             prev["merged"] += 1
             if span["duration"] > longest:
                 longest = span["duration"]
-                prev.update({key: span[key] for key in ("app", "title", "category")})
+                prev.update({key: span[key] for key in ("app", "title", "category", "activity")})
         return out
 
     def query_daily_series(
@@ -1194,6 +1304,7 @@ class ActivityStore:
                     "playSec": summary["playSec"],
                     "neutralSec": summary["neutralSec"],
                     "afkSec": summary["afkSec"],
+                    "activities": summary["activities"],
                 }
             )
         return series
@@ -1337,7 +1448,7 @@ class ActivityStore:
         review_start = (_dt.datetime.fromtimestamp(today_start) - _dt.timedelta(days=6)).timestamp()
         title_rows = self._conn.execute(
             """
-            SELECT app, title, category, group_name,
+            SELECT app, title, category, group_name, activity,
                 SUM(MAX(0.0, MIN(end_ts, ?) - MAX(start_ts, ?))) AS dur
             FROM spans
             WHERE is_afk = 0 AND override_group IS NULL AND end_ts > ? AND start_ts < ? AND title != '' AND title != ?
@@ -1354,12 +1465,17 @@ class ActivityStore:
             if dur <= 0.0:
                 continue
             pred_group: Optional[str] = None
-            pred_conf, because = 0.0, []
+            pred_conf, because, pred_activity, pred_unsure = 0.0, [], None, False
             if classifier is not None and ml_model is not None:
                 d = classifier.decide(app_s, title_s, ml_model=ml_model, ml_config=ml_config)
                 if d["source"] not in ("ml", "default") and not d["unsure"]:
                     continue
                 pred_group, pred_conf, because = d["mlGroup"], float(d["confidence"]), d["because"]
+                if pred_group == d["group"]:
+                    pred_activity, pred_unsure = d["activity"], d["activityUnsure"]
+                elif pred_group in ("work", "play"):
+                    pred_activity, sure = ml_model.activity(app_s, title_s, pred_group)
+                    pred_unsure = sure < ACTIVITY_SURE
             elif ml_model is not None and ml_model.has_user_label(app_s, title_s):
                 continue
             elif str(r["category"] or "") not in _AMBIGUOUS_CATEGORIES and not _BROWSER_APP_RE.search(app_s):
@@ -1373,7 +1489,10 @@ class ActivityStore:
                         "category": str(r["category"] or ""),
                         "group": r["group_name"],
                         "seconds": int(round(dur)),
+                        "activity": r["activity"],
                         "predictedGroup": pred_group,
+                        "predictedActivity": pred_activity,
+                        "predictedActivityUnsure": pred_unsure,
                         "confidence": pred_conf,
                         "because": because,
                     },
@@ -1455,7 +1574,7 @@ class ActivityStore:
         """
         rows = self._conn.execute(
             """
-            SELECT DISTINCT app, title, category, group_name FROM spans
+            SELECT DISTINCT app, title, category, group_name, activity FROM spans
             WHERE is_afk = 0 AND override_group IS NULL AND end_ts > ? AND title != ? AND category NOT LIKE '% Session'
             """
             + (" AND app = ? AND title = ?" if window else ""),
@@ -1464,20 +1583,39 @@ class ActivityStore:
         changed = 0
         for row in rows:
             d = classifier.decide(row["app"], row["title"], ml_model=ml_model, ml_config=ml_config)
-            if (d["category"], d["group"]) == (row["category"], row["group_name"]):
+            if (d["category"], d["group"], d["activity"]) == (row["category"], row["group_name"], row["activity"]):
                 continue
             changed += self._conn.execute(
                 """
-                UPDATE spans SET category = ?, group_name = ?
-                WHERE app = ? AND title = ? AND category = ? AND group_name = ?
+                UPDATE spans SET category = ?, group_name = ?, activity = ?
+                WHERE app = ? AND title = ? AND category = ? AND group_name = ? AND activity IS ?
                   AND is_afk = 0 AND override_group IS NULL AND end_ts > ?
                 """,
-                (d["category"], d["group"], row["app"], row["title"], row["category"], row["group_name"], float(since_ts)),
+                (
+                    d["category"], d["group"], d["activity"],
+                    row["app"], row["title"], row["category"], row["group_name"], row["activity"], float(since_ts),
+                ),
             ).rowcount
         self._conn.commit()
         return changed
 
-    def relabel_events(self, app: str, title: str, new_group: str, category: Optional[str] = None) -> int:
+    def fill_activities(self, classifier: "Classifier", ml_model: Any, ml_config: Optional[Dict[str, Any]]) -> None:
+        """Give an activity to spans from before 1.6.0 whose group is settled."""
+        rows = self._conn.execute(
+            "SELECT DISTINCT app, title, group_name FROM spans "
+            "WHERE activity IS NULL AND is_afk = 0 AND group_name IN ('work', 'play')"
+        ).fetchall()
+        for row in rows:
+            d = classifier.decide(row["app"], row["title"], row["group_name"], ml_model, ml_config)
+            self._conn.execute(
+                "UPDATE spans SET activity = ? "
+                "WHERE app = ? AND title = ? AND group_name = ? AND activity IS NULL AND is_afk = 0",
+                (d["activity"], row["app"], row["title"], row["group_name"]),
+            )
+        self._conn.commit()
+
+    def relabel_events(self, app: str, title: str, new_group: str, category: Optional[str] = None,
+                       activity: Optional[str] = None) -> int:
         """Move past spans of one window to a group.
 
         With category (from Classifier.decide) the label is the model's to keep,
@@ -1486,13 +1624,16 @@ class ActivityStore:
         norm = normalize_group(new_group)
         if norm is None:
             raise ValueError(f"Invalid group for relabel_events: {new_group!r}")
+        chosen = normalize_activity(new_group) or normalize_activity(activity)
+        if ACTIVITIES.get(chosen or "") != norm:
+            chosen = None
         cur = self._conn.execute(
             """
             UPDATE spans
-            SET group_name = ?, override_group = ?, category = ?
+            SET group_name = ?, override_group = ?, category = ?, activity = ?
             WHERE app = ? AND title = ? AND is_afk = 0
             """,
-            (norm, None if category else norm, category or ai_category_for_group(norm), app or "", title or ""),
+            (norm, None if category else norm, category or ai_category_for_group(norm), chosen, app or "", title or ""),
         )
         self._conn.commit()
         return int(cur.rowcount)
@@ -1524,17 +1665,18 @@ class ActivityStore:
                 title,
                 category,
                 group_name,
+                activity,
                 SUM(MAX(0.0, MIN(end_ts, ?) - MAX(start_ts, ?))) AS dur
             FROM spans
             WHERE is_afk = 0 AND end_ts > ? AND start_ts < ?
-            GROUP BY app, title, category, group_name
+            GROUP BY app, title, category, group_name, activity
             """,
             (float(now_ts), float(day_start), float(day_start), float(now_ts)),
         ).fetchall()
 
         total = 0.0
         for row in rows:
-            if rule_matches(rule, row["app"], row["title"], row["category"], row["group_name"]):
+            if rule_matches(rule, row["app"], row["title"], row["category"], row["group_name"], row["activity"]):
                 total += float(row["dur"] or 0.0)
         return total
 
@@ -1621,6 +1763,7 @@ class ActivityStore:
                     "title",
                     "category",
                     "group",
+                    "activity",
                     "is_afk",
                     "override_group",
                 ]
@@ -1640,6 +1783,7 @@ class ActivityStore:
                         row["title"],
                         row["category"],
                         row["group_name"],
+                        row["activity"] or "",
                         bool(row["is_afk"]),
                         row["override_group"] or "",
                     ]

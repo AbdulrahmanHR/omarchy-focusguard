@@ -109,11 +109,16 @@ Item {
     return sendCommand(msg)
   }
 
+  // A group or activity name the daemon knows, or "auto".
+  function overrideName(name) {
+    var known = ["working", "studying", "playing", "chilling", "focus", "chill", "neutral",
+      "work", "play", "productivity", "leisure"]
+    var wanted = String(name || "").toLowerCase()
+    return known.indexOf(wanted) < 0 ? "auto" : wanted
+  }
+
   function setOverride(group) {
-    var g = String(group || "auto").toLowerCase()
-    if (g === "productivity" || g === "focus") g = "work"
-    if (g === "leisure") g = "play"
-    if (g !== "work" && g !== "play" && g !== "neutral" && g !== "auto") g = "auto"
+    var g = overrideName(group)
     sendCommand({ cmd: "override", group: g })
   }
 
@@ -213,7 +218,10 @@ Item {
         confidence: Number(msg.active.confidence || 0),
         guess: String(msg.active.guess || ""),
         because: Array.isArray(msg.active.because) ? msg.active.because.slice(0, 3).map(String) : [],
-        unsure: msg.active.unsure === true
+        unsure: msg.active.unsure === true,
+        activity: String(msg.active.activity || ""),
+        activityUnsure: msg.active.activityUnsure === true,
+        chosen: msg.active.chosen === true
       }
     }
     if (msg.today && typeof msg.today === "object") {
@@ -373,14 +381,9 @@ Item {
     }
 
     function override(g: string): string {
-      var normalized = String(g || "auto").toLowerCase()
-      if (normalized === "productivity" || normalized === "focus") normalized = "work"
-      if (normalized === "leisure") normalized = "play"
-      if (normalized !== "work" && normalized !== "play" && normalized !== "neutral" && normalized !== "auto") {
-        normalized = "auto"
-      }
-      root.setOverride(normalized)
-      return normalized
+      var name = root.overrideName(g)
+      root.setOverride(name)
+      return name
     }
 
     function power(state: string): string {
@@ -399,7 +402,7 @@ Item {
       var targetApp = String(app || "").trim() || String(root.active.app || "").trim()
       var mins = minutes > 0 ? minutes : 60
       if (!targetApp) return "no-active-app"
-      root.setAppOverride(targetApp, "productivity", mins)
+      root.setAppOverride(targetApp, "studying", mins)
       return targetApp + ":" + mins + "m"
     }
 

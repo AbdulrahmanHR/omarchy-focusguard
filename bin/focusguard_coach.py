@@ -20,6 +20,7 @@ DEFAULTS: Dict[str, Any] = {
     "standMinutes": 60,
     "soundEnabled": True,
     "soundVolume": 60,
+    "soundProfile": "gentle",
 }
 LIMITS = {"focusMinutes": (5, 240), "breakMinutes": (1, 60), "nudgeMinutes": (5, 240), "standMinutes": (15, 240), "soundVolume": (5, 100)}
 KINDS = ("nudge", "stand", "drift", "break", "resume")
@@ -68,6 +69,8 @@ def clean_settings(raw: Any) -> Dict[str, Any]:
             value = raw.get(key, default)
             if isinstance(default, bool):
                 out[key] = value if isinstance(value, bool) else default
+            elif isinstance(default, str):
+                out[key] = value if isinstance(value, str) and 0 < len(value) <= 64 else default
             elif isinstance(value, (int, float)) and not isinstance(value, bool):
                 low, high = LIMITS[key]
                 out[key] = int(max(low, min(high, value)))

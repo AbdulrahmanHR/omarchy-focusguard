@@ -41,6 +41,8 @@ from focusguard_core import (  # noqa: E402
     config_lock,
     ensure_config,
     local_day_bounds,
+    ACTIVITY_SURE,
+    normalize_activity,
     normalize_group,
     range_bounds,
     opens_private_window,
@@ -53,7 +55,7 @@ import focusguard_sound  # noqa: E402
 from focusguard_ml import PersonalClassifier, shows_pages  # noqa: E402
 
 
-# How often the totals are re-sent while focus or leisure time is running.
+# How often the totals are re-sent while focus or chill time is running.
 STATUS_REFRESH_SECONDS = 60.0
 AWAY_STORE_SECONDS = 300.0
 
@@ -128,7 +130,7 @@ REMINDERS: Dict[str, Tuple[str, str, Tuple[Tuple[str, str], ...]]] = {
     "nudge": ("{m} minutes without focus", "How about one useful thing? A small step counts.",
               (("OK", "seen"), ("Start a session", "start"))),
     "stand": ("Time to get up", "You have been at the PC for {m} minutes. Stretch and look away for a bit.", ()),
-    "drift": ("This looks like leisure", "Your focus session is paused until you go back to it.",
+    "drift": ("This looks like chilling", "Your focus session is paused until you go back to it.",
               (("OK", "seen"), ("End session", "stop"))),
     "break": ("Focus done. Take a {m} minute break", "Get up and move. The timer is running.",
               (("OK", "seen"), ("5 more minutes", "extend"), ("Skip break", "skip"))),
@@ -167,7 +169,7 @@ def _play_sound(name: str, settings: Any) -> bool:
     settings = clean_settings(settings)
     if not settings["soundEnabled"] or _cannot_show((_DND,)):
         return False
-    return focusguard_sound.play(name, settings["soundVolume"])
+    return focusguard_sound.play(name, settings["soundVolume"], settings["soundProfile"])
 
 
 def _send_reminder(kind: str, minutes: int, session: Optional[int] = None) -> None:
@@ -258,6 +260,7 @@ class FocusGuardDaemon:
         self.active_category = "Uncategorized"
         self.active_group = "neutral"
         self.active_override: Optional[str] = None
+        self.active_activity: Optional[str] = None
         self.overrides_by_key: Dict[str, str] = {}
         self.app_overrides: Dict[str, Tuple[str, float]] = {}
         self.last_status_ts = 0.0
@@ -307,7 +310,7 @@ class FocusGuardDaemon:
         if group == "work":
             return "Focus > Study Session"
         if group == "play":
-            return "Leisure > Manual Session"
+            return "Chill > Manual Session"
         return "Neutral > Manual Session"
 
     def _prune_app_overrides(self, now_ts: Optional[float] = None) -> list[str]:
@@ -359,7 +362,7 @@ class FocusGuardDaemon:
         return self.classifier.decide(
             self.active_app,
             self.active_title,
-            override_group=self.active_override,
+            override_group=self.overrides_by_key.get(self._window_key()),
             ml_model=self.ml_model,
             ml_config=self.config.get("ml"),
         )
@@ -372,17 +375,26 @@ class FocusGuardDaemon:
         decision = self._decide_active()
         chosen_since = self.ml_model.window_key(self.active_app, self.active_title) in self.session_choices
         if self.active_override is None and app_ovr is not None and not (decision["source"] == "taught" and chosen_since):
-            self.active_group = app_ovr[0]
-            self.active_category = self._app_override_category(app_ovr[0])
-            self.active_reason = {"source": "session"}
+            self.active_group = normalize_group(app_ovr[0]) or "neutral"
+            self.active_category = self._app_override_category(self.active_group)
+            guess, sure = self._activity_in(self.active_group)
+            self.active_activity = normalize_activity(app_ovr[0]) or guess
+            unclear = self.active_activity is not None and normalize_activity(app_ovr[0]) is None and sure < ACTIVITY_SURE
+            self.active_reason = {"source": "session", "activityUnsure": unclear}
             return
         if self.coach.phase == "focus" and decision["unsure"]:
             # In a focus session the user gets the benefit of the doubt.
             self.active_category, self.active_group = "Focus > Focus Session", "work"
             self.active_reason = {**decision, "source": "session", "unsure": False}
+            self.active_activity, sure = self._activity_in("work")
+            self.active_reason["activityUnsure"] = sure < ACTIVITY_SURE
             return
         self.active_category, self.active_group = decision["category"], decision["group"]
+        self.active_activity = decision["activity"]
         self.active_reason = decision
+
+    def _activity_in(self, group: str) -> Tuple[Optional[str], float]:
+        return self.ml_model.activity(self.active_app, self.active_title, group)
 
     def _coach_tick(self, now: float, mono: Optional[float] = None) -> bool:
         """Tell the coach what is going on; return True if the session changed."""
@@ -434,6 +446,7 @@ class FocusGuardDaemon:
         self.active_pid = None
         self.active_category, self.active_group = "Uncategorized", "neutral"
         self.active_override = None
+        self.active_activity = None
         self.active_reason = {}
 
     def _look_at_front_window(self) -> None:
@@ -499,6 +512,7 @@ class FocusGuardDaemon:
                 group_name=self.active_group,
                 is_afk=self.is_afk,
                 override_group=self.active_override,
+                activity=self.active_activity,
             )
         self.span_start_ts = now
 
@@ -514,6 +528,8 @@ class FocusGuardDaemon:
                 key = f"{self.active_group}Sec"
                 if key in summary:
                     summary[key] += int(round(live_dur))
+                if self.active_activity in summary["activities"]:
+                    summary["activities"][self.active_activity] += int(round(live_dur))
                 summary["activeSec"] += int(round(live_dur))
 
         pb = PlayBank.compute(summary["workSec"], summary["playSec"], self.config)
@@ -525,13 +541,15 @@ class FocusGuardDaemon:
             "playBankRemainingSec": int(round(pb["remaining_sec"])),
             "playBankEarnedSec": int(round(pb["earned_sec"])),
             "playBankEnabled": bool(pb["enabled"]),
+            "activities": summary["activities"],
         }
         return today_payload, pb
 
     def _rule_used_with_live(self, rule: Dict[str, Any], now_ts: float) -> float:
         used = self.store.usage_for_rule_today(rule, now_ts)
         if not self.is_afk and rule_matches(
-            rule, self.active_app, self.active_title, self.active_category, self.active_group
+            rule, self.active_app, self.active_title, self.active_category, self.active_group,
+            self.active_activity,
         ):
             day_start, _ = local_day_bounds(now_ts)
             used += max(0.0, now_ts - max(self.span_start_ts, day_start))
@@ -557,6 +575,7 @@ class FocusGuardDaemon:
             title=self.active_title,
             category=self.active_category,
             group_name=self.active_group,
+            activity=self.active_activity,
             now_dt=now_dt,
             rule_used_sec=lambda r: self._rule_used_with_live(r, now),
             play_bank_remaining_sec=pb["remaining_sec"],
@@ -650,7 +669,7 @@ class FocusGuardDaemon:
         if app_ovr is not None:
             ovr_group, exp_ts = app_ovr
             rem_sec = max(0, int(round(exp_ts - now))) if exp_ts > 0.0 else 0
-            app_override_payload = {"group": ovr_group, "remainingSec": rem_sec}
+            app_override_payload = {"group": normalize_group(ovr_group), "remainingSec": rem_sec}
         else:
             app_override_payload = {"group": None, "remainingSec": 0}
         _emit(
@@ -665,6 +684,9 @@ class FocusGuardDaemon:
                     if self.active_reason.get("source") == "taught"
                     else self.active_override,
                     "appOverride": app_override_payload,
+                    "activity": self.active_activity,
+                    "activityUnsure": bool(self.active_reason.get("activityUnsure")),
+                    "chosen": self.active_reason.get("source") in ("taught", "override"),
                     "source": str(self.active_reason.get("source") or "default"),
                     "confidence": float(self.active_reason.get("confidence") or 0.0),
                     "guess": self.active_reason.get("mlGroup"),
@@ -1108,7 +1130,8 @@ class FocusGuardDaemon:
             return
 
         if cmd in ("override", "set_override"):
-            group = normalize_group(msg.get("group"))
+            # A group (focus, chill, neutral) or, more exactly, an activity.
+            group = normalize_activity(msg.get("group")) or normalize_group(msg.get("group"))
             self._flush_span(now)
             key = self._window_key()
             can_learn = bool(self.active_title) and self.active_title != PRIVATE_WINDOW_TITLE and self._ml_enabled()
@@ -1157,7 +1180,7 @@ class FocusGuardDaemon:
             if raw_group == "auto" or minutes < 0:
                 self.app_overrides.pop(app_key, None)
             else:
-                norm_group = normalize_group(raw_group)
+                norm_group = normalize_activity(raw_group) or normalize_group(raw_group)
                 if norm_group is None:
                     _emit({"event": "error", "message": f"Invalid app_override group: {raw_group}"})
                     return
@@ -1373,11 +1396,12 @@ class FocusGuardDaemon:
         os.set_blocking(stdin_fd, False)
         self.selector.register(stdin_fd, selectors.EVENT_READ, data="stdin")
 
-        # Undo what the pre-1.4.0 model decided about unlabelled windows, once.
-        if self.store.conn.execute("PRAGMA user_version").fetchone()[0] < 2:
+        # Go over history once after an update that changed how windows are decided.
+        if self.store.conn.execute("PRAGMA user_version").fetchone()[0] < 4:
             if self._ml_enabled():
                 self.store.rescore_uncertain(self.classifier, self.ml_model, self.config.get("ml"), 0.0)
-            self.store.conn.execute("PRAGMA user_version = 2")
+            self.store.fill_activities(self.classifier, self.ml_model, self.config.get("ml"))
+            self.store.conn.execute("PRAGMA user_version = 4")
             self.store.conn.commit()
 
         # Initial window state

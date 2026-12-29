@@ -5,6 +5,17 @@ All notable changes to FocusGuard (`abdo.focusguard`) will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-29
+
+### Added
+- **Activities:** the popup now has **Working, Studying, Playing, and Chilling**. The one it detects is lit, and it only says something when it is unsure. Press one to correct it, and press it again to take that back. Working and Studying count as Focus; Playing and Chilling count as Chill. The Dashboard shows the split, and limits can target a single activity.
+- **Sound profiles:** *Gentle* (the sounds from 1.5.1) and *Airplane*, with cabin chimes, terminal announcements, and cockpit callouts. Add your own in `~/.config/focusguard/sounds/<name>/`.
+
+### Changed
+- Leisure is now called **Chill**. History, categories, and rules are renamed automatically.
+- The first start decides unlabelled history again with the larger vocabulary, so some past time can move between Focus, Chill, and Neutral. Your own labels stay.
+- On 110 titles it had never seen, a lit button was right 90% of the time, and it was unsure about a quarter of them.
+
 ## [1.5.1] - 2026-12-29
 
 ### Added

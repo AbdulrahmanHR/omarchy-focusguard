@@ -22,7 +22,8 @@
     "standEnabled": true,
     "standMinutes": 60,
     "soundEnabled": true,
-    "soundVolume": 60
+    "soundVolume": 60,
+    "soundProfile": "gentle"
   },
   "studyKeywords": [],
   "privacy": {
@@ -55,14 +56,14 @@
       "titleRegex": ""
     },
     {
-      "name": "Leisure > Gaming",
+      "name": "Chill > Gaming",
       "group": "play",
       "priority": 90,
       "appRegex": "(?i)^(steam|steam_app_.*|lutris|heroic|minecraft.*|retroarch|gamescope|bottles|prism.*|dolphin-emu|pcsx2|rpcs3|yuzu|ryujinx|factorio|terraria|hollow_knight.*)$",
       "titleRegex": "(?i)(steam|minecraft|valorant|counter-strike|dota|elden ring)"
     },
     {
-      "name": "Leisure > Video",
+      "name": "Chill > Video",
       "group": "play",
       "priority": 80,
       "ambiguous": true,
@@ -70,7 +71,7 @@
       "titleRegex": "(?i)(youtube|twitch|netflix|prime video|disney\\+|crunchyroll|aniwatch|kick)"
     },
     {
-      "name": "Leisure > Social",
+      "name": "Chill > Social",
       "group": "play",
       "priority": 75,
       "ambiguous": true,
@@ -91,7 +92,7 @@
       "name": "Gaming Limit",
       "enabled": true,
       "matchType": "category",
-      "pattern": "^Leisure > Gaming$",
+      "pattern": "^Chill > Gaming$",
       "mode": "timer",
       "dailyMinutes": 45,
       "usePlayBank": true,
@@ -103,7 +104,7 @@
       "name": "Study Hours Gaming Block",
       "enabled": false,
       "matchType": "category",
-      "pattern": "^Leisure > Gaming$",
+      "pattern": "^Chill > Gaming$",
       "mode": "block",
       "dailyMinutes": 0,
       "usePlayBank": false,
@@ -119,7 +120,7 @@
       "name": "Video Reminder",
       "enabled": true,
       "matchType": "category",
-      "pattern": "^Leisure > Video$",
+      "pattern": "^Chill > Video$",
       "mode": "remind",
       "dailyMinutes": 30,
       "usePlayBank": false,
@@ -131,7 +132,7 @@
       "name": "Social Media Limit",
       "enabled": true,
       "matchType": "category",
-      "pattern": "^Leisure > Social$",
+      "pattern": "^Chill > Social$",
       "mode": "timer",
       "dailyMinutes": 20,
       "usePlayBank": false,

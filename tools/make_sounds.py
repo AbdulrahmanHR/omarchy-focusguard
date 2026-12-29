@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Make the reminder sounds in sounds/: short melodies on a soft, bell-like tone.
+"""Make the default sounds in sounds/gentle/: short melodies on a soft, bell-like tone.
 
 Each reminder has its own shape, so it can be told apart without looking.
-Run from the plugin root: python3 tools/make_sounds.py
+Needs only Python. Run from the plugin root: python3 tools/make_sounds.py
+The airplane profile has its own script, tools/make_airplane_sounds.py.
 """
 
 import array
@@ -65,8 +66,8 @@ def render(notes):
 
 
 if __name__ == "__main__":
-    folder = Path(__file__).resolve().parent.parent / "sounds"
-    folder.mkdir(exist_ok=True)
+    folder = Path(__file__).resolve().parent.parent / "sounds" / "gentle"
+    folder.mkdir(parents=True, exist_ok=True)
     for name, notes in SOUNDS.items():
         with wave.open(str(folder / f"{name}.wav"), "wb") as f:
             f.setnchannels(1)

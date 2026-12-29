@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "abdo.focusguard",
   "name": "FocusGuard",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "author": "Abdo",
   "license": "MIT",
-  "description": "Lightweight event-driven activity tracker, Leisure Bank, and per-app reminder/timer/blocker for Hyprland.",
+  "description": "Lightweight event-driven activity tracker, Chill Bank, and per-app reminder/timer/blocker for Hyprland.",
   "kinds": [
     "service",
     "bar-widget"
@@ -17,7 +17,7 @@
   },
   "barWidget": {
     "displayName": "FocusGuard",
-    "description": "Track focus vs leisure time with flexible reminders, timers, and hard blocks.",
+    "description": "Track focus vs chill time with flexible reminders, timers, and hard blocks.",
     "category": "Tools",
     "allowMultiple": false,
     "defaultSection": "right",
@@ -29,7 +29,7 @@
         "key": "showMinutes",
         "type": "boolean",
         "label": "Show minutes on bar",
-        "description": "Show remaining Leisure Bank minutes beside the icon (right-click the bar icon to toggle).",
+        "description": "Show remaining Chill Bank minutes beside the icon (right-click the bar icon to toggle).",
         "defaultValue": true
       }
     ]
