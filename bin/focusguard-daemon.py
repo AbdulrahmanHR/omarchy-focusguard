@@ -1,0 +1,1081 @@
+#!/usr/bin/env python3
+"""Event-driven, zero-polling Hyprland daemon for FocusGuard (abdo.focusguard).
+
+Communicates with Service.qml over newline-delimited JSON on stdin/stdout and
+listens to Hyprland's IPC socket2 using selectors.DefaultSelector().
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import os
+import re
+import selectors
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from focusguard_core import (  # noqa: E402
+    CONFIG_PATH,
+    EXPORTS_DIR,
+    PRIVATE_WINDOW_TITLE,
+    VALID_ENFORCEMENT_MODES,
+    VALID_GROUPS,
+    VALID_RULE_MODES,
+    ActivityStore,
+    Classifier,
+    LimitEvaluator,
+    PlayBank,
+    ensure_config,
+    local_day_bounds,
+    normalize_group,
+    range_bounds,
+    redact_title_if_private,
+    rule_matches,
+    save_config,
+)
+from focusguard_ml import PersonalClassifier  # noqa: E402
+
+
+def _emit(payload: Dict[str, Any]) -> None:
+    try:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        sys.exit(0)
+
+
+def _hypr_socket2_path() -> Optional[Path]:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if not runtime_dir or not sig:
+        return None
+    return Path(runtime_dir) / "hypr" / sig / ".socket2.sock"
+
+
+def _query_active_window() -> Tuple[str, str, str, Optional[int]]:
+    """Query hyprctl activewindow -j once to get (app, title, address, pid)."""
+    if not shutil.which("hyprctl"):
+        return "", "", "", None
+    try:
+        proc = subprocess.run(
+            ["hyprctl", "activewindow", "-j"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return "", "", "", None
+        data = json.loads(proc.stdout)
+        if not isinstance(data, dict):
+            return "", "", "", None
+        app = str(data.get("class") or data.get("initialClass") or "")
+        title = str(data.get("title") or data.get("initialTitle") or "")
+        addr = str(data.get("address") or "")
+        pid_raw = data.get("pid")
+        pid = int(pid_raw) if isinstance(pid_raw, int) and pid_raw > 0 else None
+        return app, title, addr, pid
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "", "", "", None
+
+
+def _send_notification(title: str, body: str, urgency: str = "normal") -> None:
+    """Send desktop notification using argv list (never shell=True)."""
+    omarchy_notify = shutil.which("omarchy-notification-send")
+    if omarchy_notify:
+        cmd = [omarchy_notify, "--urgency", urgency, title, body]
+    else:
+        notify_send = shutil.which("notify-send")
+        if not notify_send:
+            return
+        cmd = [notify_send, "-u", urgency, "-a", "FocusGuard", title, body]
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+def _close_window(address: str, pid: Optional[int]) -> bool:
+    """Close active Hyprland window by address (fallback pid), never shell=True."""
+    if not shutil.which("hyprctl"):
+        return False
+    target = None
+    if address:
+        norm = address if address.startswith("0x") else f"0x{address}"
+        target = f"address:{norm}"
+    elif pid is not None and pid > 0:
+        target = f"pid:{pid}"
+    if not target:
+        return False
+    try:
+        subprocess.Popen(
+            ["hyprctl", "dispatch", "closewindow", target],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except OSError:
+        return False
+
+
+class FocusGuardDaemon:
+    def __init__(self, config_path: Optional[Path] = None, db_path: Optional[Path] = None) -> None:
+        self.config_path = Path(config_path) if config_path else CONFIG_PATH
+        self.config = ensure_config(self.config_path)
+        self.store = ActivityStore(db_path)
+        ml_cfg = self.config.get("ml") or {}
+        self.ml_model = PersonalClassifier(
+            self.store.conn,
+            min_examples=int(ml_cfg.get("minExamples", 6)),
+        )
+        self._db_mtime = self._get_db_mtime()
+        self.classifier = Classifier(
+            self.config.get("categories", []),
+            self.config.get("studyKeywords", []),
+        )
+
+        self.running = True
+        self.is_afk = False
+        self.active_app = ""
+        self.active_title = ""
+        self.active_address = ""
+        self.active_pid: Optional[int] = None
+        self.active_category = "Uncategorized"
+        self.active_group = "neutral"
+        self.active_override: Optional[str] = None
+        self.overrides_by_key: Dict[str, str] = {}
+        self.app_overrides: Dict[str, Tuple[str, float]] = {}
+        self.pending_window: Optional[Dict[str, Any]] = None
+        self._latest_address = ""
+
+        self.span_start_ts = time.time()
+        self.snoozed_until: Dict[str, float] = {}
+        self.last_notify_at: Dict[Tuple[str, str], float] = {}
+        self.last_close_at: Dict[str, float] = {}
+        self.last_alert: Dict[str, Any] = {
+            "level": "none",
+            "ruleId": "",
+            "ruleName": "",
+            "remainingSec": 0,
+        }
+
+        self.selector = selectors.DefaultSelector()
+        self.hypr_sock: Optional[socket.socket] = None
+        self.hypr_buf = b""
+        self.stdin_buf = b""
+        self.reconnect_delay = 1.0
+        self.next_reconnect_ts = 0.0
+
+    def _window_key(self) -> str:
+        if self.active_address:
+            return f"addr:{self.active_address}"
+        return f"win:{self.active_app}\x00{self.active_title}"
+
+    @staticmethod
+    def _app_override_category(group: str) -> str:
+        if group == "work":
+            return "Productivity > Study Session"
+        if group == "play":
+            return "Play > Manual Session"
+        return "Neutral > Manual Session"
+
+    def _prune_app_overrides(self, now_ts: Optional[float] = None) -> list[str]:
+        now = now_ts if now_ts is not None else time.time()
+        expired = [
+            app_key
+            for app_key, (_grp, exp_ts) in self.app_overrides.items()
+            if exp_ts > 0.0 and exp_ts <= now
+        ]
+        for app_key in expired:
+            self.app_overrides.pop(app_key, None)
+        return expired
+
+    def _sync_expired_app_overrides(self, now_ts: Optional[float] = None) -> bool:
+        now = now_ts if now_ts is not None else time.time()
+        active_key = self.active_app.strip().lower()
+        active_exp = self.app_overrides.get(active_key)
+        active_expired = (
+            active_exp is not None and active_exp[1] > 0.0 and active_exp[1] <= now
+        )
+        if active_expired:
+            self._flush_span(now)
+        expired = self._prune_app_overrides(now)
+        if active_expired:
+            self._refresh_classification(now)
+            return True
+        return bool(expired)
+
+    def _active_app_override(
+        self, app: Optional[str] = None, now_ts: Optional[float] = None
+    ) -> Optional[Tuple[str, float]]:
+        now = now_ts if now_ts is not None else time.time()
+        self._prune_app_overrides(now)
+        app_key = (self.active_app if app is None else app).strip().lower()
+        if not app_key:
+            return None
+        return self.app_overrides.get(app_key)
+
+    def _next_app_override_wakeup(self, now_ts: float) -> Optional[float]:
+        earliest: Optional[float] = None
+        for _grp, exp_ts in self.app_overrides.values():
+            if exp_ts > now_ts:
+                rem = exp_ts - now_ts
+                if earliest is None or rem < earliest:
+                    earliest = rem
+        return earliest
+
+    def _get_db_mtime(self) -> float:
+        mtime = 0.0
+        for p in (self.store.db_path, Path(f"{self.store.db_path}-wal")):
+            try:
+                st = p.stat()
+                if st.st_mtime > mtime:
+                    mtime = st.st_mtime
+            except OSError:
+                pass
+        return mtime
+
+    def _maybe_reload_ml(self) -> None:
+        cur_mtime = self._get_db_mtime()
+        if cur_mtime > self._db_mtime:
+            self._db_mtime = cur_mtime
+            self.ml_model.load_from_db()
+
+    def _refresh_classification(self, now_ts: Optional[float] = None) -> None:
+        now = now_ts if now_ts is not None else time.time()
+        self._maybe_reload_ml()
+        self._prune_app_overrides(now)
+        dt_now = _dt.datetime.fromtimestamp(now)
+        ovr = normalize_group(self.overrides_by_key.get(self._window_key()))
+        self.active_override = ovr
+        if self.active_override is not None:
+            self.active_category, self.active_group = self.classifier.classify(
+                self.active_app,
+                self.active_title,
+                override_group=self.active_override,
+                ml_model=self.ml_model,
+                hour=dt_now.hour,
+                dow=dt_now.isoweekday(),
+                ml_config=self.config.get("ml"),
+            )
+            return
+
+        app_ovr = self._active_app_override(self.active_app, now)
+        if app_ovr is not None:
+            ovr_group, _exp_ts = app_ovr
+            self.active_group = ovr_group
+            self.active_category = self._app_override_category(ovr_group)
+            return
+
+        self.active_category, self.active_group = self.classifier.classify(
+            self.active_app,
+            self.active_title,
+            override_group=None,
+            ml_model=self.ml_model,
+            hour=dt_now.hour,
+            dow=dt_now.isoweekday(),
+            ml_config=self.config.get("ml"),
+        )
+
+    def _flush_span(self, now_ts: Optional[float] = None) -> None:
+        now = now_ts if now_ts is not None else time.time()
+        if now > self.span_start_ts:
+            self.store.record_span(
+                start_ts=self.span_start_ts,
+                end_ts=now,
+                app=self.active_app,
+                title=self.active_title,
+                category=self.active_category,
+                group_name=self.active_group,
+                is_afk=self.is_afk,
+                override_group=self.active_override,
+            )
+            self._db_mtime = self._get_db_mtime()
+        self.span_start_ts = now
+
+    def _today_summary_with_live(self, now_ts: float) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        day_start, _ = local_day_bounds(now_ts)
+        summary = self.store.query_summary(day_start, now_ts)
+        # Add live in-flight span duration
+        live_dur = max(0.0, now_ts - max(self.span_start_ts, day_start))
+        if live_dur > 0:
+            if self.is_afk:
+                summary["afkSec"] += int(round(live_dur))
+            else:
+                key = f"{self.active_group}Sec"
+                if key in summary:
+                    summary[key] += int(round(live_dur))
+                summary["activeSec"] += int(round(live_dur))
+
+        pb = PlayBank.compute(summary["workSec"], summary["playSec"], self.config)
+        today_payload = {
+            "workSec": summary["workSec"],
+            "playSec": summary["playSec"],
+            "neutralSec": summary["neutralSec"],
+            "afkSec": summary["afkSec"],
+            "playBankRemainingSec": int(round(pb["remaining_sec"])),
+            "playBankEarnedSec": int(round(pb["earned_sec"])),
+            "playBankEnabled": bool(pb["enabled"]),
+        }
+        return today_payload, pb
+
+    def _rule_used_with_live(self, rule: Dict[str, Any], now_ts: float) -> float:
+        used = self.store.usage_for_rule_today(rule, now_ts)
+        if not self.is_afk and rule_matches(rule, self.active_app, self.active_title, self.active_category):
+            day_start, _ = local_day_bounds(now_ts)
+            used += max(0.0, now_ts - max(self.span_start_ts, day_start))
+        return used
+
+    def _evaluate_limits(self, now_ts: Optional[float] = None) -> Optional[float]:
+        """Evaluate active window against limits, enforce if needed, return next_wakeup_sec."""
+        now = now_ts if now_ts is not None else time.time()
+        self._sync_expired_app_overrides(now)
+        app_ovr_wakeup = self._next_app_override_wakeup(now)
+
+        if self.is_afk or (not self.active_app and not self.active_title):
+            self.last_alert = {"level": "none", "ruleId": "", "ruleName": "", "remainingSec": 0}
+            return app_ovr_wakeup
+
+        _, pb = self._today_summary_with_live(now)
+        now_dt = _dt.datetime.fromtimestamp(now)
+        decision = LimitEvaluator.evaluate(
+            rules=self.config.get("limits", []),
+            app=self.active_app,
+            title=self.active_title,
+            category=self.active_category,
+            group_name=self.active_group,
+            now_dt=now_dt,
+            rule_used_sec=lambda r: self._rule_used_with_live(r, now),
+            play_bank_remaining_sec=pb["remaining_sec"],
+            enforcement_mode=str(self.config.get("enforcementMode", "enforce")),
+            snoozed_until_map=self.snoozed_until,
+            warnings_minutes=self.config.get("warningsMinutes", [5, 1]),
+            play_bank_enabled=bool(pb["enabled"]),
+        )
+
+        matched = decision.get("matched_rule")
+        rule_id = str(matched.get("id", "")) if matched else ""
+        rule_name = str(matched.get("name", "")) if matched else ""
+        status = decision["status"]
+        rem = int(round(decision["remaining_sec"])) if decision["remaining_sec"] is not None else 0
+
+        if status == "warn":
+            level = "warn"
+        elif status in ("exceeded", "blocked"):
+            level = "blocked"
+        else:
+            level = "none"
+
+        self.last_alert = {
+            "level": level,
+            "ruleId": rule_id,
+            "ruleName": rule_name,
+            "remainingSec": rem,
+        }
+
+        if decision["should_notify"] and matched:
+            if status == "warn":
+                bucket = f"warn-{max(1, (rem + 59) // 60)}"
+                cooldown = 300.0
+                urgency = "normal"
+            else:
+                bucket = status
+                cooldown = 60.0
+                urgency = "critical"
+
+            notify_key = (rule_id, bucket)
+            last_sent = self.last_notify_at.get(notify_key, 0.0)
+            if now - last_sent >= cooldown:
+                self.last_notify_at[notify_key] = now
+                _send_notification(
+                    f"FocusGuard: {rule_name}",
+                    decision["reason"] or f"{rule_name} limit triggered",
+                    urgency=urgency,
+                )
+
+        if decision["should_close"]:
+            close_key = self.active_address or self.active_app or "active"
+            last_closed = self.last_close_at.get(close_key, 0.0)
+            if now - last_closed >= 3.0:
+                if not self.active_address and self.active_pid is None:
+                    _, _, self.active_address, self.active_pid = _query_active_window()
+                if _close_window(self.active_address, self.active_pid):
+                    self.last_close_at[close_key] = now
+
+        next_wakeup = decision["next_wakeup_sec"]
+        if app_ovr_wakeup is not None:
+            next_wakeup = app_ovr_wakeup if next_wakeup is None else min(next_wakeup, app_ovr_wakeup)
+        return next_wakeup
+
+    def _emit_status(self, now_ts: Optional[float] = None) -> None:
+        now = now_ts if now_ts is not None else time.time()
+        today_payload, _ = self._today_summary_with_live(now)
+        app_ovr = self._active_app_override(self.active_app, now)
+        if app_ovr is not None:
+            ovr_group, exp_ts = app_ovr
+            rem_sec = max(0, int(round(exp_ts - now))) if exp_ts > 0.0 else 0
+            app_override_payload = {"group": ovr_group, "remainingSec": rem_sec}
+        else:
+            app_override_payload = {"group": None, "remainingSec": 0}
+        _emit(
+            {
+                "event": "status",
+                "active": {
+                    "app": self.active_app,
+                    "title": self.active_title,
+                    "category": self.active_category,
+                    "group": self.active_group,
+                    "override": self.active_override,
+                    "appOverride": app_override_payload,
+                },
+                "today": today_payload,
+                "enforcementMode": str(self.config.get("enforcementMode", "enforce")),
+                "afk": self.is_afk,
+                "alert": self.last_alert,
+                "afkTimeoutSeconds": int(self.config.get("afkTimeoutSeconds", 180)),
+                "configPath": str(self.config_path),
+            }
+        )
+
+    def _emit_snapshot(self, range_name: str = "today") -> None:
+        now = time.time()
+        self._flush_span(now)
+        if range_name == "7d":
+            range_name = "week"
+        if range_name not in ("today", "week"):
+            range_name = "today"
+        start_ts, end_ts = range_bounds(range_name, now)
+        summary = self.store.query_summary(start_ts, end_ts)
+        today_payload, pb = self._today_summary_with_live(now)
+        summary_out = {
+            "workSec": summary["workSec"],
+            "playSec": summary["playSec"],
+            "neutralSec": summary["neutralSec"],
+            "afkSec": summary["afkSec"],
+            "playBankRemainingSec": today_payload["playBankRemainingSec"],
+            "playBankEarnedSec": today_payload["playBankEarnedSec"],
+            "playBankEnabled": today_payload["playBankEnabled"],
+        }
+
+        limits_out = []
+        for rule in self.config.get("limits", []):
+            rid = str(rule.get("id") or "")
+            used = self.store.usage_for_rule_today(rule, now)
+            mode = str(rule.get("mode") or "remind")
+            daily_min = int(rule.get("dailyMinutes", 0) or 0)
+            use_pb = bool(rule.get("usePlayBank", False))
+            if mode == "block":
+                rem: Optional[int] = None
+            else:
+                daily_sec = daily_min * 60.0
+                if use_pb and pb["enabled"]:
+                    rem_f = min(max(0.0, daily_sec - used), pb["remaining_sec"]) if daily_sec > 0 else pb["remaining_sec"]
+                else:
+                    rem_f = max(0.0, daily_sec - used)
+                rem = int(round(rem_f))
+            limits_out.append(
+                {
+                    "id": rid,
+                    "name": str(rule.get("name") or rid),
+                    "enabled": bool(rule.get("enabled", False)),
+                    "matchType": str(rule.get("matchType") or "category"),
+                    "pattern": str(rule.get("pattern") or ""),
+                    "mode": mode,
+                    "dailyMinutes": daily_min,
+                    "usePlayBank": use_pb,
+                    "action": str(rule.get("action") or "notify"),
+                    "usedSec": int(round(used)),
+                    "remainingSec": rem,
+                    "snoozed": self.snoozed_until.get(rid, 0.0) > now,
+                }
+            )
+
+        _emit(
+            {
+                "event": "snapshot",
+                "range": range_name,
+                "summary": summary_out,
+                "categories": self.store.query_categories(start_ts, end_ts),
+                "topApps": self.store.query_top_apps(start_ts, end_ts, limit=12),
+                "topTitles": self.store.query_top_titles(start_ts, end_ts, limit=12),
+                "hourly": self.store.query_hourly(start_ts, end_ts),
+                "limits": limits_out,
+                "configPath": str(self.config_path),
+            }
+        )
+
+    def _connect_hyprland(self) -> None:
+        self._disconnect_hyprland()
+        sock_path = _hypr_socket2_path()
+        if sock_path is None or not sock_path.exists():
+            self.next_reconnect_ts = time.time() + self.reconnect_delay
+            self.reconnect_delay = min(30.0, self.reconnect_delay * 2.0)
+            return
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.connect(str(sock_path))
+            sock.setblocking(False)
+            self.hypr_sock = sock
+            self.hypr_buf = b""
+            self.selector.register(sock, selectors.EVENT_READ, data="hypr")
+            self.reconnect_delay = 1.0
+            self.next_reconnect_ts = 0.0
+        except OSError:
+            self.next_reconnect_ts = time.time() + self.reconnect_delay
+            self.reconnect_delay = min(30.0, self.reconnect_delay * 2.0)
+
+    def _disconnect_hyprland(self) -> None:
+        if self.hypr_sock is not None:
+            try:
+                self.selector.unregister(self.hypr_sock)
+            except (KeyError, ValueError):
+                pass
+            try:
+                self.hypr_sock.close()
+            except OSError:
+                pass
+            self.hypr_sock = None
+
+    def _min_dwell_seconds(self) -> float:
+        try:
+            return max(0.0, float(self.config.get("minDwellSeconds", 4.0)))
+        except (TypeError, ValueError):
+            return 4.0
+
+    def _schedule_window_switch(
+        self,
+        app: str,
+        title: str,
+        addr: Optional[str],
+        pid: Optional[int],
+        now: float,
+    ) -> bool:
+        title, _ = redact_title_if_private(app, title, self.config)
+        if app == self.active_app and title == self.active_title:
+            self.pending_window = None
+            return False
+
+        min_dwell = self._min_dwell_seconds()
+        if min_dwell <= 0.0:
+            self.pending_window = None
+            self._flush_span(now)
+            self.active_app = app
+            self.active_title = title
+            if addr is not None:
+                self.active_address = addr
+            self.active_pid = pid
+            self._refresh_classification(now)
+            return True
+
+        self.pending_window = {
+            "app": app,
+            "title": title,
+            "address": addr if addr is not None else self._latest_address,
+            "pid": pid,
+            "seenAt": now,
+        }
+        return False
+
+    def _commit_pending_window(self, now_ts: Optional[float] = None) -> bool:
+        if self.pending_window is None:
+            return False
+        now = now_ts if now_ts is not None else time.time()
+        min_dwell = self._min_dwell_seconds()
+        seen_at = float(self.pending_window["seenAt"])
+        if now - seen_at < min_dwell:
+            return False
+
+        pending = self.pending_window
+        self.pending_window = None
+        self._flush_span(seen_at)
+        self.active_app = str(pending["app"])
+        self.active_title = str(pending["title"])
+        if pending.get("address") is not None:
+            self.active_address = str(pending["address"])
+        self.active_pid = pending.get("pid")
+        self.span_start_ts = seen_at
+        self._refresh_classification(now)
+        return True
+
+    def _handle_hypr_line(self, line: str, now_ts: Optional[float] = None) -> bool:
+        """Process one Hyprland socket2 event line. Returns True if active state changed."""
+        if ">>" not in line:
+            return False
+        event, payload = line.split(">>", 1)
+        now = now_ts if now_ts is not None else time.time()
+
+        if event == "activewindow":
+            if "," in payload:
+                app, title = payload.split(",", 1)
+            else:
+                app, title = payload, ""
+            title, _ = redact_title_if_private(app, title, self.config)
+            return self._schedule_window_switch(app, title, self._latest_address or None, None, now)
+        elif event == "activewindowv2":
+            addr = payload.strip()
+            self._latest_address = addr
+            if self._min_dwell_seconds() <= 0.0:
+                if addr != self.active_address:
+                    self.active_address = addr
+                    self.active_pid = None
+                    self._refresh_classification(now)
+                    return True
+            elif self.pending_window is not None and addr != self.active_address:
+                self.pending_window["address"] = addr
+                self.pending_window["pid"] = None
+        elif event == "windowtitlev2":
+            if "," in payload:
+                addr, title = payload.split(",", 1)
+                addr = addr.strip()
+                if self.pending_window is not None and addr == self.pending_window.get("address"):
+                    pending_app = str(self.pending_window["app"])
+                    title, _ = redact_title_if_private(pending_app, title, self.config)
+                    return self._schedule_window_switch(
+                        pending_app,
+                        title,
+                        addr,
+                        self.pending_window.get("pid"),
+                        now,
+                    )
+                if addr == self.active_address:
+                    title, _ = redact_title_if_private(self.active_app, title, self.config)
+                    if title != self.active_title:
+                        return self._schedule_window_switch(
+                            self.active_app,
+                            title,
+                            self.active_address,
+                            self.active_pid,
+                            now,
+                        )
+        elif event == "closewindow":
+            addr = payload.strip()
+            self.overrides_by_key.pop(f"addr:{addr}", None)
+            if self.pending_window is not None and self.pending_window.get("address") == addr:
+                self.pending_window = None
+            if addr == self.active_address:
+                self._flush_span(now)
+                self.active_address = ""
+                self.active_pid = None
+                return True
+        return False
+
+    def _read_hyprland(self) -> bool:
+        if self.hypr_sock is None:
+            return False
+        changed = False
+        try:
+            chunk = self.hypr_sock.recv(8192)
+        except BlockingIOError:
+            return False
+        except OSError:
+            chunk = b""
+
+        if not chunk:
+            self._disconnect_hyprland()
+            self.next_reconnect_ts = time.time() + self.reconnect_delay
+            self.reconnect_delay = min(30.0, self.reconnect_delay * 2.0)
+            return False
+
+        self.hypr_buf += chunk
+        while b"\n" in self.hypr_buf:
+            raw_line, self.hypr_buf = self.hypr_buf.split(b"\n", 1)
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r")
+            if self._handle_hypr_line(line):
+                changed = True
+        return changed
+
+    def _handle_command(self, msg: Dict[str, Any]) -> None:
+        cmd = str(msg.get("cmd") or "").strip()
+        now = time.time()
+
+        if cmd == "ping":
+            self._evaluate_limits(now)
+            self._emit_status(now)
+            return
+
+        if cmd == "afk":
+            new_afk = bool(msg.get("afk", msg.get("idle", False)))
+            if new_afk:
+                self.pending_window = None
+            if new_afk != self.is_afk:
+                self._flush_span(now)
+                self.is_afk = new_afk
+            self._evaluate_limits(now)
+            self._emit_status(now)
+            return
+
+        if cmd == "snapshot":
+            self._emit_snapshot(str(msg.get("range") or "today"))
+            return
+
+        if cmd == "set_enforcement":
+            mode = str(msg.get("mode") or "")
+            if mode not in VALID_ENFORCEMENT_MODES:
+                _emit({"event": "error", "message": f"Invalid enforcement mode: {mode}"})
+                return
+            self.config["enforcementMode"] = mode
+            save_config(self.config, self.config_path)
+            self._evaluate_limits(now)
+            self._emit_status(now)
+            return
+
+        if cmd in ("override", "set_override"):
+            group = normalize_group(msg.get("group"))
+            self._flush_span(now)
+            key = self._window_key()
+            if group is not None:
+                self.overrides_by_key[key] = group
+                if (self.active_app or self.active_title) and self.active_title != PRIVATE_WINDOW_TITLE:
+                    dt_now = _dt.datetime.fromtimestamp(now)
+                    self.ml_model.train_example(
+                        self.active_app,
+                        self.active_title,
+                        group,
+                        hour=dt_now.hour,
+                        dow=dt_now.isoweekday(),
+                        source="user",
+                    )
+                    self._db_mtime = self._get_db_mtime()
+            else:
+                self.overrides_by_key.pop(key, None)
+            self._refresh_classification(now)
+            self._evaluate_limits(now)
+            self._emit_status(now)
+            return
+
+        if cmd == "app_override":
+            app_name = str(msg.get("app") or self.active_app or "").strip()
+            if not app_name:
+                _emit({"event": "error", "message": "app_override requires an app name"})
+                return
+            app_key = app_name.lower()
+            raw_group = str(msg.get("group") or "auto").strip().lower()
+            minutes_raw = msg.get("minutes", 60)
+            try:
+                minutes = float(60 if minutes_raw is None else minutes_raw)
+            except (TypeError, ValueError):
+                _emit({"event": "error", "message": f"Invalid minutes: {minutes_raw}"})
+                return
+
+            if self.active_app.strip().lower() == app_key:
+                self._flush_span(now)
+
+            if raw_group == "auto" or minutes < 0:
+                self.app_overrides.pop(app_key, None)
+            else:
+                norm_group = normalize_group(raw_group)
+                if norm_group is None:
+                    _emit({"event": "error", "message": f"Invalid app_override group: {raw_group}"})
+                    return
+                expires_at = (now + minutes * 60.0) if minutes > 0 else 0.0
+                self.app_overrides[app_key] = (norm_group, expires_at)
+                if self.active_title != PRIVATE_WINDOW_TITLE:
+                    dt_now = _dt.datetime.fromtimestamp(now)
+                    title_for_ml = self.active_title if self.active_app.strip().lower() == app_key else ""
+                    self.ml_model.train_example(
+                        app_name,
+                        title_for_ml,
+                        norm_group,
+                        hour=dt_now.hour,
+                        dow=dt_now.isoweekday(),
+                        source="user",
+                    )
+                    self._db_mtime = self._get_db_mtime()
+
+            if self.active_app.strip().lower() == app_key:
+                self._refresh_classification(now)
+            self._evaluate_limits(now)
+            self._emit_status(now)
+            return
+
+        if cmd == "snooze":
+            rule_id = str(msg.get("ruleId") or self.last_alert.get("ruleId") or "")
+            minutes = float(msg.get("minutes") or self.config.get("snoozeMinutes", 5))
+            if not rule_id:
+                _emit({"event": "error", "message": "No ruleId to snooze"})
+                return
+            self.snoozed_until[rule_id] = now + max(1.0, minutes * 60.0)
+            self._evaluate_limits(now)
+            self._emit_status(now)
+            return
+
+        if cmd == "toggle_rule":
+            rule_id = str(msg.get("ruleId") or "")
+            for rule in self.config.get("limits", []):
+                if str(rule.get("id")) == rule_id:
+                    if "enabled" in msg:
+                        rule["enabled"] = bool(msg["enabled"])
+                    else:
+                        rule["enabled"] = not bool(rule.get("enabled", False))
+                    save_config(self.config, self.config_path)
+                    self._evaluate_limits(now)
+                    self._emit_status(now)
+                    return
+            _emit({"event": "error", "message": f"Rule not found: {rule_id}"})
+            return
+
+        if cmd == "set_rule_mode":
+            rule_id = str(msg.get("ruleId") or "")
+            mode = str(msg.get("mode") or "")
+            if mode not in VALID_RULE_MODES:
+                _emit({"event": "error", "message": f"Invalid rule mode: {mode}"})
+                return
+            for rule in self.config.get("limits", []):
+                if str(rule.get("id")) == rule_id:
+                    rule["mode"] = mode
+                    save_config(self.config, self.config_path)
+                    self._evaluate_limits(now)
+                    self._emit_status(now)
+                    return
+            _emit({"event": "error", "message": f"Rule not found: {rule_id}"})
+            return
+
+        if cmd == "add_rule":
+            rule = msg.get("rule")
+            if not isinstance(rule, dict):
+                app_name = str(msg.get("app") or "").strip()
+                if not app_name:
+                    _emit({"event": "error", "message": "add_rule requires a 'rule' object or 'app'"})
+                    return
+                mode_val = str(msg.get("mode") or "timer")
+                if mode_val not in VALID_RULE_MODES:
+                    mode_val = "timer"
+                suffix = " Block" if mode_val == "block" else (" Timer" if mode_val == "timer" else " Reminder")
+                rule = {
+                    "name": f"{app_name}{suffix}",
+                    "enabled": True,
+                    "matchType": "app",
+                    "pattern": f"^{re.escape(app_name)}$",
+                    "mode": mode_val,
+                    "dailyMinutes": int(msg.get("dailyMinutes", 30) or 0),
+                    "usePlayBank": False,
+                    "schedule": None,
+                    "action": "notify" if mode_val == "remind" else "close",
+                }
+            new_rule = {
+                "id": str(rule.get("id") or f"rule-{uuid.uuid4().hex[:8]}"),
+                "name": str(rule.get("name") or "Custom Limit"),
+                "enabled": bool(rule.get("enabled", True)),
+                "matchType": str(rule.get("matchType") or "category"),
+                "pattern": str(rule.get("pattern") or ""),
+                "mode": str(rule.get("mode") or "timer"),
+                "dailyMinutes": int(rule.get("dailyMinutes", 30) or 0),
+                "usePlayBank": bool(rule.get("usePlayBank", False)),
+                "schedule": rule.get("schedule"),
+                "action": str(rule.get("action") or "notify"),
+            }
+            limits = self.config.setdefault("limits", [])
+            limits.append(new_rule)
+            save_config(self.config, self.config_path)
+            self._evaluate_limits(now)
+            self._emit_status(now)
+            return
+
+        if cmd == "delete_rule":
+            rule_id = str(msg.get("ruleId") or "")
+            limits = self.config.get("limits", [])
+            filtered = [r for r in limits if str(r.get("id")) != rule_id]
+            if len(filtered) == len(limits):
+                _emit({"event": "error", "message": f"Rule not found: {rule_id}"})
+                return
+            self.config["limits"] = filtered
+            save_config(self.config, self.config_path)
+            self._evaluate_limits(now)
+            self._emit_status(now)
+            return
+
+        if cmd == "export":
+            fmt = str(msg.get("format") or "aw-json")
+            if fmt == "aw":
+                fmt = "aw-json"
+            rng = str(msg.get("range") or "today")
+            if rng == "7d":
+                rng = "week"
+            self._flush_span(now)
+            try:
+                start_ts, end_ts = range_bounds(rng, now)
+                stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+                if msg.get("out"):
+                    out_path = Path(str(msg["out"])).expanduser()
+                else:
+                    ext = "json" if fmt == "aw-json" else "csv"
+                    out_path = EXPORTS_DIR / f"focusguard-{rng}-{stamp}.{ext}"
+
+                if fmt == "aw-json":
+                    saved = self.store.export_aw_json(start_ts, end_ts, out_path)
+                elif fmt == "csv":
+                    saved = self.store.export_csv(start_ts, end_ts, out_path)
+                else:
+                    _emit({"event": "error", "message": f"Unsupported export format: {fmt}"})
+                    return
+                _emit({"event": "exported", "format": fmt, "path": str(saved)})
+            except Exception as exc:
+                _emit({"event": "error", "message": f"Export failed: {exc}"})
+            return
+
+        if cmd == "reload":
+            self._flush_span(now)
+            self.config = ensure_config(self.config_path)
+            ml_cfg = self.config.get("ml") or {}
+            self.ml_model.min_examples = max(2, int(ml_cfg.get("minExamples", 6)))
+            self.ml_model.load_from_db()
+            self._db_mtime = self._get_db_mtime()
+            self.classifier = Classifier(
+                self.config.get("categories", []),
+                self.config.get("studyKeywords", []),
+            )
+            self._refresh_classification(now)
+            self._evaluate_limits(now)
+            self._emit_status(now)
+            return
+
+        _emit({"event": "error", "message": f"Unknown command: {cmd}"})
+
+    def _read_stdin(self) -> None:
+        try:
+            chunk = os.read(sys.stdin.fileno(), 8192)
+        except BlockingIOError:
+            return
+        except OSError:
+            self.running = False
+            return
+
+        if not chunk:
+            # Parent process closed stdin
+            self.running = False
+            return
+
+        self.stdin_buf += chunk
+        while b"\n" in self.stdin_buf:
+            raw_line, self.stdin_buf = self.stdin_buf.split(b"\n", 1)
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _emit({"event": "error", "message": f"Invalid JSON: {exc}"})
+                continue
+            if isinstance(msg, dict):
+                self._handle_command(msg)
+
+    def run(self) -> None:
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        self.selector.register(wake_r, selectors.EVENT_READ, data="wake")
+
+        def _stop(_signum: int, _frame: Any) -> None:
+            self.running = False
+            try:
+                os.write(wake_w, b"\x00")
+            except OSError:
+                pass
+
+        signal.signal(signal.SIGTERM, _stop)
+        signal.signal(signal.SIGINT, _stop)
+
+        stdin_fd = sys.stdin.fileno()
+        os.set_blocking(stdin_fd, False)
+        self.selector.register(stdin_fd, selectors.EVENT_READ, data="stdin")
+
+        # Initial window state
+        init_app, init_title, self.active_address, self.active_pid = _query_active_window()
+        init_title, _ = redact_title_if_private(init_app, init_title, self.config)
+        self.active_app = init_app
+        self.active_title = init_title
+        self._latest_address = self.active_address
+        self._refresh_classification()
+        self.span_start_ts = time.time()
+
+        self._connect_hyprland()
+        next_wakeup = self._evaluate_limits()
+        self._emit_status()
+
+        try:
+            while self.running:
+                now = time.time()
+                timeout: Optional[float] = next_wakeup
+
+                if self.pending_window is not None:
+                    min_dwell = self._min_dwell_seconds()
+                    pending_remaining = max(0.0, min_dwell - (now - float(self.pending_window["seenAt"])))
+                    timeout = pending_remaining if timeout is None else min(timeout, pending_remaining)
+
+                if self.hypr_sock is None and self.next_reconnect_ts > 0:
+                    reconn_wait = max(0.05, self.next_reconnect_ts - now)
+                    timeout = reconn_wait if timeout is None else min(timeout, reconn_wait)
+
+                events = self.selector.select(timeout=timeout)
+
+                now = time.time()
+                state_changed = False
+
+                for key, _ in events:
+                    if key.data == "wake":
+                        try:
+                            os.read(wake_r, 64)
+                        except OSError:
+                            pass
+                    elif key.data == "stdin":
+                        self._read_stdin()
+                    elif key.data == "hypr":
+                        if self._read_hyprland():
+                            state_changed = True
+
+                if not self.running:
+                    break
+
+                if self._commit_pending_window(now):
+                    state_changed = True
+
+                if self.hypr_sock is None and self.next_reconnect_ts > 0 and now >= self.next_reconnect_ts:
+                    self._connect_hyprland()
+
+                if state_changed or not events:
+                    next_wakeup = self._evaluate_limits(now)
+                    self._emit_status(now)
+                else:
+                    next_wakeup = self._evaluate_limits(now)
+        finally:
+            self._flush_span(time.time())
+            self._disconnect_hyprland()
+            try:
+                self.selector.unregister(wake_r)
+            except (KeyError, ValueError, OSError):
+                pass
+            for fd in (wake_r, wake_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self.selector.close()
+            self.store.close()
+
+
+def main() -> int:
+    daemon = FocusGuardDaemon()
+    daemon.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

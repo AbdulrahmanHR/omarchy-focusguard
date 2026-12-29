@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "abdo.focusguard",
+  "name": "FocusGuard",
+  "version": "1.1.0",
+  "author": "Abdo",
+  "license": "MIT",
+  "description": "Lightweight event-driven activity tracker, Play Bank, and per-app reminder/timer/blocker for Hyprland.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "FocusGuard",
+    "description": "Track Work/Study vs Play time with flexible reminders, timers, and hard blocks.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

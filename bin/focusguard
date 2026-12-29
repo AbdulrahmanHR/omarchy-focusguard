@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""CLI utility for FocusGuard (abdo.focusguard)."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from focusguard_core import (  # noqa: E402
+    CONFIG_PATH,
+    EXPORTS_DIR,
+    ActivityStore,
+    Classifier,
+    PlayBank,
+    ensure_config,
+    local_day_bounds,
+    normalize_group,
+    range_bounds,
+)
+from focusguard_ml import PersonalClassifier  # noqa: E402
+
+
+def _display_group(group: str) -> str:
+    norm = normalize_group(group) or group
+    if norm == "work":
+        return "Productivity"
+    if norm == "play":
+        return "Play"
+    if norm == "neutral":
+        return "Neutral"
+    return str(group)
+
+
+def _fmt_duration(seconds: int) -> str:
+    s = max(0, int(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h {m:02d}m"
+    if m > 0:
+        return f"{m}m {sec:02d}s"
+    return f"{sec}s"
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    cfg = ensure_config()
+    now = _dt.datetime.now().timestamp()
+    start_ts, end_ts = range_bounds(args.range, now)
+    day_start, _ = local_day_bounds(now)
+
+    with ActivityStore() as store:
+        summary = store.query_summary(start_ts, end_ts)
+        today_summary = store.query_summary(day_start, now)
+        pb = PlayBank.compute(today_summary["workSec"], today_summary["playSec"], cfg)
+        categories = store.query_categories(start_ts, end_ts)
+        top_apps = store.query_top_apps(start_ts, end_ts, limit=10)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "range": args.range,
+                    "summary": summary,
+                    "playBank": {
+                        "enabled": pb["enabled"],
+                        "mode": pb["mode"],
+                        "earnedSec": int(round(pb["earned_sec"])),
+                        "usedSec": int(round(pb["used_sec"])),
+                        "remainingSec": int(round(pb["remaining_sec"])),
+                    },
+                    "categories": categories,
+                    "topApps": top_apps,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    print(f"FocusGuard Stats ({args.range})")
+    print(f"  Productivity: {_fmt_duration(summary['workSec'])}")
+    print(f"  Play:         {_fmt_duration(summary['playSec'])}")
+    print(f"  Neutral:      {_fmt_duration(summary['neutralSec'])}")
+    print(f"  AFK:          {_fmt_duration(summary['afkSec'])}")
+    if pb["enabled"]:
+        print(
+            f"  Play Bank (today): {_fmt_duration(int(round(pb['remaining_sec'])))} left "
+            f"/ {_fmt_duration(int(round(pb['earned_sec'])))} earned"
+        )
+    if categories:
+        print("\nTop Categories:")
+        for c in categories[:8]:
+            print(f"  {c['name']:<32} [{_display_group(c['group']):<12}] {_fmt_duration(c['seconds'])}")
+    if top_apps:
+        print("\nTop Apps:")
+        for a in top_apps[:8]:
+            print(f"  {a['app']:<32} [{_display_group(a['group']):<12}] {_fmt_duration(a['seconds'])}")
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    now = _dt.datetime.now().timestamp()
+    start_ts, end_ts = range_bounds(args.range, now)
+    if args.out:
+        out_path = Path(args.out).expanduser()
+    else:
+        stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        ext = "json" if args.format == "aw-json" else "csv"
+        out_path = EXPORTS_DIR / f"focusguard-{args.range}-{stamp}.{ext}"
+
+    with ActivityStore() as store:
+        if args.format == "aw-json":
+            saved = store.export_aw_json(start_ts, end_ts, out_path)
+        else:
+            saved = store.export_csv(start_ts, end_ts, out_path)
+
+    print(str(saved))
+    return 0
+
+
+def cmd_rules_list(_args: argparse.Namespace) -> int:
+    cfg = ensure_config()
+    limits = cfg.get("limits", [])
+    if not limits:
+        print("No limit rules configured.")
+        return 0
+    for rule in limits:
+        state = "ON " if rule.get("enabled") else "OFF"
+        mode = rule.get("mode", "remind")
+        mins = rule.get("dailyMinutes", 0)
+        pb = " +PlayBank" if rule.get("usePlayBank") else ""
+        sched = ""
+        if rule.get("schedule"):
+            sc = rule["schedule"]
+            sched = f" [{sc.get('start')}-{sc.get('end')} days={sc.get('days')}]"
+        print(
+            f"[{state}] {rule.get('id'):<20} {rule.get('name'):<26} "
+            f"mode={mode:<6} {mins}m{pb}{sched} ({rule.get('matchType')}:{rule.get('pattern')})"
+        )
+    return 0
+
+
+def cmd_test_match(args: argparse.Namespace) -> int:
+    cfg = ensure_config()
+    clf = Classifier(cfg.get("categories", []), cfg.get("studyKeywords", []))
+    override = normalize_group(getattr(args, "override", None))
+    cat, grp = clf.classify(args.app, args.title, override_group=override)
+    print(f"app:      {args.app}")
+    print(f"title:    {args.title}")
+    print(f"category: {cat}")
+    print(f"group:    {_display_group(grp)}")
+    return 0
+
+
+def cmd_config_path(_args: argparse.Namespace) -> int:
+    ensure_config()
+    print(str(CONFIG_PATH))
+    return 0
+
+
+def cmd_dashboard(_args: argparse.Namespace) -> int:
+    dashboard_script = SCRIPT_DIR / "focusguard-dashboard.py"
+    if not dashboard_script.exists():
+        print(f"Dashboard script not found: {dashboard_script}", file=sys.stderr)
+        return 1
+    proc = subprocess.run(
+        [sys.executable, str(dashboard_script), "--launch"],
+        check=False,
+    )
+    return int(proc.returncode)
+
+
+def cmd_ml_stats(args: argparse.Namespace) -> int:
+    cfg = ensure_config()
+    ml_cfg = cfg.get("ml") or {}
+    with ActivityStore() as store:
+        model = PersonalClassifier(
+            store.conn,
+            min_examples=int(ml_cfg.get("minExamples", 6)),
+        )
+        st = model.stats()
+
+    if args.json:
+        print(json.dumps(st, indent=2, ensure_ascii=False))
+        return 0
+
+    print("FocusGuard Personal ML Model")
+    print(f"  Enabled:        {bool(ml_cfg.get('enabled', True))}")
+    print(f"  Threshold:      {float(ml_cfg.get('confidenceThreshold', 0.72)):.2f}")
+    print(f"  Min examples:   {int(ml_cfg.get('minExamples', 6))}")
+    print(f"  Total examples: {st['totalExamples']} (user: {st['userExamples']})")
+    cc = st["classCounts"]
+    print(f"  Classes:        Productivity={cc['work']}  Play={cc['play']}  Neutral={cc['neutral']}")
+    if st["topTokens"]["work"]:
+        toks = ", ".join(f"{t['token']} ({t['weight']})" for t in st["topTokens"]["work"][:8])
+        print(f"  Top Work:       {toks}")
+    if st["topTokens"]["play"]:
+        toks = ", ".join(f"{t['token']} ({t['weight']})" for t in st["topTokens"]["play"][:8])
+        print(f"  Top Play:       {toks}")
+    return 0
+
+
+def cmd_ml_teach(args: argparse.Namespace) -> int:
+    norm_group = normalize_group(args.group)
+    if norm_group is None:
+        print(f"Invalid group: {args.group}", file=sys.stderr)
+        return 1
+    cfg = ensure_config()
+    ml_cfg = cfg.get("ml") or {}
+    now_dt = _dt.datetime.now()
+    with ActivityStore() as store:
+        model = PersonalClassifier(
+            store.conn,
+            min_examples=int(ml_cfg.get("minExamples", 6)),
+        )
+        model.train_example(
+            args.app,
+            args.title,
+            norm_group,
+            hour=now_dt.hour,
+            dow=now_dt.isoweekday(),
+            source="user",
+        )
+        updated = store.relabel_events(args.app, args.title, norm_group)
+        total = model.stats()["totalExamples"]
+
+    print(
+        f"Trained: [{_display_group(norm_group)}] app={args.app!r} title={args.title!r} "
+        f"(total examples: {total}, relabeled past spans: {updated})"
+    )
+    return 0
+
+
+def cmd_clear(args: argparse.Namespace) -> int:
+    cfg = ensure_config()
+    ml_cfg = cfg.get("ml") or {}
+    deleted_spans = 0
+
+    with ActivityStore() as store:
+        if args.today:
+            deleted_spans = store.clear_history("today")
+        elif args.history:
+            deleted_spans = store.clear_history("all")
+        elif args.model:
+            model = PersonalClassifier(
+                store.conn,
+                min_examples=int(ml_cfg.get("minExamples", 6)),
+            )
+            model.reset()
+        elif args.all:
+            deleted_spans = store.clear_history("all")
+            model = PersonalClassifier(
+                store.conn,
+                min_examples=int(ml_cfg.get("minExamples", 6)),
+            )
+            model.reset()
+
+    if args.today:
+        print(f"Cleared today's activity history ({deleted_spans} spans deleted).")
+    elif args.history:
+        print(f"Cleared all activity history ({deleted_spans} spans deleted).")
+    elif args.model:
+        print("Reset personal AI model (all learned examples cleared).")
+    elif args.all:
+        print(f"Cleared all activity history ({deleted_spans} spans deleted) and reset personal AI model.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="focusguard", description="FocusGuard CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_stats = sub.add_parser("stats", help="Show activity statistics")
+    p_stats.add_argument("--range", choices=["today", "week"], default="today")
+    p_stats.add_argument("--json", action="store_true", help="Output JSON")
+    p_stats.set_defaults(func=cmd_stats)
+
+    p_export = sub.add_parser("export", help="Export activity data")
+    p_export.add_argument("--format", choices=["aw-json", "csv"], required=True)
+    p_export.add_argument("--range", choices=["today", "week", "all"], default="today")
+    p_export.add_argument("--out", default=None, help="Output file path")
+    p_export.set_defaults(func=cmd_export)
+
+    p_rules = sub.add_parser("rules", help="Inspect limit rules")
+    rules_sub = p_rules.add_subparsers(dest="rules_command", required=True)
+    p_rules_list = rules_sub.add_parser("list", help="List configured limit rules")
+    p_rules_list.set_defaults(func=cmd_rules_list)
+
+    p_match = sub.add_parser("test-match", help="Test window classification")
+    p_match.add_argument("app", help="Window class / app name")
+    p_match.add_argument("title", help="Window title")
+    p_match.add_argument(
+        "--override",
+        choices=["productivity", "work", "play", "neutral"],
+        default=None,
+        help="Optional group override ('productivity' is an alias for 'work')",
+    )
+    p_match.set_defaults(func=cmd_test_match)
+
+    p_cfg = sub.add_parser("config-path", help="Print config file path")
+    p_cfg.set_defaults(func=cmd_config_path)
+
+    p_dash = sub.add_parser("dashboard", help="Launch the standalone FocusGuard web dashboard")
+    p_dash.set_defaults(func=cmd_dashboard)
+
+    p_ml = sub.add_parser("ml", help="Inspect or teach the personal ML classifier")
+    ml_sub = p_ml.add_subparsers(dest="ml_command", required=True)
+
+    p_ml_stats = ml_sub.add_parser("stats", help="Show personal ML classifier statistics")
+    p_ml_stats.add_argument("--json", action="store_true", help="Output JSON")
+    p_ml_stats.set_defaults(func=cmd_ml_stats)
+
+    p_ml_teach = ml_sub.add_parser("teach", help="Teach the personal ML classifier an example")
+    p_ml_teach.add_argument("app", help="Window class / app name")
+    p_ml_teach.add_argument("title", help="Window title")
+    p_ml_teach.add_argument(
+        "group",
+        choices=["productivity", "work", "play", "neutral"],
+        help="Target group",
+    )
+    p_ml_teach.set_defaults(func=cmd_ml_teach)
+
+    p_clear = sub.add_parser("clear", help="Clear activity history and/or reset the personal AI model")
+    clear_group = p_clear.add_mutually_exclusive_group(required=True)
+    clear_group.add_argument("--today", action="store_true", help="Clear today's activity spans")
+    clear_group.add_argument("--history", action="store_true", help="Clear all recorded activity spans")
+    clear_group.add_argument("--model", action="store_true", help="Reset the personal AI model")
+    clear_group.add_argument("--all", action="store_true", help="Clear all activity history and reset the AI model")
+    p_clear.set_defaults(func=cmd_clear)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

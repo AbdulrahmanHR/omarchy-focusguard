@@ -1,0 +1,72 @@
+# FocusGuard Contributor & Agent Guide
+
+Guidance for humans and coding agents working on `abdo.focusguard`.
+
+## Architecture & File Map
+
+- `manifest.json` — Omarchy plugin metadata (`service` + `bar-widget`, `keepLoaded: true`) and SemVer `version`.
+- `default-config.json` — Default user configuration copied to `~/.config/focusguard/config.json` on first run.
+- `Service.qml` — Always-loaded Quickshell service. Spawns `bin/focusguard-daemon.py`, bridges Wayland `IdleMonitor` (`respectInhibitors: true`) and `FileView` config hot-reload, and exposes `Commons.ShellIpc` target `focusguard` (`status`, `mode`, `override`, `study`, `dashboard`).
+- `Panel.qml` — Bar widget and tabbed popup UI. Reads shared state from `Service.qml` via `Shared.js` and requests snapshots only when opened, switching range, or mutating rules.
+- `Shared.js` — `.pragma library` singleton holding the active `Service.qml` instance and pure formatting/markup-neutralization helpers.
+- `i18n/en.json` — Translation catalog consumed by `Commons.Translations` in `Panel.qml`.
+- `bin/focusguard_core.py` — Pure stdlib core: config loading/saving, private-window ingress redaction (`redact_title_if_private`), priority regex `Classifier`, `PlayBank`, `LimitEvaluator`, and SQLite WAL `ActivityStore` (`~/.local/share/focusguard/activity.db`) with AW JSON/CSV export.
+- `bin/focusguard_ml.py` — Offline Multinomial Naive Bayes `PersonalClassifier` backed by the `ml_examples` SQLite table.
+- `bin/focusguard-daemon.py` — Long-lived headless tracker listening on Hyprland `socket2.sock` + `stdin` via `selectors.DefaultSelector()`, enforcing `minDwellSeconds` pass-over debounce, limits, notifications, and `hyprctl dispatch closewindow`.
+- `bin/focusguard-dashboard.py` — On-demand local HTTP server (`127.0.0.1:47621`) and `omarchy-launch-webapp` launcher with 45s idle auto-shutdown and Omarchy `colors.toml` theme parsing.
+- `bin/focusguard` — User CLI (`stats`, `export`, `rules list`, `test-match`, `config-path`, `dashboard`, `ml stats|teach`, `clear`).
+- `web/` (`index.html`, `styles.css`, `app.js`) — Zero-dependency offline Dashboard UI using DOM/SVG builders.
+- `tests/test_focusguard.py` — Unit and integration test suite (`unittest`).
+
+## Protocols & APIs
+
+### Daemon ↔ `Service.qml` (stdin/stdout JSON lines)
+- **Commands (`Service.qml` → daemon `stdin`):**
+  - `ping`, `afk` (`afk: bool`), `snapshot` (`range: "today"|"week"`)
+  - `set_enforcement` (`mode: "enforce"|"remind"`)
+  - `override` / `set_override` (`group: "work"|"play"|"neutral"|"auto"` — `"productivity"` is normalized to `"work"`)
+  - `app_override` (`app`, `group`, `minutes`)
+  - `snooze` (`ruleId`, `minutes`), `toggle_rule` (`ruleId`, optional `enabled`), `set_rule_mode` (`ruleId`, `mode`), `add_rule` (`rule` or `app`/`mode`/`dailyMinutes`), `delete_rule` (`ruleId`)
+  - `export` (`format: "aw-json"|"csv"`, `range`, optional `out`), `reload`
+- **Events (daemon `stdout` → `Service.qml`):**
+  - `status` (`active`, `today`, `enforcementMode`, `afk`, `alert`, `afkTimeoutSeconds`, `configPath`)
+  - `snapshot` (`range`, `summary`, `categories`, `topApps`, `topTitles`, `hourly`, `limits`, `configPath`)
+  - `exported` (`format`, `path`)
+  - `error` (`message`)
+
+### Dashboard REST API (`bin/focusguard-dashboard.py`, `127.0.0.1` only)
+- **GET:** `/api/health`, `/api/theme`, `/api/overview`, `/api/insights`, `/api/config`, `/api/export` (plus strict static allowlist `/`, `/styles.css`, `/app.js`).
+- **POST** (Host-validated, 1 MiB body cap): `/api/heartbeat`, `/api/ml/teach`, `/api/ml/test`, `/api/ml/settings`, `/api/ml/reset`, `/api/data/clear`, `/api/config`.
+
+## Hard Invariants
+
+1. **Python 3 stdlib only:** Never add `pip` / third-party runtime dependencies in `bin/`.
+2. **Offline, zero-CDN `web/`:** No external fonts, scripts, stylesheets, or network calls. Never use `innerHTML` or `window.confirm` in `web/app.js`—construct DOM/SVG nodes via `createElement` / `createElementNS` and use inline 2-click confirmations.
+3. **Zero idle CPU / no polling:**
+   - `focusguard-daemon.py` must sleep in `selectors.DefaultSelector.select(timeout)` using dynamic next-wakeup deadlines (pending `minDwellSeconds` commit, limit warning/block, app override expiry, or reconnect), never fixed tick polling.
+   - `Panel.qml` must not introduce background `Timer` loops.
+   - `focusguard-dashboard.py` runs only on demand and exits automatically after 45s without a `/api/heartbeat`.
+4. **QML safety & Omarchy conventions (`Panel.qml`):**
+   - Set `textFormat: Text.PlainText` on any `Text` displaying untrusted window/app titles or paths.
+   - Use `Style.duration(...)` for animations so `Animations: Off` is respected.
+   - Put all user-facing strings in `i18n/en.json` via `Commons.Translations`.
+5. **Privacy at ingress:** Keep `redact_title_if_private()` enforced before window spans are stored, emitted, or passed to `PersonalClassifier.train_example()` when `privacy.redactPrivateWindows` is enabled.
+6. **Subprocess safety:** Pass argv lists (`shell=False` default) to `subprocess`—never shell interpolation.
+
+## Versioning & Release Workflow
+
+- Follow [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`):
+  1. Update `"version"` in `manifest.json`.
+  2. Document changes under `[X.Y.Z] - YYYY-MM-DD` in `CHANGELOG.md`.
+  3. Create an annotated git tag (`git tag -a vX.Y.Z -m "Release vX.Y.Z"`) on the release commit.
+
+## Required Pre-Commit Checks
+
+Run all applicable checks from the plugin root before committing:
+
+```bash
+python3 -m unittest discover -s tests -v
+node --check web/app.js
+omarchy plugin validate /home/abdo/.config/omarchy/plugins/abdo.focusguard
+omarchy agent look plugin abdo.focusguard
+```

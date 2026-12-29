@@ -1,0 +1,132 @@
+{
+  "schemaVersion": 1,
+  "afkTimeoutSeconds": 180,
+  "minDwellSeconds": 4,
+  "enforcementMode": "enforce",
+  "playBank": {
+    "enabled": true,
+    "mode": "ratio",
+    "earnMinutesPerWorkHour": 20,
+    "dailyBasePlayMinutes": 15,
+    "dailyMaxPlayMinutes": 120,
+    "fixedDailyPlayMinutes": 60
+  },
+  "warningsMinutes": [5, 1],
+  "snoozeMinutes": 5,
+  "studyKeywords": [],
+  "privacy": {
+    "redactPrivateWindows": true
+  },
+  "ml": {
+    "enabled": true,
+    "confidenceThreshold": 0.72,
+    "minExamples": 6
+  },
+  "categories": [
+    {
+      "name": "Productivity > Study & Research",
+      "group": "work",
+      "priority": 120,
+      "appRegex": "",
+      "titleRegex": "(?i)\\b(exam|midterm|final|revision|review|chapter|lecture|tutorial|course|lesson|study|studying|syllabus|past paper|homework|assignment|solution|explained|proof|calculus|algebra|physics|chemistry|biology|math|algorithms|data structures|operating system|networking|database|statistics|probability|documentation|docs|github|stackoverflow|leetcode|arxiv|scholar|coursera|udemy|khan academy|3blue1brown|crash course|mdn|wikipedia|notion|obsidian|overleaf|anki|moodle|canvas|blackboard|google classroom)\\b"
+    },
+    {
+      "name": "Productivity > Coding",
+      "group": "work",
+      "priority": 100,
+      "appRegex": "(?i)^(code|code-oss|codium|cursor|zed|neovide|jetbrains-.*|kitty|alacritty|foot|ghostty|wezterm|nvim|vim|emacs)$",
+      "titleRegex": ""
+    },
+    {
+      "name": "Productivity > Notes & Reading",
+      "group": "work",
+      "priority": 95,
+      "appRegex": "(?i)^(obsidian|anki|zathura|evince|okular|libreoffice.*|org\\.pwmt\\.zathura|calibre|xournalpp|logseq)$",
+      "titleRegex": ""
+    },
+    {
+      "name": "Play > Gaming",
+      "group": "play",
+      "priority": 90,
+      "appRegex": "(?i)^(steam|steam_app_.*|lutris|heroic|minecraft.*|retroarch|gamescope|bottles|prism.*|dolphin-emu|pcsx2|rpcs3|yuzu|ryujinx|factorio|terraria|hollow_knight.*)$",
+      "titleRegex": "(?i)(steam|minecraft|valorant|counter-strike|dota|elden ring)"
+    },
+    {
+      "name": "Play > Video",
+      "group": "play",
+      "priority": 80,
+      "ambiguous": true,
+      "appRegex": "(?i)^(mpv|vlc|stremio|freetube)$",
+      "titleRegex": "(?i)(youtube|twitch|netflix|prime video|disney\\+|crunchyroll|aniwatch|kick)"
+    },
+    {
+      "name": "Play > Social",
+      "group": "play",
+      "priority": 75,
+      "ambiguous": true,
+      "appRegex": "",
+      "titleRegex": "(?i)(reddit|twitter|x\\.com|instagram|tiktok|facebook|9gag|hacker news)"
+    },
+    {
+      "name": "Communication",
+      "group": "neutral",
+      "priority": 60,
+      "appRegex": "(?i)^(discord|vesktop|telegram.*|slack|signal|whatsapp.*|thunderbird|element)$",
+      "titleRegex": ""
+    }
+  ],
+  "limits": [
+    {
+      "id": "gaming-timer",
+      "name": "Gaming Limit",
+      "enabled": true,
+      "matchType": "category",
+      "pattern": "^Play > Gaming$",
+      "mode": "timer",
+      "dailyMinutes": 45,
+      "usePlayBank": true,
+      "schedule": null,
+      "action": "close"
+    },
+    {
+      "id": "gaming-study-block",
+      "name": "Study Hours Gaming Block",
+      "enabled": false,
+      "matchType": "category",
+      "pattern": "^Play > Gaming$",
+      "mode": "block",
+      "dailyMinutes": 0,
+      "usePlayBank": false,
+      "schedule": {
+        "days": [1, 2, 3, 4, 5],
+        "start": "09:00",
+        "end": "17:00"
+      },
+      "action": "close"
+    },
+    {
+      "id": "video-remind",
+      "name": "Video Reminder",
+      "enabled": true,
+      "matchType": "category",
+      "pattern": "^Play > Video$",
+      "mode": "remind",
+      "dailyMinutes": 30,
+      "usePlayBank": false,
+      "schedule": null,
+      "action": "notify"
+    },
+    {
+      "id": "social-timer",
+      "name": "Social Media Limit",
+      "enabled": true,
+      "matchType": "category",
+      "pattern": "^Play > Social$",
+      "mode": "timer",
+      "dailyMinutes": 20,
+      "usePlayBank": false,
+      "schedule": null,
+      "action": "notify"
+    }
+  ]
+}
