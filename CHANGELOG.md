@@ -5,6 +5,11 @@ All notable changes to FocusGuard (`abdo.focusguard`) will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1] - 2026-12-29
+
+### Changed
+- Airplane sounds: a limit that is close says "Low fuel! Low fuel! Prepare to land.", a reached one says "Pull up!" twice, and the call to do something useful is now a gate announcement.
+
 ## [1.6.0] - 2026-12-29
 
 ### Added

@@ -59,11 +59,11 @@ SOUNDS = {
         "say_at": 1.15, "voice": "bf_emma", "speed": 1.0,
         "line": "Now boarding: your next focus session.",
     },
-    # High then low, slow and soft: a cabin call.
+    # High then low, slow and soft: a gate call.
     "nudge": {
-        "room": "cabin", "tones": [(0.0, 880.0, None), (0.36, 698.5, None)],
-        "say_at": 1.05, "voice": "bf_emma", "speed": 1.0,
-        "line": "Final call for something useful.",
+        "room": "terminal", "tones": [(0.0, 880.0, None), (0.36, 698.5, None)],
+        "say_at": 1.05, "voice": "bf_emma", "speed": 1.15,
+        "line": "Attention please. The boarding gate to usefulness is now open.",
     },
     # One single ding: the seatbelt sign.
     "stand": {
@@ -81,14 +81,14 @@ SOUNDS = {
     "warn": {
         "room": "cockpit", "tones": [(0.0, 659.3, 0.11), (0.19, 659.3, 0.11)],
         "say_at": 0.52, "voice": "bm_george", "speed": 1.05,
-        "line": "Approaching limit.",
+        "line": "Low fuel! Low fuel! Prepare to land.",
     },
     # Two tones taking turns, high and low.
     "limit": {
         "room": "cockpit",
         "tones": [(0.0, 587.3, 0.13), (0.15, 440.0, 0.13), (0.30, 587.3, 0.13), (0.45, 440.0, 0.13)],
         "say_at": 0.80, "voice": "bm_george", "speed": 1.05,
-        "line": "Limit reached. Pull up.",
+        "line": "Limit reached. Pull up! Pull up!",
     },
 }
 
