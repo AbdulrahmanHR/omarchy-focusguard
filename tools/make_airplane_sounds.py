@@ -72,13 +72,13 @@ SOUNDS = {
         "say_at": 0.90, "voice": "bf_emma", "speed": 1.0,
         "line": "The seatbelt sign is off. Please stand up and stretch.",
     },
-    # One short low tone, easy to miss on purpose.
+    # Two short low tones.
     "drift": {
-        "room": "cockpit", "tones": [(0.0, 370.0, 0.24)],
-        "say_at": 0.45, "voice": "bm_george", "speed": 1.05,
+        "room": "cockpit", "tones": [(0.0, 370.0, 0.12), (0.19, 370.0, 0.12)],
+        "say_at": 0.52, "voice": "bm_george", "speed": 1.05,
         "line": "Check heading.",
     },
-    # The same tone twice.
+    # Two short high tones.
     "warn": {
         "room": "cockpit", "tones": [(0.0, 659.3, 0.11), (0.19, 659.3, 0.11)],
         "say_at": 0.52, "voice": "bm_george", "speed": 1.05,
