@@ -5,6 +5,17 @@ All notable changes to FocusGuard (`abdo.focusguard`) will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-29
+
+### Added
+- **Toggleable Bar Minutes (`showMinutes`):** Right-click the bar icon to show or hide the remaining Play Bank minutes beside the icon (urgent `BLOCK` alerts still display). Exposed `showMinutes` in `manifest.json` (`barWidget.defaults` / `barWidget.schema`) so the default can also be configured in Omarchy bar settings.
+
+### Changed
+- **Focus Target Bar Icon:** Switched the FocusGuard icon from the shield glyph to the Material Design focus target glyph (`󰓾` / `md-target`).
+- **Focused Quick-Control Bar Popup (`Panel.qml`):** Rebuilt the bar popup from scratch as a compact, zero-tab, zero-scroll Omarchy quick-control card (~340px wide) featuring the live header + Dashboard launcher, conditional alert/snooze banner, Today summary card (Productivity %, Play Bank remaining, animated Productivity vs Play bar), Now Focusing card (active app/category, window title, `Productivity | Play | Auto` override, 1h Study Session toggle), and slim footer (`Enforce | Remind` switch + `Rules & Analytics →` link).
+- **Clear Popup vs. Dashboard Split:** Moved all charts, detailed activity history, limit rule editors, categories, and export/data controls exclusively to the standalone Dashboard web app, keeping the bar popup fast and glanceable.
+- Trimmed `i18n/en.json` to match the streamlined popup strings.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added

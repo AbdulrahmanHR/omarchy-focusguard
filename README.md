@@ -10,8 +10,8 @@ Lightweight, event-driven activity tracker, Play Bank, and per-app reminder/time
   - **Remind:** Gentle desktop notifications at configurable intervals.
   - **Timer:** Daily allowance with countdown warnings and optional enforcement when exhausted.
   - **Block:** Immediate hard block during focus sessions or scheduled windows.
-- **Global Mode Switch, 1-Click Overrides & Study Sessions:** Switch globally between **Enforce Blocks** and **Reminders Only**, snooze alerts for 5 minutes, override the current window's classification (`Productivity` / `Play` / `Auto`), or start a 1-hour per-app **Study Session** directly from the bar panel.
-- **Standalone Web Dashboard:** Click **Open Dashboard** in the bar panel (or run `focusguard dashboard` / `omarchy-shell focusguard dashboard`) to launch an offline, Omarchy-themed analytics web app with a 24-hour ActivityWatch-style timeline, 7d/30d trend charts, focus heatmap, distraction triggers, visual rule & category editors, and 1-click exports. The local server automatically shuts down shortly after you close the window for zero idle resource usage.
+- **Compact Quick-Control Bar Popup:** A sleek, zero-tab, zero-scroll Omarchy bar popup (with a focus target `󰓾` bar icon; right-click the bar icon to toggle the inline Play Bank minutes label, or configure `showMinutes` in bar widget settings) shows today's **Productivity %**, **Play Bank** remaining, Productivity vs Play balance bar, active window & category, 1-click **`Productivity` | `Play` | `Auto`** override, 1-hour **Study Session** toggle, alert snoozing, and global **`Enforce` / `Remind`** mode switch—with instant access to the full Dashboard.
+- **Standalone Web Dashboard:** Click **Dashboard** or **Rules & Analytics →** in the bar popup (or run `focusguard dashboard` / `omarchy-shell focusguard dashboard`) to launch the offline, Omarchy-themed analytics web app with a 24-hour ActivityWatch-style timeline, 7d/30d trend charts, focus heatmap, distraction triggers, visual rule & category editors, Personal ML controls, and 1-click exports. The local server automatically shuts down shortly after you close the window for zero idle resource usage.
 - **Local Self-Training Personal ML Classifier:** Learns from your window titles and 1-click **Review & Teach** corrections completely offline (no cloud APIs) to classify ambiguous browser tabs (like YouTube study vs. entertainment), with configurable confidence threshold, top learned words, and a live classifier sandbox.
 - **Private / Incognito Window Redaction:** Enabled by default (`privacy.redactPrivateWindows: true`). Detects private/incognito browser windows and logs them as `Private Window`—never saving page titles to history or training the Personal ML model on them.
 - **ActivityWatch-Compatible Export:** Export Today, 7-Day, 30-Day, or All-time activity to ActivityWatch JSON (`aw-json`) or CSV (`csv`).
@@ -38,7 +38,7 @@ Lightweight, event-driven activity tracker, Play Bank, and per-app reminder/time
 FocusGuard is designed for laptop battery life:
 
 - **Event-driven daemon:** Sleeps on Hyprland's IPC socket and stdin commands, waking only when the active window changes, a timer/limit threshold is due, or AFK state transitions.
-- **Zero QML background timers:** `Panel.qml` runs no periodic timers and only requests an activity snapshot when you open the panel or switch between Today and 7 Days.
+- **Zero QML background timers:** `Panel.qml` runs no periodic timers, uses zero scrolling views, and receives live state updates pushed by `Service.qml`.
 - **On-demand dashboard with auto-shutdown:** The local web dashboard server only starts when opened and monitors a 15-second heartbeat from the open tab, shutting down automatically when you close it so there is zero idle CPU or memory cost.
 - **Wayland-native AFK:** Uses `Quickshell.Wayland.IdleMonitor` with `respectInhibitors: true` so watching lectures or fullscreen media isn't misclassified as AFK.
 
@@ -86,9 +86,9 @@ FocusGuard handles educational videos and exam prep in browsers (such as Brave o
 
 1. **Built-in exam & study title detection:** Expanded title regex automatically classifies lectures, tutorials, courses, exams, and study guides as **Productivity** instead of **Play**.
 2. **Custom `studyKeywords` in `config.json`:** Add plain-word keywords or course names (e.g. `"studyKeywords": ["calculus", "CS50", "final review"]`) to `~/.config/focusguard/config.json`—any matching window title is immediately counted as **Productivity**.
-3. **1-click Study Session (1h) per-app override:** Click **Study Session (1h) on \<app\>** in the Overview tab's Active Window card (or run `omarchy-shell focusguard study`) to treat that entire app (e.g. `brave-browser`) as **Productivity** for 60 minutes, even when switching tabs or Alt-Tabbing. Click **End Session** at any time to clear it early.
+3. **1-click Study Session (1h) per-app override:** Click **Start 1h Study Session** in the bar popup's Now Focusing card (or run `omarchy-shell focusguard study`) to treat that entire app (e.g. `brave-browser`) as **Productivity** for 60 minutes, even when switching tabs or Alt-Tabbing. Click **End** at any time to clear it early.
 
-You can open the config directly from the **Limits → Edit Config** button in the panel.
+You can manage rules, categories, and `studyKeywords` visually in the standalone **Dashboard**.
 
 ## CLI & Shell IPC Usage
 
@@ -122,7 +122,7 @@ focusguard clear --all       # Clear all activity history and reset AI model
 
 ## Standalone Dashboard Web App & Personal ML Classifier
 
-Click **Open Dashboard** at the top of the FocusGuard bar panel (or run `omarchy-shell focusguard dashboard`) to open the full desktop analytics view:
+Click **Dashboard** or **Rules & Analytics →** in the FocusGuard bar popup (or run `omarchy-shell focusguard dashboard`) to open the full desktop analytics view:
 
 - **Overview & Charts:** Range switcher (`Today` / `7 Days` / `30 Days`), KPI cards (Productivity, Play, Productivity %, Play Bank, Longest Focus Streak), an interactive **24-Hour Swimlane Timeline** with hover tooltips, **Daily Trend Stacked Bar Chart**, **Category Donut Chart**, and searchable **Top Apps & Top Window Titles**.
 - **Insights & AI Model:** **24-Hour Focus Heatmap**, **Distraction Triggers**, and the local **Personal ML Classifier** card (example counts, enable/disable toggle, confidence threshold slider, top learned Productivity/Play word chips, live title classifier sandbox, reset button, and 1-click **Review & Teach** queue that can relabel history).
@@ -132,10 +132,10 @@ Click **Open Dashboard** at the top of the FocusGuard bar panel (or run `omarchy
 
 ## ActivityWatch JSON & CSV Export
 
-Open the **Activity** tab, select **Today** or **7 Days**, and click:
+Open the **Dashboard → Export & Data** tab, pick your range (`Today`, `7 Days`, `30 Days`, or `All`), and download:
 
-- **Export AW JSON** — writes an ActivityWatch-compatible bucket JSON file (`aw-watcher-window` event schema) so you can import your history into ActivityWatch or external analytics tools.
-- **Export CSV** — writes a flat spreadsheet-ready CSV of tracked window intervals.
+- **ActivityWatch JSON (`aw-json`)** — writes an ActivityWatch-compatible bucket JSON file (`aw-watcher-window` event schema) so you can import your history into ActivityWatch or external analytics tools.
+- **CSV (`csv`)** — writes a flat spreadsheet-ready CSV of tracked window intervals.
 
 ## License
 

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "abdo.focusguard",
   "name": "FocusGuard",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "Abdo",
   "license": "MIT",
   "description": "Lightweight event-driven activity tracker, Play Bank, and per-app reminder/timer/blocker for Hyprland.",
@@ -20,6 +20,18 @@
     "description": "Track Work/Study vs Play time with flexible reminders, timers, and hard blocks.",
     "category": "Tools",
     "allowMultiple": false,
-    "defaultSection": "right"
+    "defaultSection": "right",
+    "defaults": {
+      "showMinutes": true
+    },
+    "schema": [
+      {
+        "key": "showMinutes",
+        "type": "boolean",
+        "label": "Show minutes on bar",
+        "description": "Show remaining Play Bank minutes beside the icon (right-click the bar icon to toggle).",
+        "defaultValue": true
+      }
+    ]
   }
 }
