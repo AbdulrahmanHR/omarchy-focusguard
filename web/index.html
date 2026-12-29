@@ -464,11 +464,12 @@
                   <span>Play a sound with each reminder</span>
                 </label>
                 <label class="coach-volume">
-                  <span>Volume</span>
+                  <span id="coach-volume-label">Volume</span>
                   <input type="range" id="coach-volume" min="5" max="100" step="5">
                   <span id="coach-volume-val">60%</span>
                 </label>
               </div>
+              <p id="coach-volume-hint" class="field-hint"></p>
               <div id="sound-profiles" class="mode-cards sound-profiles" role="group" aria-label="Sound profile"></div>
               <p id="sound-profile-missing" class="field-hint hidden"></p>
               <p class="field-hint">Press a reminder to hear it. Do Not Disturb keeps them quiet.</p>

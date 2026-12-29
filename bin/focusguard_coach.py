@@ -19,7 +19,8 @@ DEFAULTS: Dict[str, Any] = {
     "standEnabled": True,
     "standMinutes": 60,
     "soundEnabled": True,
-    "soundVolume": 60,
+    "soundVolume": 60,  # for outputs without their own in soundVolumes
+    "soundVolumes": {},  # output id -> {"name", "volume"}
     "soundProfile": "gentle",
 }
 LIMITS = {"focusMinutes": (5, 240), "breakMinutes": (1, 60), "nudgeMinutes": (5, 240), "standMinutes": (15, 240), "soundVolume": (5, 100)}
@@ -61,13 +62,26 @@ CREATE TABLE IF NOT EXISTS coach_state (id INTEGER PRIMARY KEY CHECK (id = 1), s
 """
 
 
+def _clean_volumes(raw: Any) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    low, high = LIMITS["soundVolume"]
+    for output, saved in raw.items() if isinstance(raw, dict) else ():
+        volume = saved.get("volume") if isinstance(saved, dict) else None
+        if isinstance(volume, (int, float)) and not isinstance(volume, bool) and volume == volume:
+            name = saved.get("name")
+            out[output] = {"name": name if isinstance(name, str) and name else output, "volume": int(max(low, min(high, volume)))}
+    return out
+
+
 def clean_settings(raw: Any) -> Dict[str, Any]:
     """Return coach settings with anything missing or out of range corrected."""
-    out = dict(DEFAULTS)
+    out = {**DEFAULTS, "soundVolumes": {}}
     if isinstance(raw, dict):
         for key, default in DEFAULTS.items():
             value = raw.get(key, default)
-            if isinstance(default, bool):
+            if key == "soundVolumes":
+                out[key] = _clean_volumes(value)
+            elif isinstance(default, bool):
                 out[key] = value if isinstance(value, bool) else default
             elif isinstance(default, str):
                 out[key] = value if isinstance(value, str) and 0 < len(value) <= 64 else default

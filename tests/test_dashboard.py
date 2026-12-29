@@ -353,9 +353,11 @@ class TestServer(TempDirCase):
             {"id": "gentle", "name": "Gentle", "description": "", "custom": False},
             {"id": "mine", "name": "Mine", "description": "", "custom": True},
         ]
-        with mock.patch.object(sound, "profiles", lambda: listed), mock.patch.object(sound, "play", return_value=True) as play:
+        with mock.patch.object(sound, "profiles", lambda: listed), mock.patch.object(
+            sound, "current_output", lambda: {"id": "hp", "name": "Headphones"}
+        ), mock.patch.object(sound, "play", return_value=True) as play:
             _, out = self.request("GET", "/api/sounds")
-            self.assertEqual(out, {"profiles": listed, "events": sound.SOUNDS})
+            self.assertEqual(out, {"profiles": listed, "events": sound.SOUNDS, "output": {"id": "hp", "name": "Headphones"}})
 
             self.assertEqual(self.request("POST", "/api/sound", {"name": "break", "volume": 30, "profile": "mine"})[1], {"ok": True})
             play.assert_called_once_with("break", 30, "mine")
@@ -374,6 +376,14 @@ class TestServer(TempDirCase):
             self.assertEqual(choose(soundVolume=40), 200)
             coach = self.config()["coach"]
             self.assertEqual((coach["soundProfile"], coach["soundVolume"]), ("mine", 40))
+
+            hp, speaker = {"name": "Headphones", "volume": 25}, {"name": "Speaker", "volume": 70}
+            for output, saved in (("hp", {**hp, "volume": 90}), ("sp", speaker), ("hp", hp)):
+                self.assertEqual(choose(soundVolumes={output: saved}), 200)
+            self.assertEqual(self.config()["coach"]["soundVolumes"], {"hp": hp, "sp": speaker})
+            for bad in ([], 5, None, {"hp": 5}, {"hp": {"volume": 5}}, {"hp": {**hp, "volume": 4}}, {"hp": {**hp, "volume": True}}):
+                self.assertEqual(choose(soundVolumes=bad), 400, bad)
+            self.assertEqual(self.config()["coach"]["soundVolumes"], {"hp": hp, "sp": speaker})
 
     def test_whole_lists_and_malformed_edits_are_refused(self) -> None:
         ensure_config(self.cfg_path, DEFAULTS)

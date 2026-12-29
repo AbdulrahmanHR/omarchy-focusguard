@@ -333,6 +333,16 @@
   async function loadSounds() {
     state.sounds = await apiGet("/api/sounds");
     renderSounds();
+    renderVolume();
+  }
+
+  // Headphones may have been plugged in or out since the page was drawn.
+  async function checkSoundOutput() {
+    if (!state.sounds) return;
+    const { output } = await apiGet("/api/sounds");
+    if (output?.id === state.sounds.output?.id || $("coach-volume").matches(":active")) return;
+    state.sounds.output = output;
+    renderVolume();
   }
 
   async function refreshAll() {
@@ -1434,11 +1444,15 @@
     standMinutes: 60,
     soundEnabled: true,
     soundVolume: 60,
+    soundVolumes: {},
     soundProfile: "gentle",
   };
 
   function coachSettings(cfg) {
-    return { ...COACH_DEFAULTS, ...((cfg && cfg.coach) || {}) };
+    const coach = { ...COACH_DEFAULTS, ...((cfg && cfg.coach) || {}) };
+    // The file can be edited by hand.
+    coach.soundVolumes = Object.fromEntries(Object.entries(coach.soundVolumes || {}).filter(([, o]) => Number.isFinite(o?.volume)));
+    return coach;
   }
 
   function renderLimitsView() {
@@ -1473,10 +1487,9 @@
     $("coach-nudge").disabled = !coach.nudgeEnabled;
     $("coach-stand").disabled = !coach.standEnabled;
     $("coach-sound-enabled").checked = coach.soundEnabled;
-    $("coach-volume").value = String(coach.soundVolume);
     $("coach-volume").disabled = !coach.soundEnabled;
-    $("coach-volume-val").textContent = coach.soundVolume + "%";
 
+    renderVolume();
     renderSounds();
 
     // Chill Bank
@@ -1493,6 +1506,20 @@
 
     // Limit Rules
     renderRulesList(cfg.limits || []);
+  }
+
+  // The slider is for the output in use now; the others keep their own volume.
+  function renderVolume() {
+    if (!state.config) return;
+    const coach = coachSettings(state.config);
+    const output = state.sounds?.output;
+    const volume = (output && coach.soundVolumes[output.id]?.volume) ?? coach.soundVolume;
+    $("coach-volume").value = String(volume);
+    $("coach-volume-val").textContent = volume + "%";
+    $("coach-volume-label").textContent = output ? "Volume on " + output.name : "Volume";
+    const others = Object.entries(coach.soundVolumes).filter(([id]) => id !== output?.id);
+    $("coach-volume-hint").textContent = "Each output, such as speakers or headphones, keeps its own volume."
+      + (others.length ? " Also saved: " + others.map(([, o]) => o.name + " " + o.volume + "%").join(", ") + "." : "");
   }
 
   // Drawn again when either the profiles or the settings arrive.
@@ -1970,7 +1997,6 @@
         standEnabled: $("coach-stand-enabled").checked,
         standMinutes: minutes("coach-stand", "standMinutes"),
         soundEnabled: $("coach-sound-enabled").checked,
-        soundVolume: Number($("coach-volume").value),
         soundProfile: soundProfile || saved.soundProfile,
       };
       saveConfigAndReload(next, soundProfile ? "Sound profile saved" : "Focus session settings saved");
@@ -1979,7 +2005,21 @@
     $("coach-nudge-enabled").addEventListener("change", () => submitCoach());
     $("coach-stand-enabled").addEventListener("change", () => submitCoach());
     $("coach-sound-enabled").addEventListener("change", () => submitCoach());
-    $("coach-volume").addEventListener("change", () => submitCoach());
+    $("coach-volume").addEventListener("change", async (evt) => {
+      const volume = Number(evt.target.value);
+      // Saved for the output in use now, which may have changed during the drag.
+      const sounds = await apiGet("/api/sounds").catch(() => state.sounds);
+      const output = sounds?.output;
+      if (state.sounds) state.sounds.output = output;
+      postConfig(
+        { changes: { coach: output ? { soundVolumes: { [output.id]: { name: output.name, volume } } } : { soundVolume: volume } } },
+        output ? "Volume saved for " + output.name : "Volume saved",
+      );
+    });
+    const soundCard = $("coach-volume").closest(".subcard");
+    for (const [target, type] of [[window, "focus"], [soundCard, "pointerenter"], [soundCard, "focusin"]]) {
+      target.addEventListener(type, () => checkSoundOutput().catch(() => {}));
+    }
     $("coach-volume").addEventListener("input", (evt) => {
       $("coach-volume-val").textContent = evt.target.value + "%";
     });
@@ -1991,6 +2031,7 @@
       const btn = evt.target.closest("[data-sound]");
       if (!btn) return;
       try {
+        await checkSoundOutput();
         const res = await apiPost("/api/sound", {
           name: btn.dataset.sound,
           volume: Number($("coach-volume").value),

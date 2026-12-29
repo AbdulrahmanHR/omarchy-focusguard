@@ -426,6 +426,16 @@ def _validate_coach_config(coach: Any) -> Optional[str]:
             return f"Config 'coach.{key}' must be a boolean."
     if not isinstance(coach.get("soundProfile", ""), str):
         return "Config 'coach.soundProfile' must be the name of a sound profile."
+    volumes = coach.get("soundVolumes", {})
+    if not isinstance(volumes, dict):
+        return "Config 'coach.soundVolumes' must be an object."
+    low, high = COACH_MINUTE_RANGES["soundVolume"]
+    for saved in volumes.values():
+        volume = saved.get("volume") if isinstance(saved, dict) else None
+        if isinstance(volume, bool) or not isinstance(volume, int) or not (low <= volume <= high):
+            return f"Each volume in 'coach.soundVolumes' must be a whole number between {low} and {high}."
+        if not isinstance(saved.get("name"), str):
+            return "Each output in 'coach.soundVolumes' must have a name."
     return None
 
 
@@ -723,7 +733,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(ensure_config())
                 return
             if path == "/api/sounds":
-                self._send_json({"profiles": focusguard_sound.profiles(), "events": focusguard_sound.SOUNDS})
+                self._send_json({
+                    "profiles": focusguard_sound.profiles(),
+                    "events": focusguard_sound.SOUNDS,
+                    "output": focusguard_sound.current_output(),
+                })
                 return
             if path == "/api/export":
                 self._handle_export(qs)
@@ -1037,6 +1051,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         if value["soundProfile"] not in [p["id"] for p in focusguard_sound.profiles()]:
                             raise ValueError("This sound profile was not found. Press Refresh to see the ones you have.")
                     if isinstance(value, dict) and isinstance(config.get(key), dict):
+                        # One output's volume is sent at a time; the others stay.
+                        volumes, saved = value.get("soundVolumes"), config[key].get("soundVolumes")
+                        if key == "coach" and isinstance(volumes, dict) and isinstance(saved, dict):
+                            value = {**value, "soundVolumes": {**saved, **volumes}}
                         config[key] = {**config[key], **value}
                     else:
                         config[key] = value

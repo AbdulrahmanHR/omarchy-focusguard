@@ -831,7 +831,20 @@ class TestDaemonLearning(unittest.TestCase):
             with mock.patch.object(self.mod, "_cannot_show", return_value=True):
                 self.mod._play_sound("break", {})
             play.assert_called_once()
+            coach = {"soundVolume": 35, "soundVolumes": {"hp": {"name": "Headphones", "volume": 20}, "bad": 5}}
+            for output, volume in (({"id": "hp", "name": "Headphones"}, 20), ({"id": "sp", "name": "Speaker"}, 35), (None, 35)):
+                with mock.patch.object(sound, "current_output", return_value=output):
+                    self.mod._play_sound("break", coach)
+                self.assertEqual(play.call_args.args[1], volume, output)
         self.assertFalse(sound.play("../break"))
+
+    def test_starting_a_session_keeps_the_volume_of_each_output(self) -> None:
+        volumes = {"hp": {"name": "Headphones", "volume": 20}}
+        self.daemon.config["coach"]["soundVolumes"] = dict(volumes)
+        self.mod.save_config(self.daemon.config, self.daemon.config_path)
+        self.daemon._handle_command({"cmd": "session", "action": "start", "focus": 35, "break": 5})
+        saved = json.loads(self.daemon.config_path.read_text(encoding="utf-8"))["coach"]
+        self.assertEqual((saved["focusMinutes"], saved["soundVolumes"]), (35, volumes))
 
     def test_snoozes_and_app_timers_survive_a_restart(self) -> None:
         self.show("code", "a.py")

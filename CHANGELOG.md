@@ -5,6 +5,11 @@ All notable changes to FocusGuard (`abdo.focusguard`) will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.4] - 2026-12-30
+
+### Added
+- Each sound output keeps its own reminder volume. Speakers, headphones, and Bluetooth devices switch to theirs by themselves; the slider in **Dashboard > Limits & Controls** sets the one in use. An output you have not set yet uses the volume you had before.
+
 ## [1.6.3] - 2026-12-29
 
 ### Changed

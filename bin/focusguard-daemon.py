@@ -169,7 +169,7 @@ def _play_sound(name: str, settings: Any) -> bool:
     settings = clean_settings(settings)
     if not settings["soundEnabled"] or _cannot_show((_DND,)):
         return False
-    return focusguard_sound.play(name, settings["soundVolume"], settings["soundProfile"])
+    return focusguard_sound.play(name, focusguard_sound.volume_now(settings), settings["soundProfile"])
 
 
 def _send_reminder(kind: str, minutes: int, session: Optional[int] = None) -> None:

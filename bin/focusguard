@@ -188,7 +188,7 @@ def cmd_config_path(_args: argparse.Namespace) -> int:
 
 def cmd_sound(args: argparse.Namespace) -> int:
     settings = clean_settings(ensure_config().get("coach"))
-    if focusguard_sound.play(args.name, settings["soundVolume"], args.profile or settings["soundProfile"]):
+    if focusguard_sound.play(args.name, focusguard_sound.volume_now(settings), args.profile or settings["soundProfile"]):
         return 0
     print("No sound player found (pw-play or paplay).", file=sys.stderr)
     return 1

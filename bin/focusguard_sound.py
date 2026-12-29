@@ -3,6 +3,7 @@
 A profile is a folder with a sound per event (break.wav, limit.ogg, ...) and an
 optional profile.json with "name" and "description". The plugin's own are in
 sounds/ (made by the scripts in tools/); the user's are in CUSTOM_DIR.
+Each sound output (speakers, headphones, ...) can have its own volume.
 """
 
 from __future__ import annotations
@@ -96,6 +97,36 @@ def sound_path(event: Any, profile: Any = DEFAULT_PROFILE) -> Optional[Path]:
         return None
     folder = _folders().get(profile) if isinstance(profile, str) else None
     return (folder and _sound_file(folder, event)) or _sound_file(SOUNDS_DIR / DEFAULT_PROFILE, event)
+
+
+def _pactl(*args: str) -> str:
+    done = subprocess.run(["pactl", *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=1, check=True)
+    return done.stdout.decode("utf-8", "replace").strip()
+
+
+def current_output() -> Optional[Dict[str, str]]:
+    """Id and name of the output that sounds play on now, or None if that is not known."""
+    try:
+        current = _pactl("get-default-sink")
+        sink = next(s for s in json.loads(_pactl("-f", "json", "list", "sinks")) if s["name"] == current)
+        if not current or current == "auto_null":  # PipeWire's stand-in when there is no output.
+            return None
+        port = sink.get("active_port")
+        ports = sink.get("ports") or []
+        if port and len(ports) > 1:  # One device with both a speaker and a headphone jack.
+            name = next((p.get("description") for p in ports if p["name"] == port), None)
+            return {"id": f"{current} {port}", "name": str(name or port)[:80]}
+        name = (sink.get("properties") or {}).get("node.nick") or sink.get("description") or current
+        return {"id": current, "name": str(name)[:80]}
+    except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError, AttributeError, StopIteration):
+        return None
+
+
+def volume_now(settings: Dict[str, Any]) -> int:
+    """The volume for the current output, from clean coach settings."""
+    own = settings["soundVolumes"]
+    output = current_output() if own else None
+    return own[output["id"]]["volume"] if output and output["id"] in own else settings["soundVolume"]
 
 
 def _level(volume: Any) -> float:

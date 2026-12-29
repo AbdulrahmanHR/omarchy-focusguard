@@ -158,7 +158,7 @@ Pick a focus length and a break length in the popup and press **Start**. The cou
 
 Outside a session it speaks up in two cases: 30 minutes at the PC without focus, and 60 minutes at the PC without a pause. Change the times or switch either off in **Dashboard > Limits & Controls**.
 
-Each reminder has its own gentle sound. Volume, on/off, and a button to hear each one are in the same place, and Do Not Disturb keeps them quiet.
+Each reminder has its own gentle sound. Volume, on/off, and a button to hear each one are in the same place, and Do Not Disturb keeps them quiet. Each sound output (speakers, headphones, Bluetooth) remembers its own volume: set it once while that output is in use.
 
 Two sound profiles are built in, *Gentle* and *Airplane*. For your own, put sound files named `break`, `resume`, `nudge`, `stand`, `drift`, `warn`, and `limit` (`.wav`, `.ogg`, or `.flac`) in `~/.config/focusguard/sounds/<name>/`; any that are missing use the gentle one.
 

@@ -28,7 +28,10 @@ class SoundCase(unittest.TestCase):
         self.custom = self.tmp / "sounds"
         self.players = {"pw-play", "paplay"}
         self.popen = mock.Mock()
-        fake_subprocess = mock.Mock(Popen=self.popen, DEVNULL=subprocess.DEVNULL)
+        self.run_ = mock.Mock(side_effect=FileNotFoundError)
+        fake_subprocess = mock.Mock(
+            Popen=self.popen, run=self.run_, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError
+        )
         fake_shutil = mock.Mock(which=lambda name: f"/fake/{name}" if name in self.players else None)
         for name, value in (("subprocess", fake_subprocess), ("shutil", fake_shutil), ("CUSTOM_DIR", self.custom)):
             patcher = mock.patch.object(sound, name, value)
@@ -168,6 +171,42 @@ class PlayTests(SoundCase):
         self.players.clear()
         self.assertFalse(sound.play("limit"))
         self.popen.assert_not_called()
+
+
+class OutputTests(SoundCase):
+    def use(self, default: str, sinks: object) -> None:
+        replies = {"get-default-sink": default, "-f": sinks if isinstance(sinks, str) else json.dumps(sinks)}
+        self.run_.side_effect = lambda cmd, **_: mock.Mock(stdout=(replies[cmd[1]] + "\n").encode())
+
+    def test_names_the_output_in_use(self) -> None:
+        speaker = {"name": "speaker", "description": "HD Audio Speaker", "active_port": "out", "ports": [{"name": "out"}],
+                   "properties": {"node.nick": "Speaker"}}
+        buds = {"name": "bluez.1", "description": "My Buds", "active_port": None, "ports": [], "properties": {}}
+        jack = {"name": "analog", "description": "Analog", "active_port": "hp",
+                "ports": [{"name": "spk", "description": "Speakers"}, {"name": "hp", "description": "Headphones"}]}
+        sinks = [speaker, buds, jack]
+        for current, output in (("speaker", ("speaker", "Speaker")), ("bluez.1", ("bluez.1", "My Buds")),
+                                ("analog", ("analog hp", "Headphones"))):
+            self.use(current, sinks)
+            self.assertEqual(sound.current_output(), dict(zip(("id", "name"), output)))
+        jack["active_port"] = "spk"
+        self.use("analog", sinks)
+        self.assertEqual(sound.current_output(), {"id": "analog spk", "name": "Speakers"})
+
+    def test_an_unknown_output_uses_the_general_volume(self) -> None:
+        settings = {"soundVolume": 60, "soundVolumes": {"a": {"name": "A", "volume": 20}}}
+        self.use("a", [{"name": "a"}])
+        self.assertEqual(sound.volume_now(settings), 20)
+        for default, sinks in (("b", [{"name": "b"}]), ("b", [{"name": "a"}]), ("auto_null", [{"name": "auto_null"}]),
+                               ("a", "{oops"), ("a", "null"), ("a", [5]), ("a", "[{}]"), ("", [])):
+            self.use(default, sinks)
+            self.assertEqual(sound.volume_now(settings), 60, (default, sinks))
+        for error in (FileNotFoundError, subprocess.TimeoutExpired("pactl", 1), subprocess.CalledProcessError(1, "pactl")):
+            self.run_.side_effect = error
+            self.assertEqual(sound.volume_now(settings), 60, error)
+        self.run_.reset_mock()
+        self.assertEqual(sound.volume_now({"soundVolume": 60, "soundVolumes": {}}), 60)
+        self.run_.assert_not_called()
 
 
 if __name__ == "__main__":

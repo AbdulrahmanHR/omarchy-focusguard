@@ -23,6 +23,7 @@
     "standMinutes": 60,
     "soundEnabled": true,
     "soundVolume": 60,
+    "soundVolumes": {},
     "soundProfile": "gentle"
   },
   "studyKeywords": [],
