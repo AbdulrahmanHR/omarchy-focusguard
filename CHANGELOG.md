@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.7.1] - 2026-12-30
 
+### Added
+- **Guide:** a button in the Dashboard that says in a few lines what to do on each page, and what to ignore. It never opens by itself.
+
+### Changed
+- Teach no longer shows a number to work through.
+
 ### Fixed
 - Labelling something could still close a window with no warning, for example after an undo, or for a game that was only getting reminders. A label or setting that uses up a limit, or lets it close a window, now always gives five minutes to save.
 - Earning a little Chill Bank time no longer buys another five minutes, and a limit written by hand without an id is enforced.

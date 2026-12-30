@@ -279,6 +279,14 @@ class TestWebFiles(unittest.TestCase):
         for activity in core.ACTIVITIES:
             self.assertNotIn(f'"{activity}"', web["app.js"], "activities come from the server")
 
+    def test_guide_covers_every_page_and_names_the_real_button(self) -> None:
+        views = re.findall(r'data-view="(\w+)"', (PLUGIN_DIR / "web/index.html").read_text("utf-8"))
+        app = (PLUGIN_DIR / "web/app.js").read_text("utf-8")
+        guide = re.search(r"const GUIDE = \{(.*?)\n  \};", app, re.S).group(1)
+        self.assertEqual(re.findall(r'^    (\w+): "\S', guide, re.M), views)
+        strings = json.loads((PLUGIN_DIR / "i18n/en.json").read_text("utf-8"))
+        self.assertIn(f'press {strings["session.start"]}."', app)
+
 
 class TestServer(TempDirCase):
     def setUp(self) -> None:

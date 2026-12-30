@@ -60,7 +60,7 @@ p.error { color: var(--red-text); font-size: 14px; }
 }
 
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-main:focus, .group:focus { outline: none; }
+main:focus, .group:focus, .guide:focus { outline: none; }
 ::selection { background: color-mix(in srgb, var(--accent) 40%, transparent); }
 
 /* ---------- Page ---------- */
@@ -70,7 +70,7 @@ main:focus, .group:focus { outline: none; }
   border-bottom: 1px solid var(--line);
 }
 .topbar-in, main { max-width: 1160px; margin: 0 auto; padding-inline: 28px; }
-.topbar-in { display: flex; align-items: center; gap: 24px; height: 56px; }
+.topbar-in { position: relative; display: flex; align-items: center; gap: 24px; height: 56px; }
 .brand { display: flex; align-items: center; gap: 9px; color: var(--accent-text); }
 .brand-name { color: var(--fg); font-weight: 600; }
 .tabs { display: flex; align-self: stretch; gap: 4px; margin-right: auto; }
@@ -83,10 +83,6 @@ main:focus, .group:focus { outline: none; }
 .tab:hover { color: var(--fg); }
 .tab[aria-current] { color: var(--fg); border-bottom-color: var(--accent); }
 .tab:focus-visible { outline-offset: -4px; border-radius: var(--radius); }
-.count {
-  min-width: 21px; padding: 0 6px; border-radius: 11px;
-  background: var(--raised); color: var(--fg); font-size: 12.5px; line-height: 21px; text-align: center;
-}
 .skip-link { position: absolute; left: 12px; top: -60px; z-index: 40; padding: 8px 14px; background: var(--accent); color: var(--on-accent); border-radius: var(--radius); }
 .skip-link:focus { top: 10px; }
 
@@ -249,6 +245,17 @@ select.input option, select.input optgroup { background: var(--surface); color: 
 .menu button:focus-visible { outline-offset: -2px; }
 .menu .icon-check { margin-left: auto; flex: none; color: var(--accent-text); }
 .menu .icon-undo { width: 12px; margin: 0 -1px; }
+
+/* Hangs from the top bar, so it stays in place while the page scrolls. */
+.guide {
+  position: absolute; top: calc(100% + 6px); right: 28px; width: 380px; max-width: calc(100% - 32px); max-height: calc(100vh - 72px); overflow: auto;
+  display: grid; gap: 12px; padding: 18px 20px 20px;
+  background: var(--raised); border: 1px solid var(--edge); border-radius: 12px; box-shadow: 0 14px 40px rgb(0 0 0 / 0.38);
+  animation: arrive 110ms ease-out;
+}
+.guide ol { display: grid; gap: 8px; margin: 0; padding-left: 20px; }
+.guide li::marker { color: var(--muted); }
+.guide-page { display: grid; gap: 2px; padding-top: 12px; border-top: 1px solid var(--line); }
 
 /* ---------- Showing more ---------- */
 .more > summary {
@@ -471,6 +478,8 @@ label.row-label { cursor: pointer; }
   .topbar-in, main { padding-inline: 16px; }
   .topbar-in { gap: 8px; }
   .brand-name { display: none; }
+  #btn-guide { padding: 0 8px; }
+  .guide { right: 16px; }
   .tab { padding: 0 9px; }
   h1 { font-size: 28px; }
   main { padding-top: 22px; }
@@ -489,6 +498,10 @@ label.row-label { cursor: pointer; }
   .row:has(.slider, .seg) .row-control { justify-content: flex-start; flex-direction: row-reverse; justify-content: flex-end; }
   .form { padding: 14px; }
   .banner { flex-wrap: wrap; }
+}
+@media (max-width: 460px) {
+  .brand { display: none; }
+  .tab { padding: 0 6px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

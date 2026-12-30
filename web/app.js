@@ -505,6 +505,42 @@
     }
   }
 
+  // ---------- Guide: only opens when asked ----------
+  const GUIDE = {
+    today: "The bars show when you focused and when you chilled. If the label beside an app is wrong, press it and pick another.",
+    trends: "How your week or month went. There is nothing to do here.",
+    teach: "Answer as many or as few as you like. Each answer makes later guesses better.",
+    settings: "Only for when something bothers you. Sessions, Sounds and Limits are the ones worth knowing.",
+  };
+
+  function closeGuide() {
+    const guide = $("guide");
+    if (guide.hidden) return;
+    if (guide.contains(document.activeElement)) $("btn-guide").focus();
+    guide.hidden = true;
+    $("btn-guide").setAttribute("aria-expanded", "false");
+  }
+
+  function toggleGuide() {
+    const guide = $("guide");
+    if (!guide.hidden) {
+      closeGuide();
+      return;
+    }
+    clear(guide,
+      el("h2", { id: "guide-title" }, "You can ignore most of this"),
+      el("p", null, "FocusGuard counts by itself. Nothing here has to be done."),
+      el("ol", null,
+        el("li", null, "To see your day, open Today. The big number is your focus time."),
+        el("li", null, "If it asks what something was, press one button. Skipping is fine."),
+        el("li", null, "To start working, click the target icon in the bar and press Start.")),
+      el("div", { class: "guide-page" }, el("h3", null, "On this page"), el("p", null, GUIDE[state.view])));
+    guide.hidden = false;
+    guide.scrollTop = 0;
+    $("btn-guide").setAttribute("aria-expanded", "true");
+    guide.focus();
+  }
+
   function focusTarget(key) {
     if (document.activeElement && document.activeElement !== document.body) return;
     const view = $("view-" + state.view);
@@ -1038,25 +1074,20 @@
   function renderTeach() {
     const guesses = state.review?.reviewQueue || [];
     const queue = guesses.filter(isUnsure);
-    const badge = $("teach-count");
-    badge.textContent = String(queue.length);
-    badge.hidden = queue.length === 0;
-    badge.setAttribute("aria-label", plural(queue.length, "window") + " to check");
     if (!state.review) {
       show("teach", state.failed.review ? problem(state.failed.review.what, state.failed.review.err, loadReview) : loading());
       return;
     }
-    const open = queue.filter((item) => !state.skipped.has(targetKey(queueTarget(item))));
-    const item = open[0];
+    const item = queue.find((q) => !state.skipped.has(targetKey(queueTarget(q))));
     const ui = (state.lists.teach ||= { all: false });
     show("teach",
       el("header", { class: "view-head" }, el("div", null,
         el("h1", null, item ? "What was this?" : queue.length ? "That is all for now" : "Nothing to check"),
         el("p", { class: "lead" }, item ? "FocusGuard learns from each answer and corrects past time too."
-          : queue.length ? "You skipped " + plural(queue.length, "window") + "." : "FocusGuard is sure about what you did this week."))),
+          : queue.length ? "You skipped the rest, and that is fine." : "FocusGuard is sure about what you did this week."))),
       state.config?.ml?.enabled === false ? el("p", { class: "note" }, "Guessing is off, so answers for one page only correct the past. ",
         el("a", { href: "#settings/guessing" }, "Turn it on in Settings")) : null,
-      item ? reviewCard(item, open.length) : null,
+      item ? reviewCard(item) : null,
       queue.length && !item ? el("div", { class: "actions" }, button("Show skipped windows", () => { state.skipped.clear(); renderTeach(); })) : null,
       guesses.length ? el("div", { class: "review-all" },
         button(ui.all ? "Hide the list" : "Show the latest guesses", () => { ui.all = !ui.all; renderTeach(); }, { "aria-expanded": String(ui.all), data: { focus: "teach-all" } }),
@@ -1068,7 +1099,7 @@
       learnedSection());
   }
 
-  function reviewCard(item, left) {
+  function reviewCard(item) {
     const guess = (!item.predictedActivityUnsure && item.predictedActivity) || item.predictedGroup;
     // Named after the app, so the choice survives a refresh but not a new question.
     const all = item.browser ? null : toggle({ id: "whole-app " + targetKey(queueTarget(item)) });
@@ -1086,7 +1117,7 @@
         + (because ? " because of: " + because : "") + ".") : null,
       el("div", { class: "review-foot" },
         all ? el("label", { class: "switch-line", for: all.id }, all, el("span", null, "Use my answer for all of " + item.name)) : el("span"),
-        el("span", { class: "quiet" }, left + " left"),
+        el("span", { class: "quiet" }, "Stop whenever you like"),
         button("Skip", () => { state.skipped.add(targetKey(queueTarget(item))); renderTeach(); $("view-teach").querySelector("[data-focus=skip]")?.focus(); }, { data: { focus: "skip" } })));
   }
 
@@ -1902,6 +1933,7 @@
     closeMenu();
     hideTip();
     if (view !== state.view) {
+      closeGuide();
       state.view = view;
       for (const v of VIEWS) $("view-" + v).hidden = v !== view;
       for (const tab of document.querySelectorAll(".tab")) {
@@ -1928,8 +1960,17 @@
       $("main").focus();
     });
     $("menu").addEventListener("keydown", menuKeys);
+    $("btn-guide").addEventListener("click", toggleGuide);
+    document.addEventListener("keydown", (evt) => {
+      if (evt.key === "Escape") closeGuide();
+    });
+    $("guide").addEventListener("focusout", (evt) => {
+      const to = evt.relatedTarget; // Nothing, when another window is in front.
+      if (to && to !== $("btn-guide") && !$("guide").contains(to)) closeGuide();
+    });
     document.addEventListener("pointerdown", (evt) => {
       if (!$("menu").contains(evt.target) && !menuAnchor?.contains(evt.target)) closeMenu();
+      if (!$("guide").contains(evt.target) && !$("btn-guide").contains(evt.target)) closeGuide();
     });
     window.addEventListener("scroll", () => { closeMenu(); hideTip(); }, { passive: true });
     window.addEventListener("resize", () => { closeMenu(); hideTip(); });
