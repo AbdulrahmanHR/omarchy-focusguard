@@ -134,12 +134,14 @@ Item {
     return sendCommand(msg)
   }
 
-  // A group or activity name the daemon knows, or "auto". It also knows the
-  // user's own ids ("my-...") after they are removed, so those go through.
+  // A group or activity name the daemon knows, or "auto". A label can be given
+  // by the name the user sees. The daemon also knows the user's own ids ("my-...") after they are removed, so those go through.
   function overrideName(name) {
     var known = ["focus", "chill", "neutral", "gaming", "chilling", "work", "play", "productivity", "leisure"]
     known = known.concat(Shared.builtinActivities().concat(root.activities).map(function(a) { return a.id }))
-    var wanted = String(name || "").toLowerCase()
+    var wanted = String(name || "").trim().toLowerCase()
+    var named = root.activities.filter(function(a) { return String(a.label || "").toLowerCase() === wanted })
+    if (wanted && named.length) return named[0].id
     return known.indexOf(wanted) < 0 && wanted.indexOf("my-") !== 0 ? "auto" : wanted
   }
 

@@ -1647,7 +1647,7 @@
       const into = labelSelect(options, a.group === "neutral" ? "" : (others().filter((o) => o.builtin).pop() || others()[0])?.id);
       const warning = el("p", { hidden: true });
       const warn = () => {
-        const closing = (state.config?.limits || []).filter((r) => r.enabled !== false && r.matchType === "group" && into.value && groupId(r.pattern) === into.value && closesWindows(r, state.config));
+        const closing = (state.config?.limits || []).filter((r) => r.enabled !== false && r.matchType === "group" && into.value && covers(r.pattern, into.value) && closesWindows(r, state.config));
         warning.hidden = !closing.length;
         warning.textContent = "This time will also count toward " + closing.map((r) => "“" + inline(r.name || "a limit") + "”").join(" and ") + ", which can close windows.";
       };
@@ -1720,6 +1720,17 @@
     const old = { focus: "work", work: "work", productivity: "work", chill: "play", leisure: "play", play: "play", neutral: "neutral" };
     const known = state.activities.find((a) => a.id === word || a.aliases?.includes(word));
     return known ? known.id : old[word] || null;
+  }
+
+  // Whether a limit on this pattern counts this label. Hand-written ones may name several.
+  function covers(pattern, id) {
+    const one = groupId(pattern);
+    if (one) return one === id;
+    try {
+      return new RegExp(pattern, "i").test(id);
+    } catch {
+      return false;
+    }
   }
 
   // What a rule is about, in terms of the form: a kind and a plain value.

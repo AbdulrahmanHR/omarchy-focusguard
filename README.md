@@ -169,7 +169,7 @@ focusguard labels restore writing                 # Back, with its past time
 
 FocusGuard starts with ten activity labels. Change them in the **Dashboard** or with `focusguard labels`; the popup shows the ones you have:
 
-- **Add** up to six labels per group. The group (Focus, Chill, or Not counted) stays as it is; to change it, remove the label and add it again.
+- **Add** labels, up to six in each group with the built-in ones. The group (Focus, Chill, or Not counted) stays as it is; to change it, remove the label and add it again.
 - **Rename** any label. Limits and history follow.
 - **Remove** any label, as long as Focus and Chill keep one each. Nothing is deleted: you choose which label its time counts as, and putting it back brings its past time and learning back.
 
