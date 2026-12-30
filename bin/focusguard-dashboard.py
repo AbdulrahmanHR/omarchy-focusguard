@@ -13,6 +13,7 @@ import argparse
 import datetime as _dt
 import inspect
 import json
+import math
 import os
 import re
 import shutil
@@ -37,7 +38,9 @@ WEB_DIR = PLUGIN_DIR / "web"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import focusguard_core  # noqa: E402
 import focusguard_sound  # noqa: E402
+from focusguard_apps import _desktop_dirs  # noqa: E402
 from focusguard_core import (  # noqa: E402
     ACTIVITIES,
     DB_PATH,
@@ -48,6 +51,7 @@ from focusguard_core import (  # noqa: E402
     VALID_ACTIONS,
     VALID_MATCH_TYPES,
     VALID_RULE_MODES,
+    activity_in_name,
     config_lock,
     ensure_config,
     local_day_bounds,
@@ -56,12 +60,16 @@ from focusguard_core import (  # noqa: E402
     range_bounds,
     rule_matches,
     save_config,
+    settled_activity,
 )
 
 try:
-    from focusguard_ml import PersonalClassifier  # noqa: E402
+    from focusguard_ml import PersonalClassifier, shows_pages  # noqa: E402
 except ImportError:
     PersonalClassifier = None  # type: ignore[assignment,misc]
+
+    def shows_pages(app: str) -> bool:
+        return False
 
 
 DEFAULT_HOST = "127.0.0.1"
@@ -173,41 +181,102 @@ def _color_distance(a: str, b: str) -> float:
     return 100.0 * sum((x - y) ** 2 for x, y in zip(_oklab(a), _oklab(b))) ** 0.5
 
 
-def _second_shade(color: str, surface: str) -> str:
-    """A clearly different shade of a group's color, for the second of its two activities."""
-    shades = []
-    for pole in ("#000000", "#ffffff"):
-        steps = [_mix(pole, color, step / 20) for step in range(1, 20)]
-        shades += [c for c in steps if _color_distance(c, color) >= 18.0][:1]
-    if not shades:
-        return _readable(color, [surface])
-    # The darker one keeps more of the color, so it wins if it can be seen.
-    return next((c for c in shades if _contrast(c, surface) >= 3.0), max(shades, key=lambda c: _contrast(c, surface)))
+def _oklch_hex(light: float, chroma: float, hue: float) -> Optional[str]:
+    """The sRGB color at this OKLCH point, or None if screens cannot show it."""
+    a, b = chroma * math.cos(hue), chroma * math.sin(hue)
+    l, m, s = (
+        (light + ka * a + kb * b) ** 3
+        for ka, kb in ((0.3963377774, 0.2158037573), (-0.1055613458, -0.0638541728), (-0.0894841775, -1.2914855480))
+    )
+    linear = (
+        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+    )
+    if any(c < -0.002 or c > 1.002 for c in linear):
+        return None
+    encoded = (12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055 for c in (min(1.0, max(0.0, c)) for c in linear))
+    return "#" + "".join(f"{round(c * 255):02x}" for c in encoded)
+
+
+def _shades(color: str, surface: str, count: int, others: List[str]) -> List[str]:
+    """The group's own color, then count - 1 relatives that can be told apart from it and each other.
+
+    Relatives stay near the group's hue and can be seen on the surface (3:1).
+    others are colors drawn beside them, which none of them may look like.
+    """
+    first = _readable(color, [surface], 3.05)
+    light, a, b = _oklab(first)
+    chroma, hue = math.hypot(a, b), math.atan2(b, a)
+
+    def hue_gap(other: str) -> float:
+        _, oa, ob = _oklab(other)
+        if math.hypot(oa, ob) < 0.04:
+            return math.pi  # A gray has no hue to come close to.
+        return abs((math.atan2(ob, oa) - hue + math.pi) % (2 * math.pi) - math.pi)
+
+    reach = min([math.radians(38), *(hue_gap(o) * 0.4 for o in others)])
+    grid: Dict[str, float] = {}
+    for step in range(10):
+        for turn in (0.0, -0.5, 0.5, -1.0, 1.0):
+            for part in (0.8, 0.55):  # Quieter than the group's own color.
+                shade = _oklch_hex(0.34 + step * 0.06, chroma * part, hue + turn * reach)
+                if shade and shade not in grid and _contrast(shade, surface) >= 3.0:
+                    grid[shade] = abs(turn) + abs(0.34 + step * 0.06 - light)
+    apart = {c: far for c, far in grid.items() if all(_color_distance(c, o) >= 12.0 for o in others)}
+    if len(apart) >= 3 * count:  # Not so in a theme whose red and green are nearly one color.
+        grid = apart
+    chosen = [first]
+    while len(chosen) < count and grid:
+        gaps = {c: min(_color_distance(c, seen) for seen in chosen) for c in grid}
+        # The nearest relative that is different enough, or else the most different one.
+        enough = next((clear for wanted in (18.0, 15.0) if (clear := [c for c in grid if gaps[c] >= wanted])), None)
+        best = min(enough, key=lambda c: grid[c]) if enough else max(grid, key=lambda c: gaps[c])
+        del grid[best]
+        chosen.append(best)
+    return (chosen * count)[:count]
+
+
+def _quiet_shades(color: str, surface: str, count: int, others: List[str]) -> List[str]:
+    """Faintly tinted grays for time that does not count: quiet, but not all one gray."""
+    grid = []
+    for light in (0.60, 0.70, 0.80, 0.50, 0.42):
+        for turn in range(12):
+            shade = _oklch_hex(light, 0.05, turn * math.pi / 6)
+            if shade and _contrast(shade, surface) >= 3.0 and all(_color_distance(shade, o) >= 12.0 for o in others):
+                grid.append(shade)
+    chosen = [color]
+    while len(chosen) <= count and grid:
+        best = max(grid, key=lambda c: min(_color_distance(c, seen) for seen in chosen))
+        grid.remove(best)
+        chosen.append(best)
+    return ((chosen[1:] or [color]) * count)[:count]
 
 
 def _derived_theme(base: Dict[str, str], neutral_candidates: List[str]) -> Dict[str, str]:
-    """Add the neutral color, the activity shades, and the text-safe version of each color."""
+    """Add the neutral color and the text-safe version of each color."""
     bg, surface, fg = base["bg"], base["surface"], base["fg"]
+    raised = _mix(fg, surface, 0.06)  # The strongest --surface-* step in styles.css.
+    selected = _mix(base["accent"], surface, 0.16)  # A chosen option.
+    panels = [bg, surface, raised, _mix(surface, "#000000", 0.96)]
+    muted = _readable(base["muted"], panels + [selected])
 
-    # Neutral is drawn beside Focus and Chill, so it may not look like either.
+    # Neutral is drawn beside Focus and Chill, so it may not look like either. It
+    # is time that does not count, so a quiet gray comes before any real color.
+    neutral_candidates = [_readable(base["muted"], [surface], 3.05), _mix(fg, surface, 0.5), *neutral_candidates]
+
     def apart(color: str) -> float:
         return min(_color_distance(color, base["green"]), _color_distance(color, base["red"]))
 
     visible = [c for c in neutral_candidates if _contrast(c, surface) >= 2.0] or neutral_candidates
     neutral = next((c for c in visible if apart(c) >= 15.0), max(visible, key=apart))
 
-    raised = _mix(fg, surface, 0.06)  # The strongest --surface-* step in styles.css.
-    selected = _mix(base["accent"], surface, 0.16)  # An active nav item or mode card.
-    panels = [bg, surface, raised, _mix(surface, "#000000", 0.96)]
     theme = {**base, "neutral": neutral, "color-scheme": "dark" if _luminance(bg) < _luminance(fg) else "light"}
-    theme["muted"] = _readable(base["muted"], panels + [selected])
+    theme["muted"] = muted
     for name in ("accent", "green", "red", "yellow", "neutral"):
-        # 26% is the strongest tint of itself that a color is written on. Yellow
-        # is the badge, which can sit on the active nav item.
-        tint = _mix(theme[name], selected if name == "yellow" else raised, 0.26)
+        # 26% is the strongest tint of itself that a color is written on.
+        tint = _mix(theme[name], raised, 0.26)
         theme[f"{name}-text"] = _readable(theme[name], panels + [tint])
-    for name in ("green", "red"):
-        theme[f"{name}-2"] = _second_shade(theme[name], surface)
     for name in ("accent", "red"):
         theme[f"on-{name}"] = _readable(bg, [theme[name]])
     return theme
@@ -253,6 +322,276 @@ def load_omarchy_theme(theme_path: Path = THEME_PATH) -> Dict[str, str]:
     others = [parsed.get(a) or parsed.get(b) for a, b in (("color4", "blue"), ("color5", "magenta"), ("color6", "cyan"))]
     candidates = [base["accent"], *(c[:7] for c in others if c), base["muted"], base["fg"]]
     return _derived_theme(base, candidates)
+
+
+# The words the user sees for a group, and the theme color it is drawn in.
+GROUPS: Dict[str, Tuple[str, str]] = {
+    "work": ("Focus", "green"),
+    "play": ("Chill", "red"),
+    "neutral": ("Not counted", "neutral"),
+}
+
+
+def activity_list(theme: Dict[str, str]) -> Dict[str, List[Dict[str, Any]]]:
+    """The groups and every activity in them, each with its label and its own color."""
+    labels = getattr(focusguard_core, "ACTIVITY_LABELS", None) or {}
+    aliases = getattr(focusguard_core, "ACTIVITY_ALIASES", None) or {}
+    activities: List[Dict[str, Any]] = []
+    for group, (_, color) in GROUPS.items():
+        names = [name for name, parent in ACTIVITIES.items() if parent == group]
+        others = [theme[c] for _, c in GROUPS.values() if c != color]
+        if group == "neutral":
+            shades = _quiet_shades(theme[color], theme["surface"], len(names), others)
+        else:
+            shades = _shades(theme[color], theme["surface"], len(names), others)
+        activities += [
+            {
+                "id": name,
+                "label": str(labels.get(name) or name.replace("_", " ").capitalize()),
+                "group": group,
+                "color": shade,
+                "aliases": [alias for alias, meant in aliases.items() if meant == name],  # Also valid in a limit's pattern.
+            }
+            for name, shade in zip(names, shades)
+        ]
+    groups = [{"id": group, "label": label, "color": theme[color]} for group, (label, color) in GROUPS.items()]
+    return {"groups": groups, "activities": activities}
+
+
+_WEB_APP_RE = re.compile(r"^(?:brave|chrome|chromium|msedge|vivaldi|opera)-([^_/]+\.[^_/]+)(__?.*)$", re.IGNORECASE)
+_REVERSE_DNS_RE = re.compile(r"^(org|com|net|io|dev|app|me|de|xyz|be|tv|page)\.[^.]+\..", re.IGNORECASE)
+
+
+class AppNames:
+    """Turns a window's app id into the name its launcher shows.
+
+    The same exact matches as appLabel() in Shared.js: a guess can name the wrong app.
+    """
+
+    def __init__(self, folders: Optional[List[Path]] = None) -> None:
+        if folders is None:
+            folders = _desktop_dirs()
+        self._by_id: Dict[str, str] = {}
+        self._by_class: Dict[str, set] = {}
+        for folder in folders:
+            try:
+                files = sorted(folder.rglob("*.desktop"))
+            except OSError:
+                continue
+            for path in files:
+                entry_id = str(path.relative_to(folder))[: -len(".desktop")].replace("/", "-").lower()
+                if entry_id in self._by_id:
+                    continue  # An earlier folder overrides a later one.
+                name, window_class = self._read(path)
+                if not name:
+                    continue
+                self._by_id[entry_id] = name
+                if window_class:
+                    self._by_class.setdefault(window_class.lower(), set()).add(name)
+
+    @staticmethod
+    def _read(path: Path) -> Tuple[str, str]:
+        found = {"Name": "", "StartupWMClass": ""}
+        section = ""
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if line.startswith("["):
+                        if section == "[Desktop Entry]":
+                            break
+                        section = line
+                    elif section == "[Desktop Entry]" and "=" in line:
+                        key, value = (part.strip() for part in line.split("=", 1))
+                        if key == "Hidden" and value.lower() == "true":
+                            return "", ""
+                        if key in found and not found[key]:
+                            found[key] = value
+        except OSError:
+            pass
+        return found["Name"][:80], found["StartupWMClass"]
+
+    def label(self, app: str) -> str:
+        app = (app or "").strip()
+        if not app:
+            return "No window open"
+        if app.lower() in self._by_id:
+            return self._by_id[app.lower()]
+        web = _WEB_APP_RE.match(app)
+        # Omarchy's own terminal windows are shared by several launchers.
+        if not app.startswith("org.omarchy."):
+            wanted = [app.lower()] + ([f"chrome-{web[1]}{web[2]}".lower()] if web else [])
+            names = set().union(*(self._by_class.get(w, ()) for w in wanted))
+            if len(names) == 1:
+                return names.pop()
+        if web:
+            site = re.sub(r"^(www|web|app)\.", "", web[1], flags=re.IGNORECASE)
+            return "Local page" if re.fullmatch(r"[\d.]+", site) else site
+        if re.match(r"(?i)^steam_app_", app):
+            return "Steam game"
+        name = app.split(".")[-1] if _REVERSE_DNS_RE.match(app) else app
+        name = re.sub(r"(?i)\.(exe|x86_64|x86|appimage|bin|sh|py)$", "", name)
+        name = re.sub(r"[-_]+", " ", name)
+        name = re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=\d)(?=[A-Z][a-z])", " ", name).strip() or app
+        return " ".join(w if w != w.lower() else w[:1].upper() + w[1:] for w in name.split())
+
+
+_app_names: Optional[AppNames] = None
+
+
+def app_names(fresh: bool = False) -> AppNames:
+    """The names, read once per page load: apps get installed while the server runs."""
+    global _app_names
+    if fresh or _app_names is None:
+        _app_names = AppNames()
+    return _app_names
+
+
+def is_browser(app: str) -> bool:
+    """Whether this app holds unrelated pages, so one label cannot fit all of it."""
+    return shows_pages(app) and "__" not in (app or "")
+
+
+APP_LABEL_ID = "app-label:"
+APP_LABEL_PRIORITY = 1000  # Over every other app rule.
+
+
+def app_label(cfg: Dict[str, Any], app: str) -> Optional[str]:
+    """What the user said a whole app is: an activity, or a group."""
+    key = APP_LABEL_ID + (app or "").strip().lower()
+    for category in cfg.get("categories", []):
+        if isinstance(category, dict) and category.get("id") == key:
+            return normalize_activity(category.get("activity")) or normalize_group(category.get("group"))
+    return None
+
+
+def _app_label_category(cfg: Dict[str, Any], app: str, group: str, activity: Optional[str], is_game: bool) -> str:
+    """The category a labelled app belongs to.
+
+    Limits find a category by its name, so an app stays in the one that already
+    covers it, as long as that is the same kind of thing. A game joins the user's
+    category for games, as Classifier.decide() does.
+    """
+    def activity_of(category: Dict[str, Any]) -> Optional[str]:
+        fitting = [a for a, parent in ACTIVITIES.items() if parent == group]
+        return normalize_activity(category.get("activity")) or activity_in_name(category.get("name"), fitting)
+
+    own = [c for c in cfg["categories"] if isinstance(c, dict) and c.get("name") and normalize_group(c.get("group")) == group
+           and not str(c.get("id") or "").startswith(APP_LABEL_ID)]
+    own.sort(key=lambda c: -int(c.get("priority") or 0))
+    for category in own:
+        try:
+            covers = bool(category.get("appRegex")) and re.search(category["appRegex"], app) is not None
+        except re.error:
+            continue
+        if covers and activity in (None, activity_of(category)):
+            return str(category["name"])
+    if is_game and activity == "playing":
+        games = next((c for c in own if activity_of(c) == "playing"), None)
+        if games is not None:
+            return str(games["name"])
+    label = app_names().label(app)
+    name = label if group == "neutral" else f"{GROUPS[group][0]} > {label}"
+    # The activity belongs to the name, so no two apps may share one.
+    taken = {c.get("name") for c in cfg["categories"] if isinstance(c, dict)}
+    return f"{name} ({app})" if name in taken else name
+
+
+def _set_app_label(cfg: Dict[str, Any], app: str, label: Optional[str], is_game: bool = False) -> None:
+    """Keep a whole app's label as an app rule, or remove it with label None."""
+    app = app.strip()
+    key = APP_LABEL_ID + app.lower()
+    cfg["categories"] = [c for c in cfg.get("categories", []) if not (isinstance(c, dict) and c.get("id") == key)]
+    if label is None:
+        return
+    group = normalize_group(label) or "neutral"
+    activity = normalize_activity(label)
+    category: Dict[str, Any] = {
+        "id": key,
+        "app": app,
+        "name": _app_label_category(cfg, app, group, activity, is_game),
+        "group": group,
+        "priority": APP_LABEL_PRIORITY,
+        "appRegex": f"(?i)^{re.escape(app)}$",
+        "titleRegex": "",
+    }
+    if activity is not None:
+        category["activity"] = activity
+    cfg["categories"].append(category)
+
+
+def _forget_labels(ml: Any) -> None:
+    """Forget everything the user taught: the labels, and the apps labelled as a whole."""
+    ml.reset()
+    with config_lock():
+        cfg = ensure_config()
+        kept = [c for c in cfg.get("categories", []) if not str(isinstance(c, dict) and c.get("id") or "").startswith(APP_LABEL_ID)]
+        if len(kept) != len(cfg.get("categories", [])):
+            cfg["categories"] = kept
+            save_config(cfg)
+
+
+def _query_apps(store: ActivityStore, ml: Optional[Any], cfg: Dict[str, Any], start_ts: float, end_ts: float) -> List[Dict[str, Any]]:
+    """Time per app, split by label, with the pages (window titles) inside each."""
+    rows = store.conn.execute(
+        """
+        SELECT app, title, group_name, activity, category = 'Uncategorized' AS unsorted,
+            SUM(MIN(end_ts, ?) - MAX(start_ts, ?)) AS dur
+        FROM spans WHERE is_afk = 0 AND end_ts > ? AND start_ts < ?
+        GROUP BY app, title, group_name, activity, unsorted ORDER BY dur DESC
+        """,
+        (float(end_ts), float(start_ts), float(start_ts), float(end_ts)),
+    ).fetchall()
+    names = app_names()
+    apps: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        app, title, seconds = row["app"], row["title"], float(row["dur"] or 0.0)
+        label = (row["group_name"], settled_activity(row["activity"], row["group_name"]))
+        item = apps.setdefault(app, {"seconds": 0.0, "unsorted": 0.0, "parts": {}, "pages": {}})
+        # Unread counters and spinners change a title, not the page.
+        key = ml.window_key(app, title) if ml is not None else title.lower()
+        page = item["pages"].setdefault(key, {"title": title, "seconds": 0.0, "unsorted": 0.0, "parts": {}})
+        for target in (item, page):
+            target["seconds"] += seconds
+            target["unsorted"] += seconds if row["unsorted"] else 0.0
+            target["parts"][label] = target["parts"].get(label, 0.0) + seconds
+
+    def top_label(parts: Dict[Tuple[str, Optional[str]], float]) -> Dict[str, Any]:
+        group, activity = max(parts, key=lambda k: parts[k])
+        return {"group": group, "activity": activity}
+
+    result = []
+    for app, item in sorted(apps.items(), key=lambda kv: -kv[1]["seconds"])[:80]:
+        pages = sorted(item["pages"].values(), key=lambda p: -p["seconds"])
+        result.append(
+            {
+                "app": app,
+                "name": names.label(app),
+                "browser": is_browser(app),
+                **top_label(item["parts"]),
+                "taught": app_label(cfg, app) is not None,
+                "seconds": int(round(item["seconds"])),
+                "unsortedSec": int(round(item["unsorted"])),
+                "parts": [
+                    {"group": group, "activity": activity, "seconds": int(round(seconds))}
+                    for (group, activity), seconds in sorted(item["parts"].items(), key=lambda kv: -kv[1])
+                ],
+                "pageCount": sum(1 for p in pages if p["title"]),
+                "pages": [
+                    {
+                        "title": p["title"],
+                        **top_label(p["parts"]),
+                        "taught": bool(ml is not None and ml.has_user_label(app, p["title"])),
+                        "private": p["title"] == PRIVATE_WINDOW_TITLE,
+                        "seconds": int(round(p["seconds"])),
+                        "unsortedSec": int(round(p["unsorted"])),
+                    }
+                    for p in pages[:40]
+                    if p["title"]
+                ],
+            }
+        )
+    return result
 
 
 def _parse_date_str(date_str: Optional[str]) -> _dt.date:
@@ -439,6 +778,23 @@ def _validate_coach_config(coach: Any) -> Optional[str]:
     return None
 
 
+def _validate_away_config(data: Dict[str, Any]) -> Optional[str]:
+    """When no keyboard or mouse input counts as being away."""
+    def whole(value: Any, low: int, high: int) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+    if "afkTimeoutSeconds" in data and not whole(data["afkTimeoutSeconds"], 30, 3600):
+        return "Config 'afkTimeoutSeconds' must be a whole number between 30 and 3600."
+    presence = data.get("presence", {})
+    if not isinstance(presence, dict):
+        return "Config 'presence' must be an object."
+    if not isinstance(presence.get("detectWatching", True), bool):
+        return "Config 'presence.detectWatching' must be a boolean."
+    if not whole(presence.get("maxWatchMinutes", 0), 0, 600):
+        return "Config 'presence.maxWatchMinutes' must be a whole number between 0 and 600."
+    return None
+
+
 def _validate_config_payload(data: Any) -> Optional[str]:
     if not isinstance(data, dict):
         return "Config payload must be a JSON object."
@@ -486,7 +842,7 @@ def _item_key(item: Any) -> str:
 
 
 def _check_category_activity(category: Dict[str, Any]) -> None:
-    """A category may name one of the two activities of its own group."""
+    """A category may name one of the activities of its own group."""
     activity = category.get("activity")
     if activity in (None, ""):
         return
@@ -498,8 +854,17 @@ def _check_category_activity(category: Dict[str, Any]) -> None:
         fitting = " or ".join(a for a, parent in ACTIVITIES.items() if parent == group)
         raise ValueError(
             f"The activity '{name}' does not fit this category's group. "
-            + (f"Use {fitting}." if fitting else "A Neutral category has no activity.")
+            + (f"Use {fitting}." if fitting else "This group has no activities.")
         )
+
+
+def _check_patterns(item: Dict[str, Any], keys: Tuple[str, ...]) -> None:
+    """A pattern that does not compile would be skipped without a word."""
+    for key in keys:
+        try:
+            re.compile(item.get(key) or "")
+        except (re.error, TypeError) as exc:
+            raise ValueError(f"This pattern does not work: {item.get(key)!r} ({exc}).")
 
 
 def _check_list_item(list_name: str, item: Any) -> None:
@@ -514,6 +879,7 @@ def _check_list_item(list_name: str, item: Any) -> None:
         if normalize_group(item.get("group")) is None or normalize_activity(item.get("group")) is not None:
             raise ValueError("A category's group must be focus, chill, or neutral.")
         _check_category_activity(item)
+        _check_patterns(item, ("appRegex", "titleRegex"))
         return
     for key, allowed in (("mode", VALID_RULE_MODES), ("action", VALID_ACTIONS), ("matchType", VALID_MATCH_TYPES)):
         if key in item and item[key] not in allowed:
@@ -523,6 +889,7 @@ def _check_list_item(list_name: str, item: Any) -> None:
         raise ValueError("A rule's 'dailyMinutes' must be between 0 and 1440.")
     if not isinstance(item.get("schedule"), (dict, type(None))):
         raise ValueError("A rule's 'schedule' must be an object or null.")
+    _check_patterns(item, ("pattern",))
     if item.get("matchType") == "group" and not any(
         rule_matches(item, "", "", "", group, activity)
         for activity, group in (*ACTIVITIES.items(), (None, "neutral"))
@@ -591,7 +958,12 @@ def _apply_config_edit(config: Dict[str, Any], edit: Any) -> None:
         if ACTIVITIES.get(normalize_activity(updated.get("activity")) or "") != normalize_group(updated["group"]):
             updated.pop("activity", None)  # It belonged to the old group.
     # Only what changed is checked, so an odd hand-written rule can still be switched off.
-    _check_list_item(list_name, {"id": key, **changed} if list_name == "limits" else updated)
+    if list_name == "limits":
+        target = {"matchType": updated.get("matchType"), "pattern": updated.get("pattern")}
+        checked = {"id": key, **changed, **(target if {"matchType", "pattern"} & set(changed) else {})}
+    else:
+        checked = updated
+    _check_list_item(list_name, checked)
     if list_name == "categories":
         _store_category_activity(updated)
     items[found[0]] = updated
@@ -719,6 +1091,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/theme":
                 self._send_json(load_omarchy_theme())
+                return
+            if path == "/api/activities":
+                self._send_json(activity_list(load_omarchy_theme()))
+                return
+            if path == "/api/apps":
+                self._handle_apps()
                 return
             if path == "/api/overview":
                 self._handle_overview(qs)
@@ -849,33 +1227,55 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         start_ts, end_ts, day_start, day_end = _bounds_for_overview(range_name, anchor_date)
         cfg = ensure_config()
         daily_days = 30 if range_name == "month" else 7
+        names = app_names(fresh=True)
 
         with ActivityStore() as store:
+            ml = _make_ml(store)
             summary = store.query_summary(start_ts, end_ts)
             day_summary = summary if range_name == "today" else store.query_summary(day_start, day_end)
             pb = PlayBank.compute(day_summary["workSec"], day_summary["playSec"], cfg)
             categories = store.query_categories(start_ts, end_ts)
-            top_apps = store.query_top_apps(start_ts, end_ts, limit=12)
-            top_titles = store.query_top_titles(start_ts, end_ts, limit=12)
-            hourly = store.query_hourly(start_ts, end_ts)
+            apps = _query_apps(store, ml, cfg, start_ts, end_ts)
             # The timeline draws one day, whatever range the totals cover.
             timeline = _query_timeline(store, day_start, day_end)
             daily = _query_daily_series(store, daily_days, anchor_date)
+            streaks = store.query_insights(days=1 if range_name == "today" else daily_days, now_ts=max(day_start, day_end - 1))["streaks"]
+            first = store.conn.execute("SELECT MIN(start_ts) FROM spans").fetchone()[0]
+        for span in timeline:
+            span["name"] = names.label(span["app"])
 
         self._send_json(
             {
                 "range": range_name,
                 "date": anchor_date.isoformat(),
+                "firstDate": _dt.date.fromtimestamp(first).isoformat() if first else None,
                 "summary": summary,
                 "playBank": _format_play_bank(pb),
                 "categories": categories,
-                "topApps": top_apps,
-                "topTitles": top_titles,
+                "apps": apps,
                 "timeline": timeline,
                 "daily": daily,
-                "hourly": hourly,
+                "streaks": streaks,
             }
         )
+
+    def _handle_apps(self) -> None:
+        """Every app seen lately, to choose from when making a rule, and the apps the user labelled."""
+        cfg = ensure_config()
+        names = app_names()
+        with ActivityStore() as store:
+            seen = [r[0] for r in store.conn.execute(
+                "SELECT app FROM spans WHERE is_afk = 0 AND app != '' GROUP BY app ORDER BY SUM(end_ts - start_ts) DESC LIMIT 200"
+            )]
+        # A labelled app stays on the list when its history is gone, or its label could not be found again.
+        known = {app.strip().lower() for app in seen}
+        for category in cfg.get("categories", []):
+            key = str(category.get("id") or "") if isinstance(category, dict) else ""
+            if key.startswith(APP_LABEL_ID) and key.removeprefix(APP_LABEL_ID) not in known:
+                seen.append(str(category.get("app") or key.removeprefix(APP_LABEL_ID)))
+        self._send_json({"apps": [
+            {"app": app, "name": names.label(app), "browser": is_browser(app), "label": app_label(cfg, app)} for app in seen
+        ]})
 
     @staticmethod
     def _days_param(qs: Dict[str, List[str]]) -> int:
@@ -909,6 +1309,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     "ml": ml.stats() if ml is not None else None,
                     "suggestions": [],
                 }
+        for item in (*result.get("distractionTriggers", []), *result.get("reviewQueue", [])):
+            item["name"] = app_names().label(item["app"])
+            item["browser"] = is_browser(item["app"])
         self._send_json(result)
 
     def _handle_ml_teach(self, body: Any) -> None:
@@ -922,10 +1325,17 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if title == PRIVATE_WINDOW_TITLE:
             raise ValueError("Private windows are never learned from.")
 
-        # An activity says more than its group, so it is kept as it is.
-        label = normalize_activity(body.get("label")) or normalize_group(body.get("label"))
-        if label is None:
-            raise ValueError(f"Invalid 'label'; expected {', '.join(ACTIVITIES)}, neutral, focus, or chill.")
+        scope = body.get("scope", "title")
+        if scope not in ("title", "app"):
+            raise ValueError("Invalid 'scope'; expected title or app.")
+        # "auto" takes the user's label back. An activity says more than its group, so it is kept as it is.
+        forget = body.get("label") == "auto"
+        label = None if forget else normalize_activity(body.get("label")) or normalize_group(body.get("label"))
+        if label is None and not forget:
+            raise ValueError(f"Invalid 'label'; expected {', '.join(ACTIVITIES)}, neutral, focus, chill, or auto.")
+        if scope == "app":
+            self._teach_app(app, label)
+            return
 
         now_dt = _dt.datetime.now()
         hour = int(body.get("hour", now_dt.hour)) % 24
@@ -938,20 +1348,69 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "Personal ML module is unavailable.")
                 return
 
-            ml.train_example(app, title, label, hour, dow, source="user")
+            key = ml.window_key(app, title)
+            previous = None
+            for row in store.conn.execute("SELECT app, title, label, activity FROM ml_examples ORDER BY id DESC"):
+                if ml.window_key(row["app"], row["title"]) == key:
+                    previous = normalize_activity(row["activity"]) or normalize_group(row["label"])
+                    break
+            if forget:
+                ml.forget(app, title)
+            else:
+                ml.train_example(app, title, label, hour, dow, source="user")
 
             relabeled = 0
             if relabel_history:
                 cfg = ensure_config()
                 clf = _make_classifier(cfg, ml)
-                decision = clf.decide(app, title, ml_model=ml, ml_config=cfg.get("ml"))
-                kept = decision["category"] if decision["source"] == "taught" else None
-                relabeled = store.relabel_events(app, title, label, kept, decision["activity"])
+                # The same page under other unread counters or spinners moves with it.
+                same = {row[0] for row in store.conn.execute("SELECT DISTINCT title FROM spans WHERE app = ? AND is_afk = 0", (app,))
+                        if ml.window_key(app, row[0]) == key} | {title}
+                if forget:
+                    # Labelled while guessing was off, time is marked by hand and would be skipped.
+                    store.conn.executemany(
+                        "UPDATE spans SET override_group = NULL WHERE app = ? AND title = ? AND category NOT LIKE '% Session'",
+                        [(app, t) for t in same],
+                    )
+                    relabeled += sum(store.rescore_uncertain(clf, ml, cfg.get("ml"), 0.0, (app, t)) for t in same)
+                else:
+                    decision = clf.decide(app, title, ml_model=ml, ml_config=cfg.get("ml"))
+                    kept = decision["category"] if decision["source"] == "taught" else None
+                    relabeled += sum(store.relabel_events(app, t, label, kept, decision["activity"]) for t in same)
                 day_start, _ = local_day_bounds(now_dt.timestamp())
                 relabeled += store.rescore_uncertain(clf, ml, cfg.get("ml"), day_start)
             stats = ml.stats()
 
-        self._send_json({"ok": True, "relabeled": relabeled, "ml": stats})
+        self._send_json({"ok": True, "relabeled": relabeled, "previous": previous, "ml": stats})
+
+    def _teach_app(self, app: str, label: Optional[str]) -> None:
+        """One label for all of an app, from now on and for its past time.
+
+        It is saved as an app rule, because a word vote could still lose to a
+        title. Pages the user labelled one by one keep their own label.
+        """
+        if not app:
+            raise ValueError("'app' is required to label a whole app.")
+        if is_browser(app):
+            raise ValueError("A browser shows many different pages, so label the page instead.")
+        with ActivityStore() as store:
+            ml = _make_ml(store)
+            is_game = ml is not None and ml.known_game(app)
+        with config_lock():
+            cfg = ensure_config()
+            previous = app_label(cfg, app)
+            _set_app_label(cfg, app, label, is_game)
+            save_config(cfg)
+
+        relabeled = kept = 0
+        with ActivityStore() as store:
+            ml = _make_ml(store)
+            clf = _make_classifier(cfg, ml)
+            for (title,) in store.conn.execute("SELECT DISTINCT title FROM spans WHERE app = ? AND is_afk = 0", (app,)).fetchall():
+                relabeled += store.rescore_uncertain(clf, ml, cfg.get("ml"), 0.0, (app, title))
+                kept += int(bool(title) and ml is not None and ml.has_user_label(app, title))
+            stats = ml.stats() if ml is not None else None
+        self._send_json({"ok": True, "relabeled": relabeled, "previous": previous, "keptPages": kept, "ml": stats})
 
     def _handle_ml_test(self, body: Any) -> None:
         if not isinstance(body, dict):
@@ -996,7 +1455,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             if ml is None:
                 self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "Personal ML module is unavailable.")
                 return
-            ml.reset()
+            _forget_labels(ml)
             stats = ml.stats()
         self._send_json({"ok": True, "ml": stats})
 
@@ -1018,10 +1477,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             elif target == "history":
                 deleted_spans = store.clear_history("all")
             elif target == "model":
-                ml.reset()
+                _forget_labels(ml)
             elif target == "all":
                 deleted_spans = store.clear_history("all")
-                ml.reset()
+                _forget_labels(ml)
             ml_stats = ml.stats() if ml is not None else None
 
         self._send_json(
@@ -1042,6 +1501,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 changes = body.get("changes", {})
                 if not isinstance(changes, dict):
                     raise ValueError("'changes' must be an object.")
+                # Only new values are checked, so an odd hand-written one does not stop other saves.
+                err_msg = _validate_away_config(changes)
+                if err_msg is not None:
+                    raise ValueError(err_msg)
                 config = ensure_config()
                 for key, value in changes.items():
                     if key in CONFIG_LISTS:
@@ -1061,8 +1524,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 if "edit" in body:
                     _apply_config_edit(config, body["edit"])
                 body = config
-            elif isinstance(body, dict) and isinstance(body.get("categories"), list):
-                for category in body["categories"]:
+            elif isinstance(body, dict):
+                err_msg = _validate_away_config(body)
+                if err_msg is not None:
+                    raise ValueError(err_msg)
+                for category in body["categories"] if isinstance(body.get("categories"), list) else []:
                     if isinstance(category, dict):
                         _check_category_activity(category)
             err_msg = _validate_config_payload(body)
