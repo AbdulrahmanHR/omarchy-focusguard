@@ -59,6 +59,8 @@ from focusguard_presence import AWAY, Gamepads, Presence, gather  # noqa: E402
 
 # How often the totals are re-sent while focus or chill time is running.
 STATUS_REFRESH_SECONDS = 60.0
+# How long a window stays open when its limit is reached without a warning before.
+CLOSE_GRACE_SECONDS = 300.0
 AWAY_STORE_SECONDS = 300.0
 # The database's user_version once history has been decided again: 4 in 1.6.0,
 # 5 for the ten activities.
@@ -302,6 +304,8 @@ class FocusGuardDaemon:
 
         self.span_start_ts = time.time()
         self.snoozed_until: Dict[str, float] = {}
+        # Limit -> when the user first heard of it today, and from when it may close windows.
+        self.close_from: Dict[str, Tuple[float, float]] = {}
         self.last_notify_at: Dict[str, float] = {}
         self.last_close_at: Dict[str, float] = {}
         self.last_alert: Dict[str, Any] = {
@@ -575,6 +579,7 @@ class FocusGuardDaemon:
         """Hand the coach the other running timers, which it saves with its own."""
         self.coach.extra = {
             "snoozed": self.snoozed_until, "overrides": self.app_overrides, "notified": self.last_notify_at,
+            "closeFrom": self.close_from,
         }
 
     def _restore_timers(self, now: float) -> None:
@@ -582,6 +587,7 @@ class FocusGuardDaemon:
         try:
             self.last_notify_at.update({str(k): float(v) for k, v in extra.get("notified", {}).items() if now - float(v) < 600.0})
             self.snoozed_until.update({str(k): float(v) for k, v in extra.get("snoozed", {}).items() if float(v) > now})
+            self.close_from.update({str(k): (float(told), float(at)) for k, (told, at) in extra.get("closeFrom", {}).items()})
             self.app_overrides.update(
                 {str(k): (str(g), float(t)) for k, (g, t) in extra.get("overrides", {}).items() if not 0.0 < float(t) <= now}
             )
@@ -686,6 +692,19 @@ class FocusGuardDaemon:
             return rule_matches(rule, self.active_app, self.active_title, self.active_category, self.active_group, None)
         return True
 
+    def _may_close_from(self, rule_id: str, now: float, wait: float) -> float:
+        """When this limit may start closing windows today; wait seconds from now if the user first hears of it now.
+
+        A limit normally warns first. It can also be reached all at once, when
+        a label or a changed setting moves time into it, and then nobody should
+        lose unsaved work.
+        """
+        told, close_from = self.close_from.get(rule_id, (0.0, 0.0))
+        if not local_day_bounds(now)[0] <= told <= now:
+            told, close_from = now, now + wait
+            self.close_from[rule_id] = (told, close_from)
+        return close_from
+
     def _evaluate_limits(self, now_ts: Optional[float] = None) -> Optional[float]:
         """Evaluate active window against limits, enforce if needed, return next_wakeup_sec."""
         now = now_ts if now_ts is not None else time.time()
@@ -723,7 +742,16 @@ class FocusGuardDaemon:
         status = decision["status"]
         rem = int(round(decision["remaining_sec"])) if decision["remaining_sec"] is not None else 0
 
+        closes_in = 0.0
         if status == "warn":
+            self._may_close_from(rule_id, now, min(CLOSE_GRACE_SECONDS, decision["remaining_sec"]))
+        elif status == "exceeded" and decision["should_close"]:
+            closes_in = max(0.0, self._may_close_from(rule_id, now, CLOSE_GRACE_SECONDS) - now)
+            if closes_in > 0:
+                rem = int(round(closes_in))
+                decision["next_wakeup_sec"] = min(closes_in, decision["next_wakeup_sec"] or closes_in)
+
+        if status == "warn" or closes_in > 0:
             level = "warn"
         elif status in ("exceeded", "blocked"):
             level = "blocked"
@@ -743,8 +771,8 @@ class FocusGuardDaemon:
                 cooldown = 300.0
                 urgency = "normal"
             else:
-                bucket = status
-                cooldown = 60.0
+                bucket = f"{status}-closing" if closes_in > 0 else status
+                cooldown = CLOSE_GRACE_SECONDS if closes_in > 0 else 60.0
                 urgency = "critical"
 
             notify_key = f"{rule_id}|{bucket}"
@@ -753,12 +781,13 @@ class FocusGuardDaemon:
                 self.last_notify_at[notify_key] = now
                 _send_notification(
                     f"FocusGuard: {rule_name}",
-                    decision["reason"] or f"{rule_name} limit triggered",
+                    f"{rule_name} is used up. This window closes in {max(1, round(closes_in / 60))} min, so save your work."
+                    if closes_in > 0 else decision["reason"] or f"{rule_name} limit triggered",
                     urgency=urgency,
                 )
                 _play_sound("warn" if status == "warn" else "limit", self.config.get("coach"))
 
-        if decision["should_close"]:
+        if decision["should_close"] and closes_in <= 0:
             close_key = self.active_address or self.active_app or "active"
             last_closed = self.last_close_at.get(close_key, 0.0)
             if now - last_closed >= 3.0:

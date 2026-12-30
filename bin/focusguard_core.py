@@ -255,7 +255,7 @@ def clean_presence(raw: Any) -> Dict[str, Any]:
 
 def clean_afk_timeout(raw: Any) -> int:
     """Seconds without input before looking whether the user left; 180 if it is not a number."""
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw != raw:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw != raw or raw <= 0:
         return 180
     return int(max(10, min(3600, raw)))
 
@@ -1111,6 +1111,7 @@ class ActivityStore:
             CREATE INDEX IF NOT EXISTS idx_spans_end ON spans(end_ts);
             CREATE INDEX IF NOT EXISTS idx_spans_window ON spans(app, title);
             CREATE TABLE IF NOT EXISTS app_hints (app TEXT PRIMARY KEY, activity TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS notes (name TEXT PRIMARY KEY, value REAL);
             """
             + COACH_SCHEMA
         )
@@ -1182,6 +1183,7 @@ class ActivityStore:
             and last["activity"] == act
             and 0.0 <= (start_ts - float(last["end_ts"])) <= 2.0
             and end_ts >= float(last["end_ts"])
+            and not float(last["end_ts"]) <= self._updated_ts() <= start_ts  # see rescore_from
         ):
             self._conn.execute(
                 "UPDATE spans SET end_ts = ? WHERE id = ?",
@@ -1782,7 +1784,6 @@ class ActivityStore:
 
     def note_update(self, now_ts: float) -> None:
         """Remember when an update changed how windows are decided."""
-        self._conn.execute("CREATE TABLE IF NOT EXISTS notes (name TEXT PRIMARY KEY, value REAL)")
         self._conn.execute("INSERT OR REPLACE INTO notes (name, value) VALUES ('updated_ts', ?)", (float(now_ts),))
         self._conn.commit()
 
@@ -1793,10 +1794,12 @@ class ActivityStore:
         would use up today's limits all at once, and a limit may close windows.
         """
         day_start, _ = local_day_bounds(now_ts)
-        if not self._conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notes'").fetchone():
-            return day_start
+        updated = self._updated_ts()
+        return max(day_start, updated) if updated <= now_ts else day_start
+
+    def _updated_ts(self) -> float:
         row = self._conn.execute("SELECT value FROM notes WHERE name = 'updated_ts'").fetchone()
-        return max(day_start, float(row[0])) if row and row[0] <= now_ts else day_start
+        return float(row[0]) if row else 0.0
 
     def fill_activities(self, classifier: "Classifier", ml_model: Any, ml_config: Optional[Dict[str, Any]]) -> None:
         """Give a current activity to spans without one, or with one from when there were four.

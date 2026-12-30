@@ -502,7 +502,7 @@ class TestLegacyCategoryRename(unittest.TestCase):
     def test_odd_away_settings_are_corrected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
-            for raw, want in ((None, 180), ("soon", 180), (True, 180), (0, 10), (240, 240), (float("inf"), 3600)):
+            for raw, want in ((None, 180), ("soon", 180), (True, 180), (0, 180), (5, 10), (240, 240), (float("inf"), 3600)):
                 path.write_text(json.dumps({"schemaVersion": 1, "afkTimeoutSeconds": raw, "presence": {"maxWatchMinutes": 0.5}}))
                 config = ensure_config(path)
                 self.assertEqual((config["afkTimeoutSeconds"], config["presence"]["maxWatchMinutes"]), (want, 1))
@@ -1222,8 +1222,70 @@ class TestDaemonLearning(unittest.TestCase):
             self.mod, "_send_notification"
         ):
             self.show("zxqv.exe", "Zxqv")
-            self.daemon._evaluate_limits()
+            self.daemon.close_from["a"] = (now, now)  # already warned
+            self.daemon._evaluate_limits(now)
             close.assert_called_once()
+
+    def test_a_limit_reached_all_at_once_leaves_time_to_save(self) -> None:
+        noon = dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+        store = self.daemon.store
+        store.record_span(noon - 3600, noon - 1, "zxqv", "Zxqv", "Uncategorized", "neutral", False)
+        self.daemon.config["limits"] = [
+            {"id": "g", "name": "Games", "enabled": True, "matchType": "category", "pattern": "^Chill > Gaming$",
+             "mode": "timer", "dailyMinutes": 45, "usePlayBank": False, "schedule": None, "action": "close"}
+        ]
+        self.daemon.config["categories"].append({"name": "Chill > Gaming", "group": "play", "priority": 90, "appRegex": "^zxqv$"})
+        self.daemon.classifier = Classifier(self.daemon.config["categories"])
+        self.daemon.span_start_ts = noon
+        with mock.patch.object(self.mod, "_close_window", return_value=True) as close, mock.patch.object(
+            self.mod, "_send_notification"
+        ) as note, mock.patch.object(self.mod, "_play_sound"):
+            self.show("zxqv", "Zxqv")
+            self.daemon._evaluate_limits(noon)
+            self.assertEqual(self.daemon.last_alert["level"], "none")
+
+            store.rescore_uncertain(self.daemon.classifier, self.daemon.ml_model, {}, 0.0)  # a label moved an hour
+            self.assertAlmostEqual(self.daemon._evaluate_limits(noon + 1), 300.0)
+            self.assertIn("closes in 5 min", note.call_args[0][1])
+            self.assertEqual((self.daemon.last_alert["level"], self.daemon.last_alert["remainingSec"]), ("warn", 300))
+            self.daemon._evaluate_limits(noon + 200)
+            note.assert_called_once()
+            close.assert_not_called()
+
+            # A restart does not start the wait again.
+            self.daemon._keep_timers()
+            self.daemon.coach.extra = json.loads(json.dumps(self.daemon.coach.extra))
+            self.daemon.close_from = {}
+            self.daemon._restore_timers(noon + 250)
+            self.daemon._evaluate_limits(noon + 301)
+            close.assert_called_once()
+            # The next day has its own warning.
+            self.assertGreater(self.daemon._may_close_from("g", noon + 90_000, 300.0), noon + 90_000)
+
+    def test_a_limit_that_warned_closes_on_time(self) -> None:
+        noon = dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+        self.daemon.config["limits"] = [
+            {"id": "g", "name": "Games", "enabled": True, "matchType": "app", "pattern": "^steam$",
+             "mode": "timer", "dailyMinutes": 10, "usePlayBank": False, "schedule": None, "action": "close"}
+        ]
+        with mock.patch.object(self.mod, "_close_window", return_value=True) as close, mock.patch.object(
+            self.mod, "_send_notification"
+        ), mock.patch.object(self.mod, "_play_sound"):
+            self.show("steam", "Steam")
+            self.daemon.span_start_ts = noon
+            for second in (0, 300, 540, 599):
+                self.daemon._evaluate_limits(noon + second)
+            close.assert_not_called()
+            self.daemon._evaluate_limits(noon + 600)
+            close.assert_called_once()
+
+    def test_time_is_not_joined_across_an_update(self) -> None:
+        store, base = self.daemon.store, time.time() - 1000
+        store.record_span(base, base + 100, "a", "t", "Uncategorized", "neutral", False)
+        store.note_update(base + 101)
+        store.record_span(base + 101.5, base + 200, "a", "t", "Uncategorized", "neutral", False)
+        store.record_span(base + 200, base + 300, "a", "t", "Uncategorized", "neutral", False)
+        self.assertEqual([round(r[0] - base, 1) for r in store.conn.execute("SELECT end_ts FROM spans ORDER BY id")], [100, 300])
 
     def test_an_app_is_looked_up_once_its_address_is_known(self) -> None:
         self.daemon.config["minDwellSeconds"] = 0
