@@ -2,2166 +2,1930 @@
 
 (() => {
   const SVG_NS = "http://www.w3.org/2000/svg";
-
-  const VIEW_META = {
-    overview: {
-      title: "Overview & Charts",
-      subtitle: "Real-time local activity analytics",
-    },
-    insights: {
-      title: "Insights & AI Model",
-      subtitle: "Focus sessions, reminders, distraction triggers, and local self-training classifier",
-    },
-    limits: {
-      title: "Limits & Controls",
-      subtitle: "Enforcement mode, focus sessions, Chill Bank, study keywords, and limit rules",
-    },
-    categories: {
-      title: "Categories",
-      subtitle: "Priority-ordered regex rules for window classification",
-    },
-    export: {
-      title: "Export & Data",
-      subtitle: "Download ActivityWatch JSON/CSV archives or clear stored data",
-    },
-  };
+  const VIEWS = ["today", "trends", "teach", "settings"];
 
   const state = {
-    view: "overview",
-    range: "today",
-    topListMode: "apps",
-    topSearch: "",
-    overview: null,
-    insights: null,
-    coach: null,
+    view: "",
+    date: "",
+    onToday: true,
+    days: 7,
+    groups: [],
+    activities: [],
     config: null,
     sounds: null,
-    heartbeatTimer: null,
+    apps: [],
+    day: null,
+    trends: null,
+    coach: null,
+    insights: null,
+    review: null,
+    failed: {},
+    dismissed: new Set(),
+    skipped: new Set(),
+    lists: {},
+    loadedAt: 0,
   };
 
-  // The two activities of each group, the first in the group's own color.
-  const ACTIVITIES = [
-    { id: "working", group: "work", label: "Working", color: "var(--green)" },
-    { id: "studying", group: "work", label: "Studying", color: "var(--green-2)" },
-    { id: "playing", group: "play", label: "Playing", color: "var(--red)" },
-    { id: "chilling", group: "play", label: "Chilling", color: "var(--red-2)" },
-  ];
+  // ---------- Building nodes (no innerHTML anywhere) ----------
+  const $ = (id) => document.getElementById(id);
 
-  // ---------- DOM & SVG Helpers (Safe, zero innerHTML) ----------
-  function el(tag, attrs, children) {
+  function append(node, children) {
+    for (const child of [children].flat(Infinity)) {
+      if (child === null || child === undefined || child === false) continue;
+      node.appendChild(typeof child === "object" ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  }
+
+  function el(tag, attrs, ...children) {
     const node = document.createElement(tag);
-    if (attrs) {
-      for (const [k, v] of Object.entries(attrs)) {
-        if (v === null || v === undefined || v === false) continue;
-        if (k === "className") node.className = String(v);
-        else if (k === "textContent") node.textContent = String(v);
-        else if (k === "dataset" && typeof v === "object") {
-          for (const [dk, dv] of Object.entries(v)) {
-            node.dataset[dk] = String(dv);
-          }
-        } else if (k.startsWith("on") && typeof v === "function") {
-          node.addEventListener(k.slice(2).toLowerCase(), v);
-        } else if (k in node && typeof v === "boolean") {
-          node[k] = v;
-        } else {
-          node.setAttribute(k, String(v));
-        }
-      }
+    for (const [key, value] of Object.entries(attrs || {})) {
+      if (value === null || value === undefined || value === false) continue;
+      if (key === "class") node.className = value;
+      else if (key === "data") Object.assign(node.dataset, value);
+      else if (key === "style") for (const [prop, v] of Object.entries(value)) node.style.setProperty(prop, v);
+      else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+      else node.setAttribute(key, value === true ? "" : String(value));
     }
-    if (children !== undefined && children !== null) {
-      const list = Array.isArray(children) ? children : [children];
-      for (const child of list) {
-        if (child === null || child === undefined || child === false) continue;
-        if (typeof child === "string" || typeof child === "number") {
-          node.appendChild(document.createTextNode(String(child)));
-        } else {
-          node.appendChild(child);
-        }
-      }
-    }
-    return node;
+    return append(node, children);
   }
 
-  function svgEl(tag, attrs, children) {
-    const node = document.createElementNS(SVG_NS, tag);
-    if (attrs) {
-      for (const [k, v] of Object.entries(attrs)) {
-        if (v === null || v === undefined) continue;
-        if (k === "textContent") node.textContent = String(v);
-        else node.setAttribute(k, String(v));
-      }
+  function clear(node, ...children) {
+    node.replaceChildren();
+    return append(node, children);
+  }
+
+  const ICONS = {
+    chevron: ["M9 6l6 6-6 6"],
+    down: ["M6 9l6 6 6-6"],
+    left: ["M15 6l-6 6 6 6"],
+    check: ["M5 12.5l4.5 4.5L19 7.5"],
+    close: ["M7 7l10 10", "M17 7L7 17"],
+    play: ["M8 5.5v13l10.5-6.5z"],
+    minus: ["M6 12h12"],
+    plus: ["M6 12h12", "M12 6v12"],
+    undo: ["M9 14L4 9l5-5", "M4 9h10a6 6 0 0 1 0 12h-3"],
+  };
+
+  function icon(name, size = 16) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    for (const [key, value] of Object.entries({
+      viewBox: "0 0 24 24", width: size, height: size, fill: "none", stroke: "currentColor", "stroke-width": 2,
+      "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true", class: "icon-" + name,
+    })) svg.setAttribute(key, value);
+    for (const d of ICONS[name]) {
+      const path = document.createElementNS(SVG_NS, "path");
+      path.setAttribute("d", d);
+      svg.appendChild(path);
     }
-    if (children !== undefined && children !== null) {
-      const list = Array.isArray(children) ? children : [children];
-      for (const child of list) {
-        if (child === null || child === undefined) continue;
-        node.appendChild(child);
-      }
-    }
-    return node;
+    return svg;
   }
 
-  function clearNode(node) {
-    while (node.firstChild) node.removeChild(node.firstChild);
-  }
+  const swatch = (color) => el("i", { class: "swatch", style: { background: color } });
 
-  function $(id) {
-    return document.getElementById(id);
-  }
-
-  // ---------- Formatting ----------
-  function fmtDuration(seconds) {
+  // ---------- Words and numbers ----------
+  function duration(seconds) {
     const s = Math.max(0, Math.round(Number(seconds) || 0));
-    if (s < 60) return s + "s";
+    if (s < 60) return s > 0 ? "<1m" : "0m";
     const h = Math.floor(s / 3600);
     const m = Math.floor((s % 3600) / 60);
-    if (h > 0) return h + "h " + String(m).padStart(2, "0") + "m";
-    return m + "m";
+    return h > 0 ? h + "h" + (m > 0 ? " " + m + "m" : "") : m + "m";
   }
 
-  function fmtMinutes(minutes) {
-    const m = Math.max(0, Number(minutes) || 0);
-    if (m < 1) return "0m";
-    return fmtDuration(Math.round(m * 60));
+  const minutes = (n) => duration(n * 60);
+  const percent = (part, whole) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
+  const plural = (n, one, many) => n + " " + (n === 1 ? one : many || one + "s");
+
+  function clock(ts) {
+    const d = new Date(ts * 1000);
+    return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
   }
 
-  function fmtClock(ts) {
-    const d = new Date(Number(ts) * 1000);
-    const hh = String(d.getHours()).padStart(2, "0");
-    const mm = String(d.getMinutes()).padStart(2, "0");
-    return hh + ":" + mm;
+  function localDate(iso) {
+    const [y, m, d] = String(iso).split("-").map(Number);
+    return new Date(y, m - 1, d);
   }
 
-  function groupLabel(group) {
-    const g = String(group || "neutral").toLowerCase();
-    if (g === "work" || g === "productivity") return "Focus";
-    if (g === "play") return "Chill";
-    if (g === "afk") return "AFK";
-    return "Neutral";
+  function isoDate(date) {
+    return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")].join("-");
   }
 
-  function groupColorVar(group) {
-    const g = String(group || "neutral").toLowerCase();
-    if (g === "work" || g === "productivity") return "var(--green)";
-    if (g === "play") return "var(--red)";
-    if (g === "afk") return "color-mix(in srgb, var(--muted) 40%, transparent)";
-    return "var(--neutral)";
+  function shiftDate(iso, days) {
+    const d = localDate(iso);
+    d.setDate(d.getDate() + days);
+    return isoDate(d);
   }
 
-  function groupPillClass(group) {
-    const g = String(group || "neutral").toLowerCase();
-    if (g === "work" || g === "productivity") return "pill pill-work";
-    if (g === "play") return "pill pill-play";
-    return "pill pill-neutral";
+  const today = () => isoDate(new Date());
+
+  function dayName(iso, long) {
+    if (iso === today()) return "Today";
+    if (iso === shiftDate(today(), -1)) return "Yesterday";
+    return localDate(iso).toLocaleDateString("en-GB", long
+      ? { weekday: "long", day: "numeric", month: "long" }
+      : { weekday: "short", day: "numeric", month: "short" });
   }
 
-  function activityInfo(activity) {
-    return ACTIVITIES.find((a) => a.id === activity) || null;
+  const groupInfo = (id) => state.groups.find((g) => g.id === id) || { id: "neutral", label: "Not counted", color: "var(--neutral)" };
+  const activityInfo = (id) => state.activities.find((a) => a.id === id) || null;
+  const inGroup = (id) => state.activities.filter((a) => a.group === id);
+
+  // A label is an activity, or a whole group when the activity is not known.
+  const labelInfo = (group, activity) => activityInfo(activity) || groupInfo(group);
+  const byId = (id) => activityInfo(id) || groupInfo(id);
+
+  // A title without the app's own name at its end, which the row shows anyway.
+  function pageName(title, app) {
+    const text = String(title || "").replace(/^[^\p{L}\p{N}\p{P}]+/u, "") || title || "";
+    const [, start, end] = /^(.*\S)\s+[-—–|]\s+([^-—–|]+)$/s.exec(text) || [];
+    const name = end && end.toLowerCase().startsWith(String(app).toLowerCase()) ? start : text;
+    const letters = (t) => t.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+    return letters(name) === letters(String(app)) ? app : name; // A game's title is often just its name.
   }
 
-  // What a window counts as: its activity if known, else its group.
-  function labelText(group, activity) {
-    const info = activityInfo(activity);
-    return info ? info.label : groupLabel(group);
+  // The title of a window over the name of its app, once if they are the same.
+  function titleCell(title, app) {
+    const name = pageName(title, app) || app;
+    return el("span", { class: "page-title", title, dir: "auto" }, name, name === app ? null : el("small", null, app));
   }
 
-  function labelPill(group, activity) {
-    const info = activityInfo(activity);
-    const dot = info ? el("i", { className: "dot" }) : null;
-    if (dot) dot.style.background = info.color;
-    return el("span", { className: groupPillClass(group) }, [dot, labelText(group, activity)]);
+  // "Focus > Coding" is how the file names a category; the words here are shorter.
+  function categoryName(name) {
+    if (!name || name === "Uncategorized") return "Not sorted yet";
+    const [group, ...rest] = String(name).split(" > ");
+    if (!rest.length) return group;
+    if (rest.join(" > ") === "AI Learned") return group === "Neutral" ? "Guessed as not counted" : "Guessed as " + group;
+    return rest.join(" > ");
   }
 
-  // Fills a select with "Automatic" (the name and the model decide) and the activities of one group.
-  function fillActivitySelect(select, group, chosen) {
-    clearNode(select);
-    select.appendChild(el("option", { value: "", textContent: "Automatic" }));
-    for (const a of ACTIVITIES.filter((x) => x.group === group)) {
-      select.appendChild(el("option", { value: a.id, textContent: a.label }));
-    }
-    select.value = chosen || "";
-    if (select.selectedIndex < 0) select.value = "";
+  // ---------- Controls ----------
+  function button(label, onclick, { kind = "", type = "button", ...attrs } = {}) {
+    return el("button", { type, class: ("btn " + kind).trim(), onclick, ...attrs }, label);
   }
 
-  // ---------- Toast & Tooltip ----------
-  function showToast(message, kind) {
-    const container = $("toast-container");
-    if (!container) return;
-    const toast = el("div", {
-      className: "toast" + (kind ? " " + kind : ""),
-      textContent: message,
-    });
-    container.appendChild(toast);
-    window.setTimeout(() => {
-      if (toast.parentNode) toast.parentNode.removeChild(toast);
-    }, kind === "error" ? 8000 : 3200);
-  }
-
-  const tooltipNode = $("chart-tooltip");
-  function showTooltip(evt, title, lines) {
-    if (!tooltipNode) return;
-    clearNode(tooltipNode);
-    if (title) {
-      tooltipNode.appendChild(el("div", { className: "tooltip-title", textContent: title }));
-    }
-    for (const line of lines || []) {
-      tooltipNode.appendChild(el("div", { className: "tooltip-row", textContent: line }));
-    }
-    tooltipNode.classList.remove("hidden");
-    moveTooltip(evt);
-  }
-
-  function moveTooltip(evt) {
-    if (!tooltipNode || tooltipNode.classList.contains("hidden")) return;
-    const pad = 14;
-    const rect = tooltipNode.getBoundingClientRect();
-    let left = evt.clientX + pad;
-    let top = evt.clientY + pad;
-    if (left + rect.width > window.innerWidth - 10) {
-      left = Math.max(10, evt.clientX - rect.width - pad);
-    }
-    if (top + rect.height > window.innerHeight - 10) {
-      top = Math.max(10, evt.clientY - rect.height - pad);
-    }
-    tooltipNode.style.left = left + "px";
-    tooltipNode.style.top = top + "px";
-  }
-
-  function hideTooltip() {
-    if (tooltipNode) tooltipNode.classList.add("hidden");
-  }
-
-  // ---------- API Client ----------
-  async function apiGet(path) {
-    const resp = await fetch(path, { cache: "no-store" });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      throw new Error(data.error || "Request failed (" + resp.status + ")");
-    }
-    return data;
-  }
-
-  async function apiPost(path, body) {
-    const resp = await fetch(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body === undefined ? {} : body),
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      throw new Error(data.error || "Request failed (" + resp.status + ")");
-    }
-    return data;
-  }
-
-  // ---------- Theme & Heartbeat ----------
-  async function loadTheme() {
+  // Runs work once per press and shows that it is running, without losing keyboard focus.
+  async function busy(node, work) {
+    if (node.getAttribute("aria-busy") === "true") return undefined;
+    node.setAttribute("aria-busy", "true");
     try {
-      const theme = await apiGet("/api/theme");
-      const rootStyle = document.documentElement.style;
-      const colors = ["accent", "green", "red", "yellow", "neutral"];
-      const keys = ["bg", "surface", "fg", "muted", "on-accent", "on-red", "green-2", "red-2", ...colors, ...colors.map((c) => c + "-text")];
-      for (const k of keys) {
-        if (typeof theme[k] === "string" && theme[k].trim()) {
-          rootStyle.setProperty("--" + k, theme[k].trim());
-        }
-      }
-      // Lets the browser draw its own parts (time pickers, scrollbars) to match.
-      if (theme["color-scheme"]) rootStyle.colorScheme = theme["color-scheme"];
-    } catch (_) {
-      // Fallback CSS variables remain active
+      return await work();
+    } finally {
+      node.removeAttribute("aria-busy");
     }
   }
 
-  function setConnectionStatus(online) {
-    const pill = $("connection-status");
-    if (!pill) return;
-    pill.classList.toggle("offline", !online);
-    const label = pill.querySelector(".status-text");
-    if (label) label.textContent = online ? "Connected" : "Disconnected";
-  }
-
-  function startHeartbeat() {
-    const ping = async () => {
-      try {
-        await apiPost("/api/heartbeat", {});
-        setConnectionStatus(true);
-      } catch (_) {
-        setConnectionStatus(false);
-      }
+  function segmented(label, options, current, onpick) {
+    const group = el("div", { class: "seg", role: "group", "aria-label": label });
+    for (const [value, text] of options) {
+      group.appendChild(el("button", {
+        type: "button", "aria-pressed": String(value === current), data: { value },
+        onclick: (evt) => {
+          if (evt.currentTarget.getAttribute("aria-pressed") !== "true") onpick(value, group);
+        },
+      }, text));
+    }
+    group.set = (value) => {
+      for (const b of group.children) b.setAttribute("aria-pressed", String(b.dataset.value === String(value)));
     };
-    ping();
-    if (state.heartbeatTimer) window.clearInterval(state.heartbeatTimer);
-    state.heartbeatTimer = window.setInterval(ping, 15000);
+    group.value = () => group.querySelector("[aria-pressed=true]")?.dataset.value;
+    return group;
   }
 
-  // ---------- Data Loading ----------
-  async function loadOverview() {
-    const data = await apiGet("/api/overview?range=" + encodeURIComponent(state.range));
-    state.overview = data;
-    renderOverview();
-  }
-
-  function insightDays() {
-    return state.range === "month" ? 30 : state.range === "week" ? 7 : 14;
-  }
-
-  async function loadInsights() {
-    const data = await apiGet("/api/insights?days=" + insightDays());
-    state.insights = data;
-    renderInsights();
-    renderStreakKpi();
-  }
-
-  async function loadCoach() {
-    try {
-      state.coach = await apiGet("/api/coach?days=" + insightDays());
-    } catch (err) {
-      if (!state.coach) $("coach-empty").textContent = "Could not load your sessions. Press Refresh to try again.";
-      throw err;
-    }
-    renderCoach();
-  }
-
-  async function loadConfig() {
-    const cfg = await apiGet("/api/config");
-    state.config = cfg;
-    renderLimitsView();
-    renderCategoriesView();
-  }
-
-  async function loadSounds() {
-    state.sounds = await apiGet("/api/sounds");
-    renderSounds();
-    renderVolume();
-  }
-
-  // Headphones may have been plugged in or out since the page was drawn.
-  async function checkSoundOutput() {
-    if (!state.sounds) return;
-    const { output } = await apiGet("/api/sounds");
-    if (output?.id === state.sounds.output?.id || $("coach-volume").matches(":active")) return;
-    state.sounds.output = output;
-    renderVolume();
-  }
-
-  async function refreshAll() {
-    try {
-      await Promise.all([loadOverview(), loadInsights(), loadCoach(), loadConfig(), loadSounds()]);
-    } catch (err) {
-      showToast(err.message || "Failed to load dashboard data", "error");
-    }
-  }
-
-  // Only what was edited, one level deep into settings groups.
-  function configChanges(before, after) {
-    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-    const isGroup = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-    const changes = {};
-    for (const key of Object.keys(after)) {
-      if (same(before[key], after[key])) continue;
-      if (!isGroup(before[key]) || !isGroup(after[key])) {
-        changes[key] = after[key];
-        continue;
-      }
-      changes[key] = {};
-      for (const sub of Object.keys(after[key])) {
-        if (!same(before[key][sub], after[key][sub])) changes[key][sub] = after[key][sub];
+  function select(options, value, attrs) {
+    const node = el("select", { class: "input", ...attrs });
+    for (const option of options) {
+      if (option.options) {
+        node.appendChild(el("optgroup", { label: option.label }, option.options.map(([v, t]) => el("option", { value: v }, t))));
+      } else {
+        node.appendChild(el("option", { value: option[0] }, option[1]));
       }
     }
-    return changes;
+    if (value !== undefined) node.value = value;
+    return node;
   }
 
-  async function saveConfigAndReload(nextCfg, successMsg) {
-    await postConfig({ changes: configChanges(state.config || {}, nextCfg) }, successMsg);
+  const toggle = (attrs) => el("input", { type: "checkbox", role: "switch", class: "switch", ...attrs });
+
+  // A number with buttons on both sides and its unit after it.
+  function stepper({ min, max, step = 1, unit, label }) {
+    const input = el("input", { type: "number", class: "input", min, max, step: 1, required: true, inputmode: "numeric", "aria-label": label });
+    const move = (by) => {
+      const now = Number(input.value);
+      const next = Math.min(max, Math.max(min, Math.round((Number.isFinite(now) ? now : min) / step + by) * step || min));
+      if (next === now) return;
+      input.value = String(next);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new CustomEvent("stepped", { bubbles: true }));
+    };
+    const node = el("span", { class: "stepper" },
+      el("button", { type: "button", class: "btn icon", "aria-label": "Less: " + label, onclick: () => move(-1) }, icon("minus")),
+      input,
+      el("button", { type: "button", class: "btn icon", "aria-label": "More: " + label, onclick: () => move(1) }, icon("plus")),
+      unit ? el("span", { class: "unit" }, unit) : null);
+    node.input = input;
+    node.problem = () => (input.checkValidity() ? "" : "Use a whole number from " + min + " to " + max + ".");
+    node.disable = (off) => node.querySelectorAll("button, input").forEach((n) => { n.disabled = off; });
+    return node;
   }
 
-  // Rules, categories, and keywords are saved one item at a time, so a page that
-  // was open for a while cannot bring back or drop the others.
-  async function saveListItem(edit, successMsg) {
-    return postConfig({ edit }, successMsg);
+  // The first press asks, the second one does it. No press, or Cancel, changes nothing.
+  function confirmButton(label, question, work, attrs = {}) {
+    const wrap = el("span", { class: "confirm" });
+    let timer = 0;
+    const rest = (focus) => {
+      window.clearTimeout(timer);
+      const start = button(label, ask, { kind: "danger", ...attrs });
+      clear(wrap, start);
+      if (focus) start.focus();
+    };
+    const ask = () => {
+      const asked = Date.now();
+      const yes = button(question, () => {
+        if (Date.now() - asked < 500) return; // The second half of a double click is not an answer.
+        busy(yes, async () => {
+          window.clearTimeout(timer);
+          await work();
+          if (wrap.isConnected) rest(wrap.contains(document.activeElement));
+        });
+      }, { kind: "danger armed" });
+      const no = button("Cancel", () => rest(true));
+      clear(wrap, yes, no);
+      yes.focus();
+      announce(question + " Press again to confirm.");
+      timer = window.setTimeout(() => rest(wrap.contains(document.activeElement)), 8000);
+    };
+    wrap.addEventListener("keydown", (evt) => {
+      if (evt.key === "Escape" && wrap.children.length > 1) rest(true);
+    });
+    rest();
+    return wrap;
   }
 
-  async function postConfig(body, successMsg) {
+  function disclosure(title, ...children) {
+    return el("details", { class: "more" }, el("summary", null, icon("chevron"), title), el("div", { class: "more-body" }, children));
+  }
+
+  function dataTable(caption, heads, rows) {
+    return disclosure("Show as a table", el("div", { class: "table-wrap" }, el("table", null,
+      el("caption", { class: "sr-only" }, caption),
+      el("thead", null, el("tr", null, heads.map((h) => el("th", { scope: "col" }, h)))),
+      el("tbody", null, rows.map(([first, ...cells]) => el("tr", null, el("th", { scope: "row" }, first), cells.map((c) => el("td", null, c))))))));
+  }
+
+  function problem(what, err, retry) {
+    const again = button("Try again", () => busy(again, retry));
+    return el("div", { class: "empty", role: "alert" }, el("strong", null, "Could not load " + what),
+      el("p", null, String(err?.message || err)), again);
+  }
+
+  // ---------- Messages ----------
+  let toastTimer = 0;
+  function toast(text, { undo, error } = {}) {
+    const node = $("toast");
+    const hide = () => { node.hidden = true; };
+    window.clearTimeout(toastTimer);
+    clear(node, el("span", null, text), undo ? el("button", {
+      type: "button", class: "btn", onclick: (evt) => busy(evt.currentTarget, async () => { await undo(); }),
+    }, icon("undo"), "Undo") : null,
+    el("button", { type: "button", class: "btn icon", "aria-label": "Close message", onclick: hide }, icon("close")));
+    node.classList.toggle("error", Boolean(error));
+    node.hidden = false;
+    const later = () => {
+      toastTimer = window.setTimeout(() => (node.matches(":hover, :focus-within") ? later() : hide()), undo || error ? 9000 : 4000);
+    };
+    later();
+  }
+
+  function announce(text) {
+    $("announce").textContent = "";
+    window.setTimeout(() => { $("announce").textContent = text; }, 30);
+  }
+
+  // ---------- Tooltip ----------
+  function showTip(x, y, title, lines) {
+    const tip = $("tip");
+    clear(tip, el("strong", null, title), lines.filter(Boolean).map((line) => el("div", null, line)));
+    tip.hidden = false;
+    const box = tip.getBoundingClientRect();
+    const left = Math.min(Math.max(8, x - box.width / 2), document.documentElement.clientWidth - box.width - 8);
+    const top = y - box.height - 12 > 8 ? y - box.height - 12 : y + 20;
+    tip.style.left = left + "px";
+    tip.style.top = top + "px";
+  }
+
+  const hideTip = () => { $("tip").hidden = true; };
+
+  function withTip(node, title, lines) {
+    const at = () => {
+      const box = node.getBoundingClientRect();
+      showTip(box.left + box.width / 2, box.top, title, lines);
+    };
+    node.addEventListener("pointerenter", at);
+    node.addEventListener("focus", at);
+    node.addEventListener("pointerleave", hideTip);
+    node.addEventListener("blur", hideTip);
+    return node;
+  }
+
+  // ---------- Server ----------
+  async function api(path, body) {
+    let resp;
     try {
-      const res = await apiPost("/api/config", body);
-      state.config = res.config;
-      renderLimitsView();
-      renderCategoriesView();
-      showToast(successMsg || "Configuration saved", "success");
-      return true;
+      resp = await fetch(path, body === undefined ? { cache: "no-store" } : {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+    } catch (_) {
+      setOffline(true);
+      throw Object.assign(new Error("FocusGuard is not answering. Open the Dashboard again from the bar."), { offline: true });
+    }
+    setOffline(false);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || "Something went wrong (" + resp.status + ").");
+    return data;
+  }
+
+  function setOffline(off) {
+    const was = !$("offline").hidden;
+    $("offline").hidden = !off;
+    if (was && !off) window.setTimeout(refresh, 0);
+  }
+
+  async function loadTheme() {
+    const theme = await api("/api/theme");
+    const style = document.documentElement.style;
+    for (const [key, value] of Object.entries(theme)) {
+      if (key === "color-scheme") style.colorScheme = value;
+      else if (/^[a-z-]+$/.test(key) && /^#[0-9a-f]{6}$/i.test(value)) style.setProperty("--" + key, value);
+    }
+  }
+
+  // Each part of the page loads and fails alone, and keeps what it showed before.
+  async function load(name, what, path, done) {
+    const views = { day: "today", trends: "trends", coach: "trends", insights: "trends", review: "teach", config: "settings" };
+    const node = $("view-" + (views[name] || "today"));
+    node.setAttribute("aria-busy", "true");
+    try {
+      const data = await api(path);
+      state.failed[name] = null;
+      done(data);
     } catch (err) {
-      showToast(err.message || "Failed to save configuration", "error");
-      await loadConfig().catch(() => {});
+      state.failed[name] = { what, err };
+      if (state[name] && !err.offline) toast(err.message, { error: true });
+    }
+    node.removeAttribute("aria-busy");
+  }
+
+  const loadDay = () => {
+    const date = state.date;
+    return load("day", "this day", "/api/overview?range=today&date=" + date, (data) => {
+      if (date === state.date) state.day = data;
+    }).then(renderToday);
+  };
+  const loadReview = () => load("review", "the windows to check", "/api/insights?days=7", (data) => { state.review = data; }).then(renderTeach);
+  const loadTrends = () => {
+    const days = state.days;
+    const keep = (name) => (data) => { if (days === state.days) state[name] = data; };
+    return Promise.all([
+      load("trends", "your trends", "/api/overview?range=" + (days === 30 ? "month" : "week"), keep("trends")),
+      load("insights", "your hours", "/api/insights?days=" + days, keep("insights")),
+      load("coach", "your sessions", "/api/coach?days=" + days, keep("coach")),
+    ]).then(renderTrends);
+  };
+  const loadSettings = async () => {
+    await load("config", "your settings", "/api/config", (data) => { state.config = data; });
+    state.apps = (await api("/api/apps").catch(() => ({ apps: state.apps }))).apps;
+    state.sounds = await api("/api/sounds").catch(() => state.sounds);
+    renderSettings();
+    syncSettings();
+    renderTeach();
+  };
+
+  async function refresh() {
+    state.loadedAt = Date.now();
+    if (state.onToday) state.date = today(); // Past midnight, today is another day.
+    await Promise.all([loadDay(), loadReview(), state.trends || state.view === "trends" ? loadTrends() : null, loadSettings()]);
+  }
+
+  // ---------- Labels: say what an app or a page was ----------
+  const targetKey = (t) => [t.scope, t.app, t.title || ""].join("\n");
+
+  async function teach(target, label, { undoing } = {}) {
+    let out;
+    try {
+      out = await api("/api/ml/teach", { app: target.app, title: target.title || "", scope: target.scope, label });
+    } catch (err) {
+      toast(err.message, { error: true });
       return false;
     }
+    await Promise.all([loadDay(), loadReview(), state.trends ? loadTrends() : null, target.scope === "app" ? loadSettings() : null]);
+    const name = target.scope === "app" ? target.name : "This page";
+    if (undoing) {
+      toast("Undone");
+    } else {
+      const text = label === "auto" ? "FocusGuard decides again" : name + " now counts as " + byId(label).label;
+      const kept = out.keptPages ? ". " + plural(out.keptPages, "page keeps", "pages keep") + " the label you gave " + (out.keptPages === 1 ? "it" : "them") : "";
+      // Without guessing, an earlier label cannot be worked out again.
+      const canUndo = state.config?.ml?.enabled !== false || target.scope === "app";
+      toast(text + kept, { undo: canUndo && out.previous !== label ? () => teach(target, out.previous || "auto", { undoing: true }) : null });
+    }
+    return true;
   }
 
-  // ---------- View 1: Overview & Charts ----------
-  function renderStreakKpi() {
-    const streaks = state.insights && state.insights.streaks ? state.insights.streaks : null;
-    const longest = streaks ? Number(streaks.longestFocusMin || 0) : 0;
-    const avg = streaks ? Number(streaks.avgFocusMin || 0) : 0;
-    const cur = streaks ? Number(streaks.currentStreakMin || 0) : 0;
+  let menuAnchor = null;
+  function closeMenu(refocus) {
+    const menu = $("menu");
+    if (menu.hidden) return;
+    menu.hidden = true;
+    menuAnchor?.setAttribute("aria-expanded", "false");
+    if (refocus) menuAnchor?.focus();
+    menuAnchor = null;
+  }
 
-    $("kpi-streak").textContent = fmtMinutes(longest);
-    if (cur > 0) {
-      $("kpi-streak-sub").textContent = "Current: " + fmtMinutes(cur) + " · Avg: " + fmtMinutes(avg);
-    } else if (avg > 0) {
-      $("kpi-streak-sub").textContent = "Avg session: " + fmtMinutes(avg);
-    } else {
-      $("kpi-streak-sub").textContent = "Uninterrupted focus";
+  function openMenu(anchor, target) {
+    if (menuAnchor === anchor) {
+      closeMenu(true);
+      return;
+    }
+    closeMenu();
+    menuAnchor = anchor;
+    const menu = $("menu");
+    const current = target.taught || (target.sure && !target.unsorted) ? target.activity || target.group : null;
+    const item = (id, label, color) => el("button", {
+      type: "button", role: "menuitemradio", "aria-checked": String(id === current), tabindex: -1, data: { label: id },
+      onclick: () => {
+        const key = targetKey(target);
+        closeMenu(true);
+        busy(anchor, () => teach(target, id)).then(() => focusTarget(key));
+      },
+    }, color ? swatch(color) : icon("undo"), el("span", null, label), id === current ? icon("check") : null);
+
+    clear(menu,
+      el("div", { class: "menu-head" },
+        el("strong", null, target.scope === "app" ? "What is " + target.name + "?" : "What was this page?"),
+        el("span", null, target.scope === "app" ? "All its windows, past and future" : target.title)),
+      el("div", { class: "menu-groups" }, ["work", "play"].map((group) => el("div", { role: "group", "aria-label": groupInfo(group).label },
+        el("span", { class: "menu-label", "aria-hidden": "true" }, groupInfo(group).label),
+        inGroup(group).map((a) => item(a.id, a.label, a.color))))),
+      el("div", { class: "menu-foot", role: "group", "aria-label": "Other" },
+        inGroup("neutral").map((a) => item(a.id, a.label, a.color)),
+        item("neutral", groupInfo("neutral").label, groupInfo("neutral").color),
+        target.taught ? item("auto", "Let FocusGuard decide", "") : null));
+    menu.setAttribute("aria-label", target.scope === "app" ? "What is " + target.name : "What was this page");
+    menu.hidden = false;
+    anchor.setAttribute("aria-expanded", "true");
+    const at = anchor.getBoundingClientRect();
+    const box = menu.getBoundingClientRect();
+    const width = document.documentElement.clientWidth;
+    const below = at.bottom + 6 + box.height <= window.innerHeight - 8;
+    menu.style.left = Math.max(8, Math.min(at.right - box.width, width - box.width - 8)) + "px";
+    menu.style.top = Math.max(8, below ? at.bottom + 6 : Math.min(at.top - box.height - 6, window.innerHeight - box.height - 8)) + "px";
+    (menu.querySelector("[aria-checked=true]") || menu.querySelector("button")).focus();
+  }
+
+  function menuKeys(evt) {
+    const items = [...$("menu").querySelectorAll("button")];
+    const now = items.indexOf(document.activeElement);
+    const go = { ArrowDown: now + 1, ArrowUp: now - 1, Home: 0, End: items.length - 1 }[evt.key];
+    if (go !== undefined) {
+      evt.preventDefault();
+      items[(go + items.length) % items.length].focus();
+    } else if (evt.key === "ArrowRight" || evt.key === "ArrowLeft") {
+      const columns = [...$("menu").querySelectorAll(".menu-groups > div")].map((c) => [...c.querySelectorAll("button")]);
+      const from = columns.findIndex((c) => c.includes(document.activeElement));
+      if (from < 0) return;
+      evt.preventDefault();
+      const to = columns[1 - from];
+      to[Math.min(columns[from].indexOf(document.activeElement), to.length - 1)]?.focus();
+    } else if (evt.key === "Escape" || evt.key === "Tab") {
+      evt.preventDefault();
+      closeMenu(true);
     }
   }
 
-  function renderOverview() {
-    const data = state.overview;
-    if (!data) return;
-
-    const summary = data.summary || {};
-    const workSec = Number(summary.workSec || 0);
-    const playSec = Number(summary.playSec || 0);
-    const neutralSec = Number(summary.neutralSec || 0);
-    const afkSec = Number(summary.afkSec || 0);
-    const focusTotal = workSec + playSec;
-    const prodPct = focusTotal > 0 ? Math.round((workSec / focusTotal) * 100) : 0;
-
-    $("kpi-work").textContent = fmtDuration(workSec);
-    $("kpi-work-sub").textContent = "Neutral: " + fmtDuration(neutralSec);
-    $("kpi-play").textContent = fmtDuration(playSec);
-    $("kpi-play-sub").textContent = "AFK: " + fmtDuration(afkSec);
-    $("kpi-pct").textContent = prodPct + "%";
-    $("kpi-pct-sub").textContent = focusTotal > 0 ? fmtDuration(focusTotal) + " Focus + Chill" : "No tracked focus yet";
-
-    const pb = data.playBank || {};
-    if (pb.enabled === false) {
-      $("kpi-playbank").textContent = "Off";
-      $("kpi-playbank-sub").textContent = "Chill Bank disabled";
-    } else {
-      $("kpi-playbank").textContent = fmtDuration(pb.remainingSec || 0);
-      $("kpi-playbank-sub").textContent = "Earned " + fmtDuration(pb.earnedSec || 0) + " today";
-    }
-
-    renderStreakKpi();
-    renderActivities(summary);
-    renderTimeline(data.timeline || [], data.date);
-    renderDailyTrend(data.daily || []);
-    renderDonut(data.categories || []);
-    renderTopList();
+  function focusTarget(key) {
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const view = $("view-" + state.view);
+    ([...view.querySelectorAll("[data-key]")].find((n) => n.dataset.key === key) || $("main")).focus({ preventScroll: true });
   }
 
-  function renderActivities(summary) {
-    const container = $("activities-container");
-    clearNode(container);
-    const when = { today: "Today", week: "Last 7 days", month: "Last 30 days" }[state.range];
-    $("activities-desc").textContent = when + ": what your Focus and Chill time went to";
+  // The label of an app or page. Press it to change it.
+  function labelPill(target) {
+    const info = labelInfo(target.group, target.activity);
+    const text = info.label;
+    const mixed = target.mixed && !target.unsorted;
+    const pill = el("button", {
+      type: "button", class: "pill" + (target.unsorted ? " unsorted" : ""), "aria-haspopup": "menu", "aria-expanded": "false",
+      data: { key: targetKey(target) }, title: target.unsorted ? "Press to say what this is" : (mixed ? "Mostly " : "") + text + (target.taught ? ". You chose this. Press to change it" : ". Press to change it"),
+      "aria-label": (target.scope === "app" ? target.name : target.title) + ": " + (target.unsorted ? "not sorted yet" : (mixed ? "mostly " : "") + text) + ". Change",
+      onclick: () => openMenu(pill, target),
+    }, target.unsorted ? null : mixed ? swatchStack(target.mixed) : swatch(info.color), el("span", null, target.unsorted ? "What is this?" : text), icon("down", 14));
+    return pill;
+  }
 
-    const seconds = summary.activities || {};
-    for (const group of ["work", "play"]) {
-      const parts = ACTIVITIES.filter((a) => a.group === group).map((a) => ({ ...a, sec: Number(seconds[a.id] || 0) }));
-      const total = parts.reduce((acc, a) => acc + a.sec, 0);
-      const pct = (sec) => (total > 0 ? Math.round((sec / total) * 100) : 0);
+  // The same choices as buttons, where the question is the main thing on screen.
+  function choices(onpick, guess, grouped) {
+    const chip = (id, label, color) => {
+      const node = el("button", {
+        type: "button", class: "choice" + (id === guess ? " guess" : ""), onclick: () => busy(node, () => onpick(id)),
+      }, swatch(color), label, id === guess ? [" ", el("small", null, "my guess")] : null);
+      return node;
+    };
+    const of = (group) => [
+      ...inGroup(group).map((a) => chip(a.id, a.label, a.color)),
+      group === "neutral" ? chip("neutral", groupInfo("neutral").label, groupInfo("neutral").color) : null,
+    ];
+    if (!grouped) return el("div", { class: "choices" }, ["work", "play", "neutral"].map(of));
+    return el("div", { class: "choice-groups" }, ["work", "play", "neutral"].map((group) => el("div", { class: "choice-row", role: "group", "aria-label": groupInfo(group).label },
+      el("span", { class: "choice-label", "aria-hidden": "true" }, group === "neutral" ? "Neither" : groupInfo(group).label),
+      el("div", { class: "choices" }, of(group)))));
+  }
 
-      const bar = el("div", {
-        className: "activity-bar" + (total > 0 ? "" : " is-empty"),
-        role: "img",
-        "aria-label": groupLabel(group) + ": " + parts.map((a) => a.label + " " + fmtDuration(a.sec)).join(", "),
-      }, parts.filter((a) => a.sec > 0).map((a) => {
-        const seg = el("div", { className: "activity-seg" });
-        seg.style.flexGrow = String(a.sec);
-        seg.style.background = a.color;
-        seg.addEventListener("mouseenter", (evt) => {
-          showTooltip(evt, a.label, [fmtDuration(a.sec) + ", " + pct(a.sec) + "% of " + groupLabel(group)]);
-        });
-        seg.addEventListener("mousemove", moveTooltip);
-        seg.addEventListener("mouseleave", hideTooltip);
-        return seg;
+  // ---------- Shared parts of Today and Trends ----------
+  function partsBar(parts, whole, { tips } = {}) {
+    const bar = el("div", { class: "parts", role: tips ? "img" : null, "aria-hidden": tips ? null : "true" });
+    if (tips) bar.setAttribute("aria-label", parts.map((p) => p.label + " " + duration(p.seconds)).join(", "));
+    for (const part of parts) {
+      const seg = el("i", { style: { "flex-grow": part.seconds, background: part.color } });
+      if (tips) withTip(seg, part.label, [duration(part.seconds) + ", " + percent(part.seconds, whole) + "% of your time"]);
+      bar.appendChild(seg);
+    }
+    return bar;
+  }
+
+  // Seconds per label of one group, with whatever has no activity last.
+  function groupParts(summary, group) {
+    const total = Number(summary[{ work: "workSec", play: "playSec", neutral: "neutralSec" }[group]] || 0);
+    const named = inGroup(group).map((a) => ({ label: a.label, color: a.color, seconds: Number(summary.activities?.[a.id] || 0) }));
+    const rest = total - named.reduce((sum, p) => sum + p.seconds, 0);
+    const info = groupInfo(group);
+    return { total, named: named.filter((p) => p.seconds > 0), all: [...named, { label: info.label, color: info.color, seconds: rest > 2 ? rest : 0 }].filter((p) => p.seconds > 0) };
+  }
+
+  function splitSection(title, data, notes) {
+    const { summary } = data;
+    const groups = ["work", "play", "neutral"].map((id) => ({ id, ...groupInfo(id), ...groupParts(summary, id) }));
+    const whole = groups.reduce((sum, g) => sum + g.total, 0);
+    const categories = (data.categories || []).filter((c) => c.seconds >= 60);
+    return el("section", { class: "block" },
+      el("h2", null, title),
+      partsBar(groups.flatMap((g) => g.all), whole, { tips: true }),
+      el("div", { class: "split" }, groups.map((g) => el("div", { class: "split-group" },
+        el("div", { class: "split-head" }, el("h3", null, g.label), el("span", { class: "num" }, duration(g.total))),
+        el("ul", null, g.named.map((p) => el("li", null, swatch(p.color), el("span", null, p.label), el("span", { class: "num" }, duration(p.seconds))))),
+        (notes[g.id] || []).filter(Boolean).map((note) => el("p", { class: "quiet" }, note))))),
+      categories.length ? disclosure("Show by category", el("ul", { class: "plain-list" }, categories.map((c) => el("li", null,
+        swatch(groupInfo(c.group).color), el("span", { class: "grow" }, categoryName(c.name)),
+        el("span", { class: "num" }, duration(c.seconds)), el("span", { class: "num quiet" }, percent(c.seconds, whole) + "%"))))) : null);
+  }
+
+  function unsortedNote(data) {
+    const seconds = data.apps.reduce((sum, a) => sum + (a.app ? a.unsortedSec : 0), 0);
+    return seconds >= 60 ? duration(seconds) + " of it not sorted yet" : "";
+  }
+
+  // Every app with its time and its label, and the pages inside when opened.
+  function appsSection(id, title, data) {
+    const ui = (state.lists[id] ||= { query: "", all: false, open: new Set() });
+    const apps = data.apps || [];
+    const body = el("ul", { class: "apps" });
+    const more = el("div", { class: "list-more" });
+    const most = Math.max(1, ...apps.map((a) => a.seconds));
+
+    const pageRow = (app, page) => el("li", { class: "page" },
+      el("span", { class: "page-title", title: page.title, dir: "auto" }, pageName(page.title, app.name)),
+      el("span", { class: "num" }, duration(page.seconds)),
+      page.private ? el("span", { class: "quiet" }, "Private") : labelPill({
+        scope: "title", app: app.app, title: page.title, name: app.name, group: page.group, activity: page.activity,
+        taught: page.taught, unsorted: page.unsortedSec > page.seconds / 2, sure: page.unsortedSec === 0,
       }));
 
-      container.appendChild(el("div", { className: "activity-group" }, [
-        el("div", { className: "activity-head" }, [
-          el("span", { textContent: groupLabel(group) }),
-          el("span", { textContent: total > 0 ? fmtDuration(total) : "No time yet" }),
-        ]),
+    const appRow = (app, pages, open) => {
+      const parts = app.parts.map((p) => ({ ...labelInfo(p.group, p.activity), seconds: p.seconds }));
+      const canOpen = app.app !== "" && app.pages.length > 0;
+      const flip = () => {
+        if (ui.open.has(app.app)) ui.open.delete(app.app);
+        else ui.open.add(app.app);
+        draw();
+        [...body.querySelectorAll("[data-open]")].find((n) => n.dataset.open === app.app)?.focus();
+      };
+      const bar = partsBar(parts, app.seconds);
+      bar.style.width = Math.max(1, (app.seconds / most) * 100) + "%";
+      const name = [el("span", { class: "app-name", dir: "auto" }, app.name), app.pageCount > 1 ? el("span", { class: "quiet" }, app.browser ? plural(app.pageCount, "page") : plural(app.pageCount, "window")) : null];
+      return el("li", { class: "app" + (open ? " open" : "") },
+        el("div", { class: "app-row" },
+          canOpen ? el("button", { type: "button", class: "app-open", "aria-expanded": String(open), data: { open: app.app }, title: app.app, onclick: flip }, icon("chevron"), name)
+            : el("span", { class: "app-open still" }, name),
+          el("span", { class: "num" }, duration(app.seconds)),
+          app.app === "" ? el("span", { class: "quiet pill-space" }, groupInfo("neutral").label)
+            : app.browser ? button([swatchStack(parts), open ? "Hide pages" : "Label pages"], flip, { class: "pill", "aria-expanded": String(open), "aria-label": app.name + ": " + (open ? "hide pages" : "label its pages") })
+              : labelPill({
+                scope: "app", app: app.app, name: app.name, group: app.group, activity: app.activity, taught: app.taught,
+                mixed: parts.length > 1 && parts[0].seconds < app.seconds * 0.95 ? parts : null, unsorted: app.unsortedSec > app.seconds / 2, sure: parts.length === 1,
+              })),
         bar,
-        el("div", { className: "activity-row" }, parts.map((a) => {
-          const dot = el("i", { className: "dot" });
-          dot.style.background = a.color;
-          return el("div", { className: "activity-item" }, [
-            dot,
-            el("span", { className: "activity-name", textContent: a.label }),
-            el("span", { className: "activity-val" }, [
-              fmtDuration(a.sec),
-              total > 0 ? el("small", { textContent: pct(a.sec) + "%" }) : null,
-            ]),
-          ]);
-        })),
-      ]));
-    }
-  }
-
-  function renderTimeline(spans, dateStr) {
-    const container = $("timeline-container");
-    clearNode(container);
-
-    // Determine local day start/end for dateStr (YYYY-MM-DD)
-    let dayStart;
-    if (typeof dateStr === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-      const parts = dateStr.split("-").map(Number);
-      dayStart = new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0).getTime() / 1000;
-    } else {
-      const now = new Date();
-      dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0).getTime() / 1000;
-    }
-    const dayEnd = dayStart + 86400;
-
-    const daySpans = (spans || []).filter((s) => Number(s.endTs) > dayStart && Number(s.startTs) < dayEnd);
-
-    const width = 960;
-    const height = 94;
-    const padL = 16;
-    const padR = 16;
-    const trackW = width - padL - padR;
-    const trackY = 18;
-    const trackH = 42;
-
-    const svg = svgEl("svg", { viewBox: "0 0 " + width + " " + height, role: "img", "aria-label": "24-hour activity timeline" });
-
-    // Background track
-    svg.appendChild(svgEl("rect", {
-      x: padL,
-      y: trackY,
-      width: trackW,
-      height: trackH,
-      rx: 8,
-      fill: "var(--bg)",
-      stroke: "var(--border)",
-      "stroke-width": 1,
-    }));
-
-    // Hour grid ticks (00, 03, 06, ..., 24)
-    for (let h = 0; h <= 24; h += 3) {
-      const x = padL + (h / 24) * trackW;
-      svg.appendChild(svgEl("line", {
-        x1: x,
-        y1: trackY,
-        x2: x,
-        y2: trackY + trackH + 6,
-        stroke: "var(--border)",
-        "stroke-width": 1,
-      }));
-      svg.appendChild(svgEl("text", {
-        x: x,
-        y: trackY + trackH + 22,
-        "text-anchor": h === 0 ? "start" : h === 24 ? "end" : "middle",
-        fill: "var(--muted)",
-        "font-size": 11,
-        "font-family": "var(--font-mono)",
-        textContent: String(h).padStart(2, "0") + ":00",
-      }));
-    }
-
-    if (daySpans.length === 0) {
-      svg.appendChild(svgEl("text", {
-        x: padL + trackW / 2,
-        y: trackY + trackH / 2 + 4,
-        "text-anchor": "middle",
-        fill: "var(--muted)",
-        "font-size": 12,
-        textContent: "No tracked spans for " + (dateStr || "today") + " yet.",
-      }));
-      container.appendChild(svg);
-      return;
-    }
-
-    const clipId = "timeline-track-clip";
-    const defs = svgEl("defs");
-    const clip = svgEl("clipPath", { id: clipId });
-    clip.appendChild(svgEl("rect", { x: padL, y: trackY, width: trackW, height: trackH, rx: 8 }));
-    defs.appendChild(clip);
-    svg.appendChild(defs);
-
-    const gSpans = svgEl("g", { "clip-path": "url(#" + clipId + ")" });
-
-    for (const sp of daySpans) {
-      const s = Math.max(dayStart, Number(sp.startTs));
-      const e = Math.min(dayEnd, Number(sp.endTs));
-      if (e <= s) continue;
-      const x = padL + ((s - dayStart) / 86400) * trackW;
-      const w = Math.max(1.5, ((e - s) / 86400) * trackW);
-      const grp = sp.isAfk ? "afk" : (sp.group || "neutral");
-      const rect = svgEl("rect", {
-        x: x.toFixed(2),
-        y: trackY + 2,
-        width: w.toFixed(2),
-        height: trackH - 4,
-        fill: groupColorVar(grp),
-        class: "timeline-span",
-      });
-
-      const more = Number(sp.merged || 1) - 1;
-      const appName = sp.isAfk ? "Away (AFK)" : (sp.app || "Unknown App") + (more > 0 ? " and " + more + " more windows" : "");
-      const titleText = sp.isAfk ? "Idle / Away" : (sp.title || "(no title)");
-      const catText = sp.isAfk ? "AFK" : (sp.category || "Uncategorized");
-      const rangeText = fmtClock(s) + " – " + fmtClock(e) + " (" + fmtDuration(e - s) + ")";
-
-      rect.addEventListener("mouseenter", (evt) => {
-        showTooltip(evt, appName, [
-          titleText,
-          "Category: " + catText,
-          "Counts as: " + groupLabel(grp) + (!sp.isAfk && activityInfo(sp.activity) ? " · " + labelText(grp, sp.activity) : ""),
-          "Time: " + rangeText,
-        ]);
-      });
-      rect.addEventListener("mousemove", moveTooltip);
-      rect.addEventListener("mouseleave", hideTooltip);
-
-      gSpans.appendChild(rect);
-    }
-
-    svg.appendChild(gSpans);
-    container.appendChild(svg);
-  }
-
-  // ", Working 1h 05m, Studying 20m" for a tooltip line, or nothing without data.
-  function activitySplit(seconds, group) {
-    return ACTIVITIES.filter((a) => a.group === group && Number((seconds || {})[a.id] || 0) > 0)
-      .map((a) => ", " + a.label + " " + fmtDuration(seconds[a.id]))
-      .join("");
-  }
-
-  function renderDailyTrend(daily) {
-    const container = $("trend-container");
-    clearNode(container);
-
-    const series = Array.isArray(daily) ? daily : [];
-    const titleEl = $("trend-title");
-    if (titleEl) {
-      titleEl.textContent = "Daily Trend (" + series.length + " Days · Focus vs Chill)";
-    }
-
-    if (series.length === 0) {
-      container.appendChild(el("div", { className: "empty-state", textContent: "No daily history available yet." }));
-      return;
-    }
-
-    const width = 960;
-    const height = 210;
-    const padL = 44;
-    const padR = 16;
-    const padT = 16;
-    const padB = 34;
-    const plotW = width - padL - padR;
-    const plotH = height - padT - padB;
-
-    let maxHours = 1;
-    for (const d of series) {
-      const h = (Number(d.workSec || 0) + Number(d.playSec || 0)) / 3600;
-      if (h > maxHours) maxHours = h;
-    }
-    const yMax = Math.max(1, Math.ceil(maxHours));
-
-    const svg = svgEl("svg", { viewBox: "0 0 " + width + " " + height, role: "img", "aria-label": "Daily trend stacked bar chart" });
-
-    // Horizontal grid lines
-    const steps = Math.min(4, yMax);
-    for (let i = 0; i <= steps; i++) {
-      const val = (yMax / steps) * i;
-      const y = padT + plotH - (val / yMax) * plotH;
-      svg.appendChild(svgEl("line", {
-        x1: padL,
-        y1: y,
-        x2: padL + plotW,
-        y2: y,
-        stroke: "var(--border)",
-        "stroke-width": 1,
-      }));
-      svg.appendChild(svgEl("text", {
-        x: padL - 8,
-        y: y + 4,
-        "text-anchor": "end",
-        fill: "var(--muted)",
-        "font-size": 11,
-        "font-family": "var(--font-mono)",
-        textContent: val.toFixed(val % 1 === 0 ? 0 : 1) + "h",
-      }));
-    }
-
-    const slotW = plotW / series.length;
-    const barW = Math.max(6, Math.min(36, slotW * 0.62));
-    const labelEvery = series.length > 14 ? Math.ceil(series.length / 10) : 1;
-
-    series.forEach((d, idx) => {
-      const workSec = Number(d.workSec || 0);
-      const playSec = Number(d.playSec || 0);
-      const workH = (workSec / 3600 / yMax) * plotH;
-      const playH = (playSec / 3600 / yMax) * plotH;
-      const x = padL + idx * slotW + (slotW - barW) / 2;
-      const baseY = padT + plotH;
-
-      const g = svgEl("g", { style: "cursor:pointer" });
-
-      if (workH > 0) {
-        g.appendChild(svgEl("rect", {
-          x: x.toFixed(2),
-          y: (baseY - workH).toFixed(2),
-          width: barW.toFixed(2),
-          height: workH.toFixed(2),
-          rx: 2,
-          fill: "var(--green)",
-        }));
-      }
-      if (playH > 0) {
-        g.appendChild(svgEl("rect", {
-          x: x.toFixed(2),
-          y: (baseY - workH - playH).toFixed(2),
-          width: barW.toFixed(2),
-          height: playH.toFixed(2),
-          rx: 2,
-          fill: "var(--red)",
-        }));
-      }
-
-      // Invisible hit target for easy hover
-      g.appendChild(svgEl("rect", {
-        x: (padL + idx * slotW).toFixed(2),
-        y: padT,
-        width: slotW.toFixed(2),
-        height: plotH,
-        fill: "transparent",
-      }));
-
-      const dateText = String(d.date || "");
-      const totalFocus = workSec + playSec;
-      const pct = totalFocus > 0 ? Math.round((workSec / totalFocus) * 100) : 0;
-      g.addEventListener("mouseenter", (evt) => {
-        showTooltip(evt, dateText, [
-          "Focus: " + fmtDuration(workSec) + " (" + pct + "%)" + activitySplit(d.activities, "work"),
-          "Chill: " + fmtDuration(playSec) + activitySplit(d.activities, "play"),
-          "Neutral: " + fmtDuration(d.neutralSec || 0),
-        ]);
-      });
-      g.addEventListener("mousemove", moveTooltip);
-      g.addEventListener("mouseleave", hideTooltip);
-      svg.appendChild(g);
-
-      if (idx % labelEvery === 0 || idx === series.length - 1) {
-        const shortLabel = dateText.length >= 10 ? dateText.slice(5) : dateText;
-        svg.appendChild(svgEl("text", {
-          x: (padL + idx * slotW + slotW / 2).toFixed(2),
-          y: height - 10,
-          "text-anchor": "middle",
-          fill: "var(--muted)",
-          "font-size": 11,
-          "font-family": "var(--font-mono)",
-          textContent: shortLabel,
-        }));
-      }
-    });
-
-    container.appendChild(svg);
-  }
-
-  function renderDonut(categories) {
-    const svgWrap = $("donut-container");
-    const legendWrap = $("donut-legend");
-    clearNode(svgWrap);
-    clearNode(legendWrap);
-
-    const list = (categories || []).filter((c) => Number(c.seconds || 0) > 0);
-    const total = list.reduce((acc, c) => acc + Number(c.seconds || 0), 0);
-
-    if (total <= 0) {
-      svgWrap.appendChild(el("div", { className: "empty-state", textContent: "No category data yet." }));
-      return;
-    }
-
-    // A slice is a shade of its group's color, so Focus never looks like Neutral.
-    const shades = [100, 74, 52, 36];
-    const seenInGroup = new Map();
-    const sliceColor = (group) => {
-      const base = groupColorVar(group);
-      const nth = seenInGroup.get(base) || 0;
-      seenInGroup.set(base, nth + 1);
-      return "color-mix(in srgb, " + base + " " + shades[Math.min(nth, shades.length - 1)] + "%, var(--surface))";
+        open ? el("div", { class: "pages" },
+          el("ul", null, pages.map((page) => pageRow(app, page))),
+          el("p", { class: "quiet" }, app.pageCount > app.pages.length ? "The " + app.pages.length + " longest of " + app.pageCount + ". " : "", "App id: ", el("code", null, app.app))) : null);
     };
 
-    const size = 180;
-    const cx = size / 2;
-    const cy = size / 2;
-    const r = 64;
-    const strokeW = 22;
-    const circ = 2 * Math.PI * r;
-
-    const svg = svgEl("svg", { viewBox: "0 0 " + size + " " + size, width: size, height: size, role: "img", "aria-label": "Categories donut chart" });
-
-    svg.appendChild(svgEl("circle", {
-      cx,
-      cy,
-      r,
-      fill: "none",
-      stroke: "var(--bg)",
-      "stroke-width": strokeW,
-    }));
-
-    let offset = 0;
-    list.forEach((cat) => {
-      const sec = Number(cat.seconds || 0);
-      const frac = sec / total;
-      const dashLen = frac * circ;
-      const color = sliceColor(cat.group);
-
-      const seg = svgEl("circle", {
-        cx,
-        cy,
-        r,
-        fill: "none",
-        stroke: color,
-        "stroke-width": strokeW,
-        "stroke-dasharray": dashLen.toFixed(2) + " " + circ.toFixed(2),
-        "stroke-dashoffset": (-offset).toFixed(2),
-        transform: "rotate(-90 " + cx + " " + cy + ")",
-        style: "cursor:pointer",
-      });
-
-      const pct = Math.round(frac * 100);
-      seg.addEventListener("mouseenter", (evt) => {
-        showTooltip(evt, cat.name || "Uncategorized", [
-          "Group: " + groupLabel(cat.group),
-          "Time: " + fmtDuration(sec) + " (" + pct + "%)",
-        ]);
-      });
-      seg.addEventListener("mousemove", moveTooltip);
-      seg.addEventListener("mouseleave", hideTooltip);
-      svg.appendChild(seg);
-      offset += dashLen;
-
-      // Legend item
-      const dot = el("span", { className: "dot" });
-      dot.style.background = color;
-      legendWrap.appendChild(
-        el("div", { className: "donut-legend-row" }, [
-          dot,
-          el("span", { className: "donut-legend-name", textContent: cat.name || "Uncategorized" }),
-          el("span", { className: "donut-legend-val", textContent: fmtDuration(sec) + " (" + pct + "%)" }),
-        ])
-      );
-    });
-
-    svg.appendChild(svgEl("text", {
-      x: cx,
-      y: cy - 3,
-      "text-anchor": "middle",
-      fill: "var(--fg)",
-      "font-size": 17,
-      "font-weight": 700,
-      textContent: fmtDuration(total),
-    }));
-    svg.appendChild(svgEl("text", {
-      x: cx,
-      y: cy + 15,
-      "text-anchor": "middle",
-      fill: "var(--muted)",
-      "font-size": 11,
-      textContent: "Total active",
-    }));
-
-    svgWrap.appendChild(svg);
+    const draw = () => {
+      const q = ui.query.trim().toLowerCase();
+      const has = (...words) => words.some((w) => String(w || "").toLowerCase().includes(q));
+      const found = apps.map((app) => {
+        const names = has(app.name, app.app, ...app.parts.map((p) => labelInfo(p.group, p.activity).label));
+        const pages = app.pages.filter((p) => has(p.title));
+        return !q || names ? { app, pages: app.pages, open: ui.open.has(app.app) } : pages.length ? { app, pages, open: true } : null;
+      }).filter(Boolean);
+      const shown = q || ui.all ? found : found.slice(0, 8);
+      clear(body, shown.map(({ app, pages, open }) => appRow(app, pages, open)));
+      if (!found.length) body.appendChild(el("li", { class: "quiet" }, "Nothing matches “" + ui.query + "”."));
+      clear(more, !q && found.length > 8 ? button(ui.all ? "Show fewer" : "Show all " + found.length, () => {
+        ui.all = !ui.all;
+        draw();
+        more.querySelector("button")?.focus();
+      }) : null);
+    };
+    draw();
+    return el("section", { class: "block" },
+      el("div", { class: "block-head" }, el("h2", null, title), apps.length > 4 ? el("input", {
+        type: "search", class: "input search", placeholder: "Find an app or page", "aria-label": "Find an app or page", value: ui.query,
+        oninput: (evt) => { ui.query = evt.target.value; draw(); },
+      }) : null),
+      body, more);
   }
 
-  function renderTopList() {
-    const container = $("top-list-container");
-    clearNode(container);
-    if (!state.overview) return;
+  const swatchStack = (parts) => el("span", { class: "stack" }, parts.slice(0, 3).map((p) => swatch(p.color)));
 
-    const raw = state.topListMode === "titles"
-      ? (state.overview.topTitles || [])
-      : (state.overview.topApps || []);
+  // Puts new content in a view without losing the place of the keyboard or the page.
+  function show(viewId, ...content) {
+    const view = $("view-" + viewId);
+    const active = view.contains(document.activeElement) ? document.activeElement : null;
+    const key = active?.dataset.key || active?.dataset.focus;
+    const caret = active?.type === "search" ? active.selectionStart : null;
+    const opened = [...view.querySelectorAll("details[open] > summary")].map((s) => s.textContent);
+    const scroll = window.scrollY;
+    clear(view, content);
+    for (const s of view.querySelectorAll("details > summary")) if (opened.includes(s.textContent)) s.parentNode.open = true;
+    if (state.view === viewId) window.scrollTo(0, scroll);
+    if (caret !== null) {
+      const box = view.querySelector("input[type=search]");
+      box?.focus({ preventScroll: true });
+      box?.setSelectionRange(caret, caret);
+    } else if (key) {
+      [...view.querySelectorAll("[data-key], [data-focus]")].find((n) => (n.dataset.key || n.dataset.focus) === key)?.focus({ preventScroll: true });
+    }
+  }
 
-    const q = state.topSearch.trim().toLowerCase();
-    const filtered = q
-      ? raw.filter((item) => {
-          const hay = [item.app, item.title, item.category, groupLabel(item.group), labelText(item.group, item.activity)].filter(Boolean).join(" ").toLowerCase();
-          return hay.includes(q);
-        })
-      : raw;
-
-    if (filtered.length === 0) {
-      container.appendChild(el("div", {
-        className: "empty-state",
-        textContent: q ? "No matching items for your filter." : "No activity recorded yet.",
-      }));
+  // ---------- Today ----------
+  function renderToday() {
+    if (state.failed.day && !state.day) {
+      show("today", problem(state.failed.day.what, state.failed.day.err, loadDay));
       return;
     }
+    const data = state.day;
+    if (!data) return;
+    const { summary, playBank: bank, streaks } = data;
+    const isToday = data.date === today();
+    const counted = summary.workSec + summary.playSec;
+    const earns = bank.enabled !== false;
 
-    const maxSec = Math.max(1, ...filtered.map((i) => Number(i.seconds || 0)));
+    const head = el("header", { class: "view-head" },
+      el("div", null,
+        el("h1", null, summary.workSec >= 60 ? [duration(summary.workSec), " of focus"] : summary.activeSec ? "No focus time yet" : "Nothing tracked yet"),
+        el("p", { class: "lead" }, summary.activeSec
+          ? [duration(summary.playSec), " of chill", isToday && earns ? [", ", bank.remainingSec > 0 ? duration(bank.remainingSec) + " left to spend" : "none left to spend"] : null, "."]
+          : isToday ? "Use the computer as usual and your day shows up here." : "FocusGuard did not see any activity on this day.")),
+      el("div", { class: "stepper-day", role: "group", "aria-label": "Day" },
+        el("button", {
+          type: "button", class: "btn icon", "aria-label": "Day before", data: { focus: "day-before" },
+          disabled: !data.firstDate || data.date <= data.firstDate, onclick: () => openDay(shiftDate(state.date, -1)),
+        }, icon("left")),
+        el("strong", { "aria-live": "polite" }, dayName(data.date)),
+        el("button", {
+          type: "button", class: "btn icon", "aria-label": "Day after", data: { focus: "day-after" }, disabled: isToday, onclick: () => openDay(shiftDate(state.date, 1)),
+        }, icon("chevron"))));
 
-    for (const item of filtered) {
-      const sec = Number(item.seconds || 0);
-      const pct = Math.max(2, Math.round((sec / maxSec) * 100));
-      const primary = state.topListMode === "titles"
-        ? (item.title || "(untitled)")
-        : (item.app || "Unknown");
-      const meta = state.topListMode === "titles"
-        ? ((item.app || "") + (item.category ? " · " + item.category : ""))
-        : (item.category || "Uncategorized");
-
-      const fill = el("div", { className: "bar-fill" });
-      fill.style.width = pct + "%";
-      const activity = activityInfo(item.activity);
-      fill.style.background = activity ? activity.color : groupColorVar(item.group);
-
-      container.appendChild(
-        el("div", { className: "ranked-item" }, [
-          el("div", { className: "ranked-top" }, [
-            el("span", { className: "ranked-name", textContent: primary, title: primary }),
-            labelPill(item.group, item.activity),
-            el("span", { className: "ranked-val", textContent: fmtDuration(sec) }),
-          ]),
-          el("div", { className: "ranked-meta", textContent: meta }),
-          el("div", { className: "bar-track" }, [fill]),
-        ])
-      );
+    const off = state.config?.enabled === false && isToday
+      ? el("p", { class: "note" }, "FocusGuard is off, so nothing is being tracked. Turn it on from its icon in the bar.") : null;
+    if (!summary.activeSec && !summary.afkSec) {
+      show("today", head, off);
+      return;
     }
+    show("today", head, off, isToday ? nextStep(data) : null,
+      dayRibbon(data, isToday),
+      el("div", { class: "columns" },
+        splitSection("Where the time went", data, {
+          work: [
+            streaks.longestFocusMin >= 1 ? "Longest stretch " + minutes(streaks.longestFocusMin) + (streaks.currentStreakMin >= 1 ? ", now at " + minutes(streaks.currentStreakMin) : "") : "",
+            counted > 0 ? percent(summary.workSec, counted) + "% focus, " + (100 - percent(summary.workSec, counted)) + "% chill" : "",
+          ],
+          play: [earns ? duration(bank.remainingSec) + (isToday ? " left of " : " unused of ") + duration(bank.earnedSec) + (bank.mode === "fixed" ? "" : " earned") : "Chill bank is off"],
+          neutral: [unsortedNote(data), summary.afkSec >= 60 ? "Away " + duration(summary.afkSec) : ""],
+        }),
+        appsSection("day", "Apps", data)));
   }
 
-  // ---------- View 2: Insights & AI Model ----------
-  function renderInsights() {
-    const data = state.insights;
-    if (!data) return;
+  // The one thing worth doing now, or nothing.
+  function nextStep(data) {
+    const asks = [];
+    for (const app of data.apps) {
+      if (app.app === "" || app.taught) continue;
+      if (!app.browser) asks.push({ scope: "app", app: app.app, name: app.name, seconds: app.unsortedSec });
+      else for (const page of app.pages) asks.push({ scope: "title", app: app.app, name: app.name, title: page.title, seconds: page.unsortedSec });
+    }
+    const ask = asks.filter((a) => a.seconds >= 300 && !state.dismissed.has(targetKey(a))).sort((a, b) => b.seconds - a.seconds)[0];
+    if (ask) {
+      return el("section", { class: "ask", "aria-label": "Question" },
+        el("div", { class: "ask-head" },
+          el("p", null, el("strong", { dir: "auto" }, pageName(ask.title, ask.name) || ask.name), " took " + duration(ask.seconds) + ". What was it?"),
+          button("Not now", () => { state.dismissed.add(targetKey(ask)); renderToday(); $("main").focus({ preventScroll: true }); }, { kind: "bare" })),
+        choices((label) => teach(ask, label).then(() => focusTarget(targetKey(ask)))));
+    }
+    const bank = data.playBank;
+    if (bank.enabled !== false && bank.remainingSec <= 0 && bank.usedSec > 0) {
+      const earn = state.config?.playBank?.earnMinutesPerWorkHour;
+      return el("p", { class: "note" }, "Your chill time is used up." + (bank.mode === "ratio" && earn > 0 && bank.earnedSec < bank.capSec ? " One hour of focus earns " + minutes(earn) + " more." : ""));
+    }
+    return null;
+  }
 
-    renderHeatmap(data.peakHours || []);
-    renderTriggers(data.distractionTriggers || []);
-    renderMlCard(data.ml || {});
-    renderReviewQueue(data.reviewQueue || []);
+  function openDay(iso) {
+    state.date = iso > today() ? today() : iso;
+    state.onToday = state.date === today();
+    delete state.lists.day;
+    if (state.view !== "today") window.location.hash = "today";
+    return loadDay();
+  }
+
+  // The day as one line: focus rises above it, chill hangs below it.
+  function dayRibbon(data, isToday) {
+    const dayStart = localDate(data.date).getTime() / 1000;
+    let spans = (data.timeline || []).filter((s) => s.endTs > s.startTs);
+    const hour = (ts) => (ts - dayStart) / 3600;
+    // Being away overnight is not part of the day worth drawing.
+    const here = spans.filter((s) => !s.isAfk);
+    if (!here.length) return null;
+    const last = isToday ? Date.now() / 1000 : here[here.length - 1].endTs;
+    let from = Math.floor(hour(here[0].startTs));
+    let to = Math.max(from + 1, Math.ceil(hour(last)));
+    if (to - from < 4) to = Math.min(24, from + 4);
+    if (to - from < 4) from = to - 4;
+    spans = spans.filter((s) => hour(s.endTs) > from && hour(s.startTs) < to);
+    const length = to - from;
+    const place = (ts) => ((hour(ts) - from) / length) * 100;
+
+    const kinds = { work: "up", play: "down" };
+    const marks = spans.map((s) => {
+      const left = place(s.startTs);
+      const kind = s.isAfk ? "away" : kinds[s.group] || "flat";
+      return el("i", { class: "mark " + kind, style: { left: left + "%", width: place(s.endTs) - left + "%" } });
+    });
+    const step = [1, 2, 3, 4, 6].find((n) => length / n <= 8) || 6;
+    const ticks = [];
+    for (let h = Math.ceil(from / step) * step; h <= to; h += step) ticks.push(h);
+
+    const cursor = el("i", { class: "cursor", hidden: true });
+    const now = isToday ? el("i", { class: "now", style: { left: Math.min(100, place(last)) + "%" } }) : null;
+    const track = el("div", {
+      class: "ribbon", role: "img", tabindex: 0,
+      "aria-label": dayName(data.date, true) + " from " + String(from).padStart(2, "0") + ":00: " + duration(data.summary.workSec) + " focus, "
+        + duration(data.summary.playSec) + " chill, " + duration(data.summary.neutralSec) + " not counted. Use the arrow keys to go through it.",
+    }, ticks.map((h) => el("i", { class: "tick", style: { left: ((h - from) / length) * 100 + "%" } })), el("i", { class: "base" }), marks, now, cursor);
+
+    let at = -1;
+    const point = (i) => {
+      at = i;
+      const s = spans[i];
+      const box = track.getBoundingClientRect();
+      const middle = (place(s.startTs) + place(s.endTs)) / 2;
+      cursor.hidden = false;
+      cursor.style.left = middle + "%";
+      const others = Number(s.merged || 1) - 1;
+      const info = labelInfo(s.group, s.activity);
+      showTip(box.left + (box.width * middle) / 100, box.top, s.isAfk ? "Away" : info.label, [
+        s.isAfk ? "" : s.name + (s.title && s.title !== s.name ? ": " + s.title : ""),
+        others > 0 ? "and " + plural(others, "more window") : "",
+        clock(s.startTs) + " to " + clock(s.endTs) + ", " + duration(s.endTs - s.startTs),
+      ]);
+    };
+    const leave = () => { cursor.hidden = true; hideTip(); };
+    track.addEventListener("pointermove", (evt) => {
+      const box = track.getBoundingClientRect();
+      const ts = dayStart + (from + ((evt.clientX - box.left) / box.width) * length) * 3600;
+      let best = 0;
+      let gap = Infinity;
+      spans.forEach((s, i) => {
+        const d = Math.max(s.startTs - ts, ts - s.endTs, 0);
+        if (d < gap) { gap = d; best = i; }
+      });
+      // Blank time stays blank: only a near miss counts.
+      if (gap <= (length * 3600 * 6) / box.width) point(best);
+      else leave();
+    });
+    track.addEventListener("pointerleave", leave);
+    track.addEventListener("blur", leave);
+    track.addEventListener("keydown", (evt) => {
+      const go = { ArrowRight: at + 1, ArrowLeft: at < 0 ? spans.length - 1 : at - 1, Home: 0, End: spans.length - 1 }[evt.key];
+      if (go === undefined) return;
+      evt.preventDefault();
+      point(Math.max(0, Math.min(spans.length - 1, go)));
+    });
+
+    return el("section", { class: "ribbon-box", "aria-label": "Your day by the hour" },
+      el("div", { class: "ribbon-side", "aria-hidden": "true" }, el("span", null, "Focus"), el("span", null, "Chill")),
+      track,
+      el("div", { class: "ribbon-hours", "aria-hidden": "true" }, ticks.map((h) => el("span", {
+        style: { left: ((h - from) / length) * 100 + "%" }, class: h === from ? "first" : h === to ? "last" : null,
+      }, String(h).padStart(2, "0") + ":00"))));
+  }
+
+  // ---------- Trends ----------
+  function renderTrends() {
+    const picker = segmented("Range", [[7, "7 days"], [30, "30 days"]], state.days, (days, group) => {
+      state.days = days;
+      group.set(days);
+      loadTrends();
+    });
+    [...picker.children].forEach((b) => { b.dataset.focus = "days-" + b.dataset.value; });
+    const data = state.trends;
+    if (!data) {
+      show("trends", state.failed.trends ? problem(state.failed.trends.what, state.failed.trends.err, loadTrends) : loading());
+      return;
+    }
+    const { summary, streaks } = data;
+    // Days before the first tracked one are not empty days.
+    const series = (data.daily || []).filter((d) => data.firstDate && d.date >= data.firstDate);
+    const best = series.reduce((a, b) => (b.workSec > (a?.workSec || 0) ? b : a), null);
+    const counted = summary.workSec + summary.playSec;
+    const range = "the last " + (data.range === "month" ? 30 : 7) + " days";
+
+    const head = el("header", { class: "view-head" },
+      el("div", null,
+        el("h1", null, summary.workSec >= 60 ? duration(summary.workSec) + " of focus" : summary.activeSec ? "No focus time yet" : "Nothing tracked yet"),
+        el("p", { class: "lead" }, summary.activeSec
+          ? "In " + range + "." + (best && series.length > 1 ? " Best day: " + dayName(best.date) + ", " + duration(best.workSec) + "." : "")
+          : "Use the computer as usual. Your days, your best hours, and what distracts you show up here.")),
+      picker);
+    if (!summary.activeSec) {
+      show("trends", head);
+      return;
+    }
+    show("trends", head,
+      el("section", { class: "block" },
+        el("div", { class: "block-head" }, el("h2", null, "Day by day"), legend()),
+        series.length > 7 ? dayColumns(series) : dayRows(series),
+        series.length < (data.daily || []).length ? el("p", { class: "quiet" }, "Tracking started " + dayName(data.firstDate, true) + ".") : null,
+        dataTable("Time per day", ["Day", "Focus", "Chill", "Not counted", "Away"], [...series].reverse().map((d) => [
+          dayName(d.date), duration(d.workSec), duration(d.playSec), duration(d.neutralSec), duration(d.afkSec)]))),
+      el("div", { class: "columns even" }, hoursSection(), triggersSection()),
+      el("div", { class: "columns" },
+        splitSection("Where the time went", data, {
+          work: [
+            streaks.longestFocusMin >= 1 ? "Longest stretch " + minutes(streaks.longestFocusMin) + ", usually " + minutes(streaks.avgFocusMin) : "",
+            counted > 0 ? percent(summary.workSec, counted) + "% focus, " + (100 - percent(summary.workSec, counted)) + "% chill" : ""],
+          neutral: [unsortedNote(data), summary.afkSec >= 60 ? "Away " + duration(summary.afkSec) : ""],
+        }),
+        appsSection("trends", "Apps", data)),
+      coachSection());
+  }
+
+  const loading = () => el("p", { class: "quiet loading" }, "Loading…");
+
+  const legend = () => el("div", { class: "legend" }, ["work", "play"].map((g) => el("span", null, swatch(groupInfo(g).color), groupInfo(g).label)));
+
+  function dayTip(d) {
+    const line = (group, sec) => groupInfo(group).label + " " + duration(sec) + (inGroup(group).some((a) => d.activities?.[a.id] > 0)
+      ? " (" + inGroup(group).filter((a) => d.activities?.[a.id] > 0).map((a) => a.label + " " + duration(d.activities[a.id])).join(", ") + ")" : "");
+    return [line("work", d.workSec), line("play", d.playSec), groupInfo("neutral").label + " " + duration(d.neutralSec)];
+  }
+
+  const dayParts = (d) => [["work", d.workSec], ["play", d.playSec]].filter(([, s]) => s > 0);
+  const dayLabel = (d) => dayName(d.date) + ": " + dayTip(d).join(", ") + ". Open this day";
+
+  function dayRows(series) {
+    const most = Math.max(1, ...series.map((d) => d.workSec + d.playSec));
+    return el("div", { class: "day-rows" }, series.map((d) => withTip(el("button", {
+      type: "button", class: "day-row", "aria-label": dayLabel(d), onclick: () => openDay(d.date),
+    },
+    el("span", { class: "day-name" }, dayName(d.date)),
+    el("span", { class: "day-bar" }, el("span", { class: "parts", style: { width: ((d.workSec + d.playSec) / most) * 100 + "%" } },
+      dayParts(d).map(([g, s]) => el("i", { style: { "flex-grow": s, background: groupInfo(g).color } })))),
+    el("span", { class: "num" }, duration(d.workSec))), dayName(d.date, true), dayTip(d))));
+  }
+
+  function dayColumns(series) {
+    const most = Math.max(1, Math.ceil(Math.max(...series.map((d) => d.workSec + d.playSec)) / 3600));
+    const every = Math.max(1, Math.ceil(series.length / 6));
+    return el("div", { class: "cols-chart" },
+      el("div", { class: "cols-axis", "aria-hidden": "true" }, el("span", null, most + "h"), el("span", null, "0")),
+      el("div", { class: "cols" }, series.map((d, i) => withTip(el("button", {
+        type: "button", class: "col", "aria-label": dayLabel(d), onclick: () => openDay(d.date),
+      },
+      el("span", { class: "col-plot" }, dayParts(d).reverse().map(([g, s]) => el("i", { style: { height: (s / 3600 / most) * 100 + "%", background: groupInfo(g).color } }))),
+      el("span", { class: "col-label" }, (series.length - 1 - i) % every === 0 ? localDate(d.date).toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "")),
+      dayName(d.date, true), dayTip(d)))));
+  }
+
+  function hoursSection() {
+    const hours = state.insights?.peakHours || [];
+    const most = Math.max(...hours.map((h) => h.workSec), 0);
+    if (state.failed.insights && !state.insights) return problem(state.failed.insights.what, state.failed.insights.err, loadTrends);
+    const top = hours.find((h) => h.workSec === most);
+    const span = (h) => String(h).padStart(2, "0") + ":00";
+    return el("section", { class: "block" },
+      el("h2", null, "Your focus hours"),
+      most < 60 ? el("p", { class: "quiet" }, "No focus time in these days yet.") : [
+        el("p", { class: "quiet" }, "You focus most between " + span(top.hour) + " and " + span((top.hour + 1) % 24) + "."),
+        el("div", { class: "hours", role: "img", "aria-label": "Focus time by hour of the day. Most at " + span(top.hour) }, hours.map((h) => withTip(
+          el("div", { class: "hour" + (h === top ? " top" : "") }, el("span", { class: "hour-plot" }, h.workSec > 0 ? el("i", { style: { height: Math.max(3, (h.workSec / most) * 100) + "%" } }) : null),
+            el("span", { class: "col-label" }, h.hour % 6 === 0 ? span(h.hour) : "")),
+          span(h.hour) + " to " + span((h.hour + 1) % 24), ["Focus " + duration(h.workSec), "Chill " + duration(h.playSec), Math.round(h.productivityPct) + "% of your time was focus"]))),
+        dataTable("Time per hour of the day", ["Hour", "Focus", "Chill", "Focus share"], hours.filter((h) => h.workSec + h.playSec > 0).map((h) => [
+          span(h.hour), duration(h.workSec), duration(h.playSec), Math.round(h.productivityPct) + "%"])),
+      ]);
+  }
+
+  function triggersSection() {
+    const all = state.insights?.distractionTriggers || [];
+    const ui = (state.lists.triggers ||= { all: false });
+    const triggers = ui.all ? all : all.slice(0, 5);
+    const find = (t) => state.trends?.apps.find((a) => a.app === t.app)?.pages.find((p) => p.title === t.title);
+    return el("section", { class: "block" },
+      el("h2", null, "What pulls you out of focus"),
+      triggers.length ? el("ul", { class: "pull" }, triggers.map((t) => {
+        const page = find(t);
+        return el("li", { class: "page" },
+          titleCell(t.title, t.name),
+          el("span", { class: "num" }, plural(t.count, "time")),
+          t.title && t.title !== "Private Window" ? labelPill({
+            scope: "title", app: t.app, title: t.title, name: t.name, group: page?.group || "play", activity: page?.activity, taught: page?.taught, sure: true,
+          }) : null);
+      })) : null,
+      all.length > 5 ? el("div", null, button(ui.all ? "Show fewer" : "Show all " + all.length, () => { ui.all = !ui.all; renderTrends(); }, { data: { focus: "triggers" } })) : null,
+      triggers.length ? null : el("p", { class: "quiet" }, "Nothing yet. Pages that turn focus into chill show up here."));
   }
 
   // Reminder kinds in the order a day usually brings them, in the user's words.
-  const COACH_KINDS = [
-    { kind: "nudge", label: "Time to do something useful", hint: "A while without Focus" },
-    { kind: "stand", label: "Get up", hint: "A long time without a pause" },
-    { kind: "drift", label: "You drifted", hint: "Chill during a session" },
-    { kind: "break", label: "Take the break", hint: "Focus time reached" },
-    { kind: "resume", label: "Break is over", hint: "Time to start again" },
+  const REMINDERS = [
+    ["nudge", "Time to do something useful"], ["stand", "Get up"], ["drift", "You drifted"], ["break", "Take the break"], ["resume", "Break is over"],
   ];
 
-  function countOf(value) {
-    return Math.max(0, Math.round(Number(value) || 0));
-  }
-
-  // Splits a reminder count into followed, ignored, and not decided yet.
-  function reminderCounts(raw) {
-    const followed = countOf(raw && raw.followed);
-    const ignored = countOf(raw && raw.ignored);
-    const sent = Math.max(countOf(raw && raw.sent), followed + ignored);
-    return { sent, followed, ignored, open: sent - followed - ignored };
-  }
-
-  function renderCoach() {
+  function coachSection() {
     const data = state.coach;
-    if (!data) return;
+    if (!data) return state.failed.coach ? problem(state.failed.coach.what, state.failed.coach.err, loadTrends) : null;
+    const s = data.sessions;
+    const kinds = REMINDERS.map(([id, label]) => ({ label, sent: 0, followed: 0, ignored: 0, ...data.reminders[id] }));
+    const sent = kinds.reduce((n, k) => n + k.sent, 0);
+    const followed = kinds.reduce((n, k) => n + k.followed, 0);
+    const title = el("h2", null, "Focus sessions and reminders");
+    if (!s.started && !sent) {
+      return el("section", { class: "block" }, title, el("p", { class: "quiet" }, "No sessions in these days. Start one from the FocusGuard icon in the bar."));
+    }
+    const fact = (label, value, note) => el("div", null, el("dt", null, label), el("dd", null, value), note ? el("dd", { class: "quiet" }, note) : null);
+    const of = (part, whole) => (whole ? part + " of " + whole : "None yet");
+    const outcome = (o) => ({ followed: "Followed", ignored: "Ignored" })[o] || "Undecided";
+    return el("section", { class: "block" }, title,
+      el("dl", { class: "facts" },
+        fact("Sessions finished", of(s.finished, s.started), s.started ? duration(s.focusSec) + " of focus" : ""),
+        fact("Breaks taken", of(s.breaksTaken, s.breaksDue)),
+        fact("Reminders followed", of(followed, sent)),
+        fact("Drifted to chill", duration(s.driftSec), "during sessions")),
+      sent ? disclosure("Show each kind of reminder", el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, ["Reminder", "Followed", "Ignored", "Undecided"].map((h) => el("th", { scope: "col" }, h)))),
+        el("tbody", null, kinds.filter((k) => k.sent).map((k) => el("tr", null, el("th", { scope: "row" }, k.label),
+          [k.followed, k.ignored, Math.max(0, k.sent - k.followed - k.ignored)].map((n) => el("td", null, n)))))))) : null,
+      disclosure("Show day by day", el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, ["Day", "Sessions finished", "Followed", "Ignored"].map((h) => el("th", { scope: "col" }, h)))),
+        el("tbody", null, [...data.daily].reverse().filter((d) => d.sessions || d.followed || d.ignored).map((d) => el("tr", null, el("th", { scope: "row" }, dayName(d.date)),
+          [d.sessions ? d.finished + " of " + d.sessions : "None", d.followed, d.ignored].map((n) => el("td", null, n)))))))),
+      data.recent.length ? disclosure("Show the latest reminders", el("ul", { class: "plain-list" }, data.recent.map((r) => el("li", null,
+        el("span", { class: "quiet num" }, dayName(isoDate(new Date(r.ts * 1000))) + " " + clock(r.ts)),
+        el("span", { class: "grow" }, (REMINDERS.find(([id]) => id === r.kind) || [0, "Reminder"])[1]),
+        el("span", null, outcome(r.outcome)))))) : null);
+  }
 
-    const sessions = data.sessions || {};
-    const kinds = COACH_KINDS.map((k) => ({ ...k, ...reminderCounts((data.reminders || {})[k.kind]) }));
-    const total = { sent: 0, followed: 0, ignored: 0, open: 0 };
-    for (const k of kinds) for (const key of Object.keys(total)) total[key] += k[key];
+  // ---------- Teach ----------
+  function queueTarget(item, whole) {
+    return {
+      scope: whole ? "app" : "title", app: item.app, title: whole ? "" : item.title, name: item.name,
+      group: item.group, activity: item.activity, unsorted: item.category === "Uncategorized",
+    };
+  }
 
-    const days = countOf(data.days);
-    $("coach-desc").textContent = "Last " + days + " days: how often you finish a session and act on a reminder";
+  // Worth a question: a minute or more that is not sorted, or a shaky guess.
+  const isUnsure = (item) => item.seconds >= 60
+    && (item.category === "Uncategorized" || !item.predictedGroup || item.predictedActivityUnsure || item.confidence < 0.9);
 
-    const empty = countOf(sessions.started) === 0 && total.sent === 0;
-    $("coach-body").classList.toggle("hidden", empty);
-    const emptyNode = $("coach-empty");
-    emptyNode.classList.toggle("hidden", !empty);
-    if (empty) {
-      clearNode(emptyNode);
-      emptyNode.appendChild(el("div", { className: "coach-empty-title", textContent: "No focus sessions in the last " + days + " days" }));
-      emptyNode.appendChild(el("div", {
-        textContent: "Start one from the FocusGuard icon in the bar. Your sessions, breaks, and reminders will show up here.",
-      }));
+  function renderTeach() {
+    const guesses = state.review?.reviewQueue || [];
+    const queue = guesses.filter(isUnsure);
+    const badge = $("teach-count");
+    badge.textContent = String(queue.length);
+    badge.hidden = queue.length === 0;
+    badge.setAttribute("aria-label", plural(queue.length, "window") + " to check");
+    if (!state.review) {
+      show("teach", state.failed.review ? problem(state.failed.review.what, state.failed.review.err, loadReview) : loading());
       return;
     }
-
-    renderCoachStats(sessions, total);
-    renderCoachDaily(Array.isArray(data.daily) ? data.daily : []);
-    renderCoachKinds(kinds);
-    renderCoachRecent(Array.isArray(data.recent) ? data.recent : []);
+    const open = queue.filter((item) => !state.skipped.has(targetKey(queueTarget(item))));
+    const item = open[0];
+    const ui = (state.lists.teach ||= { all: false });
+    show("teach",
+      el("header", { class: "view-head" }, el("div", null,
+        el("h1", null, item ? "What was this?" : queue.length ? "That is all for now" : "Nothing to check"),
+        el("p", { class: "lead" }, item ? "FocusGuard learns from each answer and corrects past time too."
+          : queue.length ? "You skipped " + plural(queue.length, "window") + "." : "FocusGuard is sure about what you did this week."))),
+      state.config?.ml?.enabled === false ? el("p", { class: "note" }, "Guessing is off, so answers for one page only correct the past. ",
+        el("a", { href: "#settings/guessing" }, "Turn it on in Settings")) : null,
+      item ? reviewCard(item, open.length) : null,
+      queue.length && !item ? el("div", { class: "actions" }, button("Show skipped windows", () => { state.skipped.clear(); renderTeach(); })) : null,
+      guesses.length ? el("div", { class: "review-all" },
+        button(ui.all ? "Hide the list" : "Show the latest guesses", () => { ui.all = !ui.all; renderTeach(); }, { "aria-expanded": String(ui.all), data: { focus: "teach-all" } }),
+        ui.all ? el("ul", { class: "pull" }, guesses.map((q) => el("li", { class: "page" },
+          titleCell(q.title, q.name),
+          el("span", { class: "num" }, duration(q.seconds)),
+          labelPill(queueTarget(q))))) : null) : null,
+      el("div", { class: "columns even" }, wordsSection(), labelledApps()),
+      learnedSection());
   }
 
-  function renderCoachStats(sessions, total) {
-    const container = $("coach-stats");
-    clearNode(container);
-
-    const started = countOf(sessions.started);
-    const finished = countOf(sessions.finished);
-    const due = countOf(sessions.breaksDue);
-    const taken = countOf(sessions.breaksTaken);
-    const drift = countOf(sessions.driftSec);
-
-    const tile = (label, value, sub) => el("div", { className: "mini-stat" }, [
-      el("span", { className: "mini-stat-label", textContent: label }),
-      el("span", { className: "mini-stat-val", textContent: value }),
-      el("span", { className: "kpi-sub", textContent: sub }),
-    ]);
-    const outOf = (part, whole) => (whole > 0 ? part + " of " + whole : "None yet");
-
-    container.appendChild(tile(
-      "Sessions finished",
-      outOf(finished, started),
-      started === 0 ? "No session started" : finished >= started ? "Every one you started" : (started - finished) + " not finished"
-    ));
-    container.appendChild(tile(
-      "Focus time in sessions",
-      fmtDuration(sessions.focusSec),
-      drift > 0 ? fmtDuration(drift) + " drifted to Chill" : "No time lost to Chill"
-    ));
-    container.appendChild(tile(
-      "Breaks taken",
-      outOf(taken, due),
-      due === 0 ? "No break was due" : taken >= due ? "Every one that was due" : (due - taken) + " not taken"
-    ));
-    container.appendChild(tile(
-      "Reminders followed",
-      outOf(total.followed, total.sent),
-      total.sent === 0 ? "No reminder sent" : total.ignored + " ignored" + (total.open > 0 ? ", " + total.open + " undecided" : "")
-    ));
-  }
-
-  function shortDay(dateStr) {
-    const text = String(dateStr || "");
-    return text.length >= 10 ? text.slice(5) : text;
-  }
-
-  // Followed grows up and ignored grows down from one zero line, on one scale,
-  // so the two read apart without color.
-  function renderCoachDaily(daily) {
-    const container = $("coach-chart");
-    const tbody = $("coach-table-body");
-    clearNode(container);
-    clearNode(tbody);
-
-    const series = daily.map((d) => ({
-      date: String(d.date || ""),
-      sessions: countOf(d.sessions),
-      finished: countOf(d.finished),
-      followed: countOf(d.followed),
-      ignored: countOf(d.ignored),
-    }));
-
-    for (const d of [...series].reverse()) {
-      tbody.appendChild(el("tr", null, [
-        el("th", { scope: "row", textContent: shortDay(d.date) }),
-        el("td", { textContent: d.sessions > 0 ? d.finished + " of " + d.sessions : "–" }),
-        el("td", { textContent: d.followed }),
-        el("td", { textContent: d.ignored }),
-      ]));
-    }
-
-    const followed = series.reduce((acc, d) => acc + d.followed, 0);
-    const ignored = series.reduce((acc, d) => acc + d.ignored, 0);
-    if (followed + ignored === 0) {
-      container.appendChild(el("div", { className: "empty-state", textContent: "No reminder was followed or ignored in these days." }));
-      return;
-    }
-
-    const upMax = Math.max(1, ...series.map((d) => d.followed));
-    const downMax = Math.max(1, ...series.map((d) => d.ignored));
-    const unit = Math.min(24, 132 / (upMax + downMax));
-    const labelEvery = series.length <= 7 ? 1 : Math.ceil(series.length / 5);
-
-    const bar = (count, cls) => {
-      const node = el("div", { className: "coach-bar " + cls });
-      node.style.height = (count * unit).toFixed(1) + "px";
-      return node;
-    };
-    const half = (cls, max, child) => {
-      const node = el("div", { className: "coach-half " + cls }, child);
-      node.style.height = (max * unit).toFixed(1) + "px";
-      return node;
-    };
-
-    const plot = el("div", { className: "coach-plot" });
-    series.forEach((d, idx) => {
-      const labelled = (series.length - 1 - idx) % labelEvery === 0;
-      const col = el("div", { className: "coach-day" }, [
-        half("coach-up", upMax, d.followed > 0 ? bar(d.followed, "coach-bar-followed") : null),
-        half("coach-down", downMax, d.ignored > 0 ? bar(d.ignored, "coach-bar-ignored") : null),
-        el("div", { className: "coach-day-label" }, [el("span", { textContent: labelled ? shortDay(d.date) : "" })]),
-      ]);
-      col.addEventListener("mouseenter", (evt) => {
-        showTooltip(evt, d.date, [
-          "Followed: " + d.followed,
-          "Ignored: " + d.ignored,
-          "Sessions finished: " + (d.sessions > 0 ? d.finished + " of " + d.sessions : "none started"),
-        ]);
-      });
-      col.addEventListener("mousemove", moveTooltip);
-      col.addEventListener("mouseleave", hideTooltip);
-      plot.appendChild(col);
+  function reviewCard(item, left) {
+    const guess = item.predictedActivity || item.predictedGroup;
+    const all = item.browser ? null : toggle({ id: "whole-app" });
+    const onpick = (label) => teach(queueTarget(item, Boolean(all?.checked)), label).then((ok) => {
+      if (ok && state.view === "teach") $("view-teach").querySelector(".choice")?.focus({ preventScroll: true });
     });
-
-    container.appendChild(el("div", {
-      className: "coach-chart",
-      role: "img",
-      "aria-label": "Reminders per day over " + series.length + " days: " + followed + " followed, " + ignored + " ignored",
-    }, [
-      el("div", { className: "coach-axis" }, [
-        half("coach-up", upMax, el("span", { textContent: upMax })),
-        el("span", { className: "coach-axis-zero", textContent: "0" }),
-        half("coach-down", downMax, el("span", { textContent: downMax })),
-      ]),
-      plot,
-    ]));
+    const because = (item.because || []).join(", ");
+    const title = pageName(item.title, item.name) || item.name;
+    return el("section", { class: "review", "aria-label": "Window to check" },
+      el("div", { class: "review-what" },
+        el("h2", { dir: "auto", title: item.title }, title),
+        el("p", { class: "quiet" }, (title === item.name ? "" : item.name + ", ") + duration(item.seconds) + " this week")),
+      choices(onpick, guess, true),
+      guess ? el("p", { class: "quiet" }, "My guess is " + byId(guess).label + ", " + Math.round(item.confidence * 100) + "% sure"
+        + (because ? " because of: " + because : "") + ".") : null,
+      el("div", { class: "review-foot" },
+        all ? el("label", { class: "switch-line", for: "whole-app" }, all, el("span", null, "Use my answer for all of " + item.name)) : el("span"),
+        el("span", { class: "quiet" }, left + " left"),
+        button("Skip", () => { state.skipped.add(targetKey(queueTarget(item))); renderTeach(); $("view-teach").querySelector("[data-focus=skip]")?.focus(); }, { data: { focus: "skip" } })));
   }
 
-  function renderCoachKinds(kinds) {
-    const container = $("coach-kinds");
-    clearNode(container);
-    const maxSent = Math.max(1, ...kinds.map((k) => k.sent));
-
-    for (const k of kinds) {
-      const parts = [];
-      if (k.followed > 0) parts.push(k.followed + " followed");
-      if (k.ignored > 0) parts.push(k.ignored + " ignored");
-      if (k.open > 0) parts.push(k.open + " undecided");
-
-      const segments = [["followed", k.followed], ["ignored", k.ignored], ["open", k.open]]
-        .filter(([, count]) => count > 0)
-        .map(([name, count]) => {
-          const seg = el("div", { className: "coach-seg coach-seg-" + name });
-          seg.style.flexGrow = String(count);
-          return seg;
-        });
-      const barNode = el("div", { className: "coach-kind-bar", "aria-hidden": "true" }, segments);
-      barNode.style.width = ((k.sent / maxSent) * 100).toFixed(1) + "%";
-
-      container.appendChild(
-        el("div", { className: "coach-kind" }, [
-          el("div", { className: "coach-kind-top" }, [
-            el("span", { className: "coach-kind-name", textContent: k.label }),
-            el("span", {
-              className: "coach-kind-count" + (k.sent > 0 ? "" : " text-muted"),
-              textContent: parts.length ? parts.join(", ") : "None sent",
-            }),
-          ]),
-          el("div", { className: "ranked-meta", textContent: k.hint }),
-          k.sent > 0 ? barNode : null,
-        ])
-      );
-    }
-  }
-
-  function renderCoachRecent(recent) {
-    const container = $("coach-recent");
-    clearNode(container);
-
-    if (recent.length === 0) {
-      container.appendChild(el("li", { className: "empty-state", textContent: "No reminders in these days." }));
-      return;
-    }
-
-    const now = new Date();
-    const dayText = (ts) => {
-      const d = new Date(Number(ts) * 1000);
-      const start = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
-      const ago = Math.round((start(now) - start(d)) / 86400000);
-      if (ago === 0) return "Today";
-      if (ago === 1) return "Yesterday";
-      return String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
-    };
-    const outcomes = {
-      followed: ["dot dot-work", "Followed"],
-      ignored: ["dot dot-play", "Ignored"],
-    };
-
-    for (const item of recent.slice(0, 8)) {
-      const known = COACH_KINDS.find((k) => k.kind === item.kind);
-      const [dotClass, outcomeText] = outcomes[item.outcome] || ["dot dot-open", "Undecided"];
-      container.appendChild(
-        el("li", { className: "coach-recent-row" }, [
-          el("span", { className: "coach-recent-time", textContent: dayText(item.ts) + " " + fmtClock(item.ts) }),
-          el("span", { className: "coach-recent-name", textContent: known ? known.label : "Reminder" }),
-          el("span", { className: "legend-item coach-outcome" }, [el("i", { className: dotClass }), outcomeText]),
-        ])
-      );
-    }
-  }
-
-  // Heat cells go from pale to strong, so their text is chosen per cell: the
-  // theme's own if it reads (4.5:1), else black or white, whichever reads better.
-  function setReadableText(node) {
-    const luminance = (color) => {
-      const parts = color.match(/[\d.]+/g).slice(0, 3).map(Number);
-      const linear = parts.map((v) => {
-        const c = color.startsWith("color(") ? v : v / 255;
-        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-      });
-      return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
-    };
-    const style = getComputedStyle(node);
-    const back = luminance(style.backgroundColor);
-    const text = luminance(style.color);
-    if ((Math.max(back, text) + 0.05) / (Math.min(back, text) + 0.05) >= 4.5) return;
-    node.style.color = back > 0.179 ? "#000" : "#fff";
-  }
-
-  function renderHeatmap(peakHours) {
-    const container = $("heatmap-container");
-    clearNode(container);
-
-    const byHour = new Map();
-    for (const h of peakHours) byHour.set(Number(h.hour), h);
-
-    for (let hour = 0; hour < 24; hour++) {
-      const info = byHour.get(hour) || { hour, workSec: 0, playSec: 0, productivityPct: 0 };
-      const workSec = Number(info.workSec || 0);
-      const playSec = Number(info.playSec || 0);
-      const hasData = workSec + playSec > 0;
-      const pct = Math.round(Number(info.productivityPct || 0));
-
-      const cell = el("div", { className: "heat-cell" }, [
-        el("div", { className: "heat-hour", textContent: String(hour).padStart(2, "0") }),
-        el("div", { className: "heat-pct", textContent: hasData ? pct + "%" : "–" }),
-      ]);
-
-      if (hasData) {
-        if (pct >= 65) {
-          const alpha = 18 + Math.round((pct / 100) * 42);
-          cell.style.background = "color-mix(in srgb, var(--green) " + alpha + "%, var(--surface))";
-        } else if (pct >= 35) {
-          cell.style.background = "color-mix(in srgb, var(--yellow) 28%, var(--surface))";
-        } else {
-          cell.style.background = "color-mix(in srgb, var(--red) 30%, var(--surface))";
-        }
-      } else {
-        cell.style.background = "var(--bg)";
-      }
-
-      cell.addEventListener("mouseenter", (evt) => {
-        showTooltip(evt, String(hour).padStart(2, "0") + ":00 – " + String((hour + 1) % 24).padStart(2, "0") + ":00", [
-          "Focus: " + fmtDuration(workSec) + " (" + (hasData ? pct + "%" : "no data") + ")",
-          "Chill: " + fmtDuration(playSec),
-        ]);
-      });
-      cell.addEventListener("mousemove", moveTooltip);
-      cell.addEventListener("mouseleave", hideTooltip);
-
-      container.appendChild(cell);
-      setReadableText(cell);
-    }
-  }
-
-  function renderTriggers(triggers) {
-    const container = $("triggers-container");
-    clearNode(container);
-
-    if (!triggers || triggers.length === 0) {
-      container.appendChild(el("div", {
-        className: "empty-state",
-        textContent: "No focus → chill distraction triggers detected yet.",
-      }));
-      return;
-    }
-
-    const maxCount = Math.max(1, ...triggers.map((t) => Number(t.count || 0)));
-    for (const trig of triggers) {
-      const cnt = Number(trig.count || 0);
-      const pct = Math.max(6, Math.round((cnt / maxCount) * 100));
-      const fill = el("div", { className: "bar-fill" });
-      fill.style.width = pct + "%";
-      fill.style.background = "var(--red)";
-
-      container.appendChild(
-        el("div", { className: "ranked-item" }, [
-          el("div", { className: "ranked-top" }, [
-            el("span", { className: "ranked-name", textContent: trig.app || "Unknown" }),
-            el("span", { className: "pill pill-play", textContent: cnt + "x" }),
-          ]),
-          el("div", {
-            className: "ranked-meta",
-            textContent: (trig.title || "(no title)") + (trig.category ? " · " + trig.category : ""),
-          }),
-          el("div", { className: "bar-track" }, [fill]),
-        ])
-      );
-    }
-  }
-
-  function renderMlCard(ml) {
-    const check = ml.selfCheck || {};
-    $("ml-total-examples").textContent = String(Number(ml.totalExamples || 0));
-    const counts = ml.activityCounts || {};
-    $("ml-activity-counts").textContent = ACTIVITIES.filter((a) => counts[a.id] > 0)
-      .map((a) => a.label + " " + counts[a.id])
-      .join(" · ");
-    $("ml-user-taught").textContent = String(Number(ml.knownWords || 0));
-    $("ml-auto-learned").textContent = check.tested ? check.right + " of " + check.tested : "—";
-    $("ml-auto-learned").title = "How many of your labels it guesses right when each one is hidden from it";
-
-    const enabledToggle = $("ml-enabled-toggle");
-    if (enabledToggle) enabledToggle.checked = ml.enabled !== false;
-
-    const thrPct = Math.max(50, Math.min(95, Math.round(Number(ml.confidenceThreshold || 0.72) * 100)));
-    const slider = $("ml-threshold-slider");
-    if (slider) slider.value = String(thrPct);
-    $("ml-threshold-val").textContent = thrPct + "%";
-
-    const topTokens = ml.topTokens || {};
-    renderWordChips($("ml-work-words"), topTokens.work || [], "chip-work", "No focus words learned yet.");
-    renderWordChips($("ml-play-words"), topTokens.play || [], "chip-play", "No chill words learned yet.");
-  }
-
-  function renderWordChips(container, tokens, extraClass, emptyText) {
-    clearNode(container);
-    if (!tokens || tokens.length === 0) {
-      container.appendChild(el("span", { className: "text-muted", textContent: emptyText }));
-      return;
-    }
-    for (const item of tokens) {
-      const tok = typeof item === "string" ? item : item.token;
-      if (!tok) continue;
-      container.appendChild(el("span", { className: "chip " + extraClass, textContent: tok }));
-    }
-  }
-
-  function renderReviewQueue(queue) {
-    const container = $("ml-queue-container");
-    clearNode(container);
-
-    const badge = $("nav-queue-badge");
-    if (badge) {
-      badge.textContent = String(queue.length);
-      badge.classList.toggle("hidden", queue.length === 0);
-    }
-
-    if (!queue || queue.length === 0) {
-      container.appendChild(el("div", {
-        className: "empty-state",
-        textContent: "All caught up! No uncertain or ambiguous window titles waiting for review.",
-      }));
-      return;
-    }
-
-    for (const item of queue) {
-      // The percentage is how sure the model is of the group, not of the activity.
-      const predText = item.predictedGroup
-        ? "AI guess: " + (item.predictedActivityUnsure ? "maybe " : "") + labelText(item.predictedGroup, item.predictedActivity) +
-          " (" + (item.predictedActivity ? groupLabel(item.predictedGroup) + " " : "") + Math.round((item.confidence || 0) * 100) + "%)" +
-          ((item.because || []).length ? " from " + item.because.join(", ") : "")
-        : "Current: " + labelText(item.group, item.activity);
-
-      const teach = async (label, btn) => {
-        btn.disabled = true;
-        try {
-          const res = await apiPost("/api/ml/teach", {
-            app: item.app || "",
-            title: item.title || "",
-            label,
-            relabelHistory: true,
-          });
-          const relab = Number(res.relabeled || 0);
-          showToast(
-            "Taught as " + labelText(label, label) + (relab > 0 ? " · updated " + relab + " past entries" : ""),
-            "success"
-          );
-          await Promise.all([loadInsights(), loadOverview()]);
-        } catch (err) {
-          btn.disabled = false;
-          showToast(err.message || "Failed to teach model", "error");
-        }
-      };
-
-      const guess = item.predictedActivity || item.predictedGroup;
-      const buttons = [...ACTIVITIES, { id: "neutral", group: "neutral", label: "Neutral" }].map((choice) => {
-        const guessed = choice.id === guess;
-        const btn = el("button", {
-          type: "button",
-          className: "btn btn-sm btn-" + choice.group + (guessed ? " btn-guess" : ""),
-          title: guessed ? "The model's guess. Press to confirm" : null,
-        }, [choice.label, guessed ? el("span", { className: "guess-tag", textContent: "AI guess" }) : null]);
-        btn.addEventListener("click", () => teach(choice.id, btn));
-        return btn;
-      });
-
-      container.appendChild(
-        el("div", { className: "queue-item" }, [
-          el("div", { className: "queue-info" }, [
-            el("div", { className: "queue-title", textContent: item.title || "(no title)" }),
-            el("div", {
-              className: "queue-meta",
-              textContent: (item.app || "Unknown") + " · " + fmtDuration(item.seconds || 0) + " · " + predText,
-            }),
-          ]),
-          el("div", { className: "queue-actions" }, buttons),
-        ])
-      );
-    }
-  }
-
-  // ---------- 2-Click Inline Confirmation (Safe, no window.confirm) ----------
-  function bindTwoClickConfirm(btn, onConfirm) {
-    if (!btn) return;
-    const origText = btn.textContent;
-    let timerId = null;
-
-    const disarm = () => {
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
-        timerId = null;
-      }
-      delete btn.dataset.armed;
-      btn.classList.remove("confirm-armed");
-      btn.textContent = origText;
-    };
-
-    btn.addEventListener("click", async () => {
-      if (btn.disabled) return;
-      if (btn.dataset.armed !== "1") {
-        btn.dataset.armed = "1";
-        btn.classList.add("confirm-armed");
-        btn.textContent = "Click again to confirm";
-        timerId = window.setTimeout(disarm, 4000);
-        return;
-      }
-
-      disarm();
-      btn.disabled = true;
-      try {
-        await onConfirm();
-      } finally {
-        btn.disabled = false;
-      }
-    });
-  }
-
-  // ---------- View 3: Limits & Controls ----------
-  const COACH_DEFAULTS = {
-    focusMinutes: 50,
-    breakMinutes: 10,
-    nudgeEnabled: true,
-    nudgeMinutes: 30,
-    standEnabled: true,
-    standMinutes: 60,
-    soundEnabled: true,
-    soundVolume: 60,
-    soundVolumes: {},
-    soundProfile: "gentle",
-  };
-
-  function coachSettings(cfg) {
-    const coach = { ...COACH_DEFAULTS, ...((cfg && cfg.coach) || {}) };
-    // The file can be edited by hand.
-    coach.soundVolumes = Object.fromEntries(Object.entries(coach.soundVolumes || {}).filter(([, o]) => Number.isFinite(o?.volume)));
-    return coach;
-  }
-
-  function renderLimitsView() {
-    const cfg = state.config;
-    if (!cfg) return;
-
-    const mode = cfg.enforcementMode === "remind" ? "remind" : "enforce";
-    $("mode-enforce-btn").classList.toggle("active", mode === "enforce");
-    $("mode-remind-btn").classList.toggle("active", mode === "remind");
-
-    // Focus Dwell Delay (Ignore brief pass-overs)
-    const dwellVal = Number.isFinite(Number(cfg.minDwellSeconds))
-      ? Math.max(0, Math.min(60, Math.round(Number(cfg.minDwellSeconds))))
-      : 4;
-    const dwellInput = $("dwell-seconds");
-    if (dwellInput) dwellInput.value = String(dwellVal);
-
-    // Privacy: Redact incognito / private window titles
-    const redactInput = $("privacy-redact-private");
-    if (redactInput) {
-      redactInput.checked = cfg.privacy?.redactPrivateWindows !== false;
-    }
-
-    // Focus sessions and reminders
-    const coach = coachSettings(cfg);
-    $("coach-focus").value = String(coach.focusMinutes);
-    $("coach-break").value = String(coach.breakMinutes);
-    $("coach-nudge").value = String(coach.nudgeMinutes);
-    $("coach-stand").value = String(coach.standMinutes);
-    $("coach-nudge-enabled").checked = coach.nudgeEnabled;
-    $("coach-stand-enabled").checked = coach.standEnabled;
-    $("coach-nudge").disabled = !coach.nudgeEnabled;
-    $("coach-stand").disabled = !coach.standEnabled;
-    $("coach-sound-enabled").checked = coach.soundEnabled;
-    $("coach-volume").disabled = !coach.soundEnabled;
-
-    renderVolume();
-    renderSounds();
-
-    // Chill Bank
-    const pb = cfg.playBank || {};
-    $("pb-enabled").checked = pb.enabled !== false;
-    $("pb-mode").value = pb.mode === "fixed" ? "fixed" : "ratio";
-    $("pb-earn").value = String(pb.earnMinutesPerWorkHour ?? 20);
-    $("pb-base").value = String(pb.dailyBasePlayMinutes ?? 15);
-    $("pb-max").value = String(pb.dailyMaxPlayMinutes ?? 120);
-    $("pb-fixed").value = String(pb.fixedDailyPlayMinutes ?? 60);
-
-    // Study Keywords
-    renderKeywordsList(cfg.studyKeywords || []);
-
-    // Limit Rules
-    renderRulesList(cfg.limits || []);
-  }
-
-  // The slider is for the output in use now; the others keep their own volume.
-  function renderVolume() {
-    if (!state.config) return;
-    const coach = coachSettings(state.config);
-    const output = state.sounds?.output;
-    const volume = (output && coach.soundVolumes[output.id]?.volume) ?? coach.soundVolume;
-    $("coach-volume").value = String(volume);
-    $("coach-volume-val").textContent = volume + "%";
-    $("coach-volume-label").textContent = output ? "Volume on " + output.name : "Volume";
-    const others = Object.entries(coach.soundVolumes).filter(([id]) => id !== output?.id);
-    $("coach-volume-hint").textContent = "Each output, such as speakers or headphones, keeps its own volume."
-      + (others.length ? " Also saved: " + others.map(([, o]) => o.name + " " + o.volume + "%").join(", ") + "." : "");
-  }
-
-  // Drawn again when either the profiles or the settings arrive.
-  function renderSounds() {
-    if (!state.sounds || !state.config) return;
-    const profiles = state.sounds.profiles || [];
-    const saved = coachSettings(state.config).soundProfile;
-    const known = profiles.some((p) => p.id === saved);
-    const active = known ? saved : "gentle";
-
-    const cards = $("sound-profiles");
-    const hadFocus = cards.contains(document.activeElement);
-    clearNode(cards);
-    for (const p of profiles) {
-      cards.appendChild(el("button", {
-        type: "button",
-        className: "mode-card" + (p.id === active ? " active" : ""),
-        "aria-pressed": String(p.id === active),
-        dataset: { profile: p.id },
-      }, [
-        el("div", { className: "mode-card-title", textContent: p.name || p.id }),
-        el("div", { className: "mode-card-desc", textContent: p.description || (p.custom ? "Your own sounds" : "") }),
-      ]));
-    }
-    if (hadFocus) cards.querySelector(".active")?.focus();
-
-    const missing = $("sound-profile-missing");
-    missing.classList.toggle("hidden", known);
-    missing.textContent = "Your sound profile '" + saved + "' was not found, so the gentle sounds play.";
-
-    const events = state.sounds.events || {};
-    const hear = $("coach-sounds");
-    clearNode(hear);
-    for (const [id, label] of Object.entries(events)) {
-      hear.appendChild(el("button", { type: "button", className: "btn btn-secondary btn-sm", dataset: { sound: id }, textContent: label }));
-    }
-    $("sound-file-names").textContent = Object.keys(events).join(", ");
-  }
-
-  function renderKeywordsList(keywords) {
-    const container = $("keywords-list");
-    clearNode(container);
-
-    if (!keywords.length) {
-      container.appendChild(el("span", { className: "text-muted", textContent: "No custom study keywords yet." }));
-      return;
-    }
-
-    keywords.forEach((kw) => {
-      const removeBtn = el("button", {
-        type: "button",
-        className: "chip-remove",
-        title: "Remove keyword",
-        textContent: "×",
-      });
-      removeBtn.addEventListener("click", () => {
-        saveListItem({ list: "studyKeywords", op: "delete", key: kw, was: kw }, "Removed study keyword");
-      });
-
-      container.appendChild(
-        el("span", { className: "chip chip-work" }, [
-          document.createTextNode(kw),
-          removeBtn,
-        ])
-      );
-    });
-  }
-
-  // A group rule may still hold an older name, so it is shown in today's words.
-  function rulePatternText(rule) {
-    const pattern = String(rule.pattern || "");
-    if (rule.matchType !== "group") return pattern;
-    const word = pattern.trim().replace(/^\^|\$$/g, "").toLowerCase();
-    const groups = { focus: "work", work: "work", productivity: "work", chill: "play", leisure: "play", play: "play", neutral: "neutral" };
-    return activityInfo(word) || groups[word] ? labelText(groups[word], word) : pattern;
-  }
-
-  function renderRulesList(limits) {
-    const container = $("rules-list");
-    clearNode(container);
-
-    if (!limits.length) {
-      container.appendChild(el("div", { className: "empty-state", textContent: "No limit rules configured yet." }));
-      return;
-    }
-
-    limits.forEach((rule) => {
-      const ruleKey = rule.id || rule.name;
-      const enabledCheckbox = el("input", { type: "checkbox", checked: rule.enabled !== false });
-      const modeSelect = el("select", { className: "input" }, [
-        el("option", { value: "remind", textContent: "Remind" }),
-        el("option", { value: "timer", textContent: "Timer" }),
-        el("option", { value: "block", textContent: "Block" }),
-      ]);
-      modeSelect.value = rule.mode || "remind";
-
-      const actionSelect = el("select", { className: "input" }, [
-        el("option", { value: "close", textContent: "Close window" }),
-        el("option", { value: "notify", textContent: "Only notify" }),
-      ]);
-      actionSelect.value = rule.action === "close" ? "close" : "notify";
-
-      const minsInput = el("input", {
-        type: "number",
-        className: "input",
-        min: "0",
-        max: "1440",
-        value: String(rule.dailyMinutes ?? 30),
-      });
-
-      const schedStart = el("input", {
-        type: "time",
-        className: "input",
-        value: rule.schedule && rule.schedule.start ? rule.schedule.start : "",
-      });
-
-      const schedEnd = el("input", {
-        type: "time",
-        className: "input",
-        value: rule.schedule && rule.schedule.end ? rule.schedule.end : "",
-      });
-
-      const usePbCheckbox = el("input", { type: "checkbox", checked: Boolean(rule.usePlayBank) });
-
-      const readRow = () => ({
-        enabled: enabledCheckbox.checked,
-        mode: modeSelect.value,
-        action: actionSelect.value,
-        dailyMinutes: minsInput.value !== "" && minsInput.checkValidity()
-          ? Number(minsInput.value)
-          : Number(rule.dailyMinutes ?? 30),
-        usePlayBank: usePbCheckbox.checked,
-        schedule: schedStart.value && schedEnd.value
-          ? {
-              days: Array.isArray(rule.schedule?.days) ? rule.schedule.days : [1, 2, 3, 4, 5, 6, 7],
-              start: schedStart.value,
-              end: schedEnd.value,
+  function wordsSection() {
+    const words = state.config?.studyKeywords || [];
+    const input = el("input", { type: "text", class: "input", id: "new-word", placeholder: "calculus", autocomplete: "off" });
+    const error = el("p", { class: "error", role: "alert", hidden: true });
+    const add = button("Add word", null, { type: "submit" });
+    return el("section", { class: "block" },
+      el("h2", null, "Words that always mean focus"),
+      el("p", { class: "quiet" }, "A window with one of these in its title counts as focus, whatever the app."),
+      el("form", {
+        class: "add-line", novalidate: true, onsubmit: (evt) => {
+          evt.preventDefault();
+          const word = input.value.trim();
+          if (!word) { input.focus(); return; }
+          busy(add, async () => {
+            try {
+              await saveConfig({ edit: { list: "studyKeywords", op: "add", item: word } });
+              renderTeach();
+              $("new-word")?.focus();
+              announce("Added " + word);
+            } catch (err) {
+              error.textContent = err.message;
+              error.hidden = false;
             }
-          : null,
-      });
-      const before = readRow();
-
-      // Sends only the fields that differ from what this row first showed.
-      const commitRule = () => {
-        const set = Object.fromEntries(
-          Object.entries(readRow()).filter(([field, value]) => JSON.stringify(value) !== JSON.stringify(before[field]))
-        );
-        if (Object.keys(set).length === 0) {
-          showToast("Nothing changed in this rule");
-          return;
-        }
-        saveListItem({ list: "limits", op: "update", key: ruleKey, was: rule, set }, "Updated rule: " + (rule.name || ruleKey));
-      };
-
-      enabledCheckbox.addEventListener("change", commitRule);
-      modeSelect.addEventListener("change", commitRule);
-      actionSelect.addEventListener("change", commitRule);
-      usePbCheckbox.addEventListener("change", commitRule);
-
-      const saveBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm", textContent: "Save" });
-      saveBtn.addEventListener("click", commitRule);
-
-      const delBtn = el("button", { type: "button", className: "btn btn-danger-outline btn-sm", textContent: "Delete" });
-      delBtn.addEventListener("click", () => {
-        saveListItem({ list: "limits", op: "delete", key: ruleKey, was: rule }, "Deleted rule");
-      });
-
-      container.appendChild(
-        el("div", { className: "rule-row" }, [
-          el("div", { className: "rule-row-top" }, [
-            el("div", { className: "rule-title-group" }, [
-              el("label", { className: "switch-label" }, [
-                enabledCheckbox,
-                el("span", { className: "rule-name", textContent: rule.name || rule.id || "Rule" }),
-              ]),
-              el("span", {
-                className: "rule-pattern",
-                textContent: (rule.matchType || "match") + ": " + rulePatternText(rule),
-              }),
-            ]),
-            el("div", { className: "queue-actions" }, [saveBtn, delBtn]),
-          ]),
-          el("div", { className: "rule-controls" }, [
-            el("label", { className: "field" }, [el("span", { textContent: "Mode" }), modeSelect]),
-            // A reminder never closes anything, so the choice only shows for the other modes.
-            el("label", { className: "field" + (modeSelect.value === "remind" ? " hidden" : "") }, [
-              el("span", { textContent: "At the Limit" }),
-              actionSelect,
-            ]),
-            el("label", { className: "field" }, [el("span", { textContent: "Daily Mins" }), minsInput]),
-            el("label", { className: "field" }, [el("span", { textContent: "Sched Start" }), schedStart]),
-            el("label", { className: "field" }, [el("span", { textContent: "Sched End" }), schedEnd]),
-            el("label", { className: "field checkbox-field" }, [usePbCheckbox, el("span", { textContent: "Use Chill Bank" })]),
-          ]),
-        ])
-      );
-    });
+          });
+        },
+      }, el("label", { class: "sr-only", for: "new-word" }, "New word"), input, add),
+      error,
+      words.length ? el("ul", { class: "chips" }, words.map((word) => el("li", { class: "chip" }, el("span", { dir: "auto" }, word),
+        el("button", {
+          type: "button", class: "btn icon", "aria-label": "Remove " + word, onclick: (evt) => busy(evt.currentTarget, async () => {
+            try {
+              await saveConfig({ edit: { list: "studyKeywords", op: "delete", key: word, was: word } });
+              renderTeach();
+              $("new-word")?.focus();
+              toast("Removed “" + word + "”", { undo: async () => { await saveConfig({ edit: { list: "studyKeywords", op: "add", item: word } }); renderTeach(); toast("Undone"); } });
+            } catch (err) {
+              toast(err.message, { error: true });
+              loadSettings();
+            }
+          }),
+        }, icon("close", 14))))) : null);
   }
 
-  // ---------- View 4: Categories ----------
-  function renderCategoriesView() {
-    const cfg = state.config;
-    if (!cfg) return;
-    const container = $("categories-list");
-    clearNode(container);
+  function labelledApps() {
+    const apps = state.apps.filter((a) => a.label);
+    return el("section", { class: "block" },
+      el("h2", null, "Apps you labelled"),
+      el("p", { class: "quiet" }, apps.length ? "Every window of these counts as what you chose." : "Label an app on Today and it stays here, where you can change it."),
+      apps.length ? el("ul", { class: "pull" }, apps.map((a) => el("li", { class: "page" },
+        el("span", { class: "page-title", title: a.app, dir: "auto" }, a.name),
+        labelPill({ scope: "app", app: a.app, name: a.name, group: activityInfo(a.label)?.group || a.label, activity: a.label, taught: true })))) : null);
+  }
 
-    const cats = [...(cfg.categories || [])];
-    cats.sort((a, b) => Number(b.priority || 0) - Number(a.priority || 0));
+  function learnedSection() {
+    const ml = state.review.ml || {};
+    const check = ml.selfCheck || {};
+    const chips = (tokens, none) => (tokens?.length ? el("ul", { class: "chips" }, tokens.map((t) => el("li", { class: "chip", dir: "auto" }, t.token || t))) : el("p", { class: "quiet" }, none));
+    const counts = state.activities.filter((a) => ml.activityCounts?.[a.id] > 0).map((a) => a.label + " " + ml.activityCounts[a.id]).join(", ");
+    const app = el("input", { type: "text", class: "input", id: "try-app", list: "app-list", placeholder: "Any app", autocomplete: "off" });
+    const title = el("input", { type: "text", class: "input", id: "try-title", placeholder: "Linear algebra, lecture 4", autocomplete: "off" });
+    const result = el("div", { class: "try-result", role: "status" });
+    const go = button("Try it", null, { type: "submit" });
+    return el("section", { class: "block" },
+      disclosure("What it has learned",
+        el("dl", { class: "facts" },
+          el("div", null, el("dt", null, "Labels from you"), el("dd", null, ml.totalExamples || 0), counts ? el("dd", { class: "quiet" }, counts) : null),
+          el("div", null, el("dt", null, "Guesses them right"), el("dd", null, check.tested ? check.right + " of " + check.tested : "Not known yet"), check.tested ? el("dd", { class: "quiet" }, "with each one hidden in turn") : null),
+          el("div", null, el("dt", null, "Built-in words"), el("dd", null, ml.knownWords || 0))),
+        el("h3", null, "Strongest focus words"), chips(ml.topTokens?.work, "None yet."),
+        el("h3", null, "Strongest chill words"), chips(ml.topTokens?.play, "None yet.")),
+      disclosure("Try a title",
+        el("p", { class: "quiet" }, "See what a window would count as. Nothing is saved."),
+        el("datalist", { id: "app-list" }, state.apps.map((a) => el("option", { value: a.name }))),
+        el("form", {
+          class: "try", novalidate: true, onsubmit: (evt) => {
+            evt.preventDefault();
+            if (!app.value.trim() && !title.value.trim()) { title.focus(); return; }
+            busy(go, async () => {
+              const known = state.apps.find((a) => a.name.toLowerCase() === app.value.trim().toLowerCase());
+              try {
+                clear(result, verdict(await api("/api/ml/test", { app: known?.app || app.value.trim(), title: title.value.trim() })));
+              } catch (err) {
+                clear(result, el("p", { class: "error" }, err.message));
+              }
+            });
+          },
+        },
+        el("label", { class: "field" }, el("span", null, "App"), app),
+        el("label", { class: "field grow" }, el("span", null, "Window title"), title), go),
+        result));
+  }
 
-    if (!cats.length) {
-      container.appendChild(el("div", { className: "empty-state", textContent: "No categories configured." }));
+  function verdict(d) {
+    const info = labelInfo(d.group, d.activity);
+    const sure = d.mlGroup ? groupInfo(d.mlGroup).label + ", " + Math.round(d.confidence * 100) + "% sure" + (d.because?.length ? " because of: " + d.because.join(", ") : "") + "." : "";
+    const why = {
+      keyword: "It has one of your focus words.", taught: "You labelled this window.", ml: "A guess: " + sure,
+      rule: d.unsure ? "A matching rule says so, and the guess was not sure enough." : "The app or a matching rule says so.",
+      privacy: "Private windows are not counted.", default: "Nothing matched, so it waits for you in Teach.",
+    }[d.source] || "";
+    return [
+      el("p", null, swatch(info.color), el("strong", null, info.label), " ", el("span", { class: "quiet" }, categoryName(d.category))),
+      el("p", { class: "quiet" }, why,
+        sure && d.source !== "ml" && d.source !== "taught" ? " The guess was " + sure : "",
+        d.activity && d.activityUnsure ? " It is not sure which kind of " + groupInfo(d.group).label.toLowerCase() + " this is." : ""),
+    ];
+  }
+
+  // ---------- Settings ----------
+  async function saveConfig(body) {
+    const res = await api("/api/config", body);
+    state.config = res.config;
+    syncSettings();
+  }
+
+  // Everything that shows a saved value again after it changed anywhere.
+  const syncers = [];
+  function syncSettings() {
+    if (!state.config) return;
+    for (const sync of syncers) sync(state.config);
+  }
+
+  // One setting: words on the left, its control on the right, and what became of the last change.
+  function row(label, hint, control, id) {
+    const status = el("span", { class: "status", "aria-live": "polite" });
+    const error = el("p", { class: "error", role: "alert", hidden: true });
+    const node = el("div", { class: "row" },
+      el("div", { class: "row-text" }, el(id ? "label" : "span", { class: "row-label", for: id }, label), hint ? el("p", { class: "quiet" }, hint) : null, error),
+      el("div", { class: "row-control" }, status, control));
+    let timer = 0;
+    node.fail = (text) => { error.textContent = text; error.hidden = !text; node.classList.toggle("bad", Boolean(text)); };
+    node.save = async (work) => {
+      window.clearTimeout(timer);
+      node.fail("");
+      status.className = "status";
+      status.textContent = "Saving…";
+      try {
+        await work();
+        status.className = "status done";
+        clear(status, icon("check", 14), "Saved");
+        timer = window.setTimeout(() => clear(status), 2500);
+      } catch (err) {
+        clear(status);
+        node.fail(err.message);
+        syncSettings();
+      }
+    };
+    return node;
+  }
+
+  // A setting that only refines the switch above it.
+  function under(node) {
+    node.classList.add("under");
+    return node;
+  }
+
+  const read = (path) => (cfg) => path.split(".").reduce((v, key) => v?.[key], cfg);
+  const change = (path, value) => ({ changes: path.split(".").reduceRight((v, key) => ({ [key]: v }), value) });
+
+  let settingId = 0;
+  function switchRow(path, label, hint, fallback, save) {
+    const id = "set-" + ++settingId;
+    const input = toggle({ id });
+    const node = row(label, hint, input, id);
+    input.addEventListener("change", () => node.save(() => (save ? save(input.checked) : saveConfig(change(path, input.checked)))));
+    syncers.push((cfg) => { input.checked = read(path)(cfg) ?? fallback; });
+    return node;
+  }
+
+  function numberRow(path, label, hint, fallback, opts, disabled) {
+    const control = stepper({ ...opts, label });
+    const node = row(label, hint, control);
+    let timer = 0;
+    const commit = () => {
+      window.clearTimeout(timer);
+      const wrong = control.problem();
+      node.fail(wrong);
+      const value = Number(control.input.value);
+      if (wrong || value === (read(path)(state.config) ?? fallback)) return;
+      node.save(() => saveConfig(change(path, value)));
+    };
+    control.input.addEventListener("change", commit);
+    control.addEventListener("stepped", () => { window.clearTimeout(timer); timer = window.setTimeout(commit, 500); });
+    syncers.push((cfg) => {
+      if (document.activeElement !== control.input) control.input.value = String(read(path)(cfg) ?? fallback);
+      if (disabled) control.disable(disabled(cfg));
+    });
+    return node;
+  }
+
+  function selectRow(path, label, hint, fallback, options, text, disabled) {
+    const id = "set-" + ++settingId;
+    const input = select([], undefined, { id });
+    const node = row(label, hint, input, id);
+    input.addEventListener("change", () => node.save(() => saveConfig(change(path, Number(input.value)))));
+    syncers.push((cfg) => {
+      const value = Number(read(path)(cfg) ?? fallback);
+      // A value set by hand in the file is shown too. 0 means never, so it goes last.
+      const all = [...new Set([...options, value])].sort((a, b) => (a || Infinity) - (b || Infinity));
+      clear(input, all.map((v) => el("option", { value: v }, text(v))));
+      input.value = String(value);
+      input.disabled = Boolean(disabled?.(cfg));
+    });
+    return node;
+  }
+
+  function choiceRow(path, label, hint, options, fallback, save) {
+    const control = segmented(label, options, fallback, (value) => {
+      control.set(value);
+      node.save(() => saveConfig(change(path, value)));
+    });
+    const node = row(label, hint, control);
+    syncers.push((cfg) => control.set(options.some(([v]) => v === read(path)(cfg)) ? read(path)(cfg) : fallback));
+    return node;
+  }
+
+  const SECTIONS = [
+    ["sessions", "Sessions and reminders", sessionsSettings],
+    ["sounds", "Sounds", soundSettings],
+    ["limits", "Limits", limitSettings],
+    ["bank", "Chill bank", bankSettings],
+    ["tracking", "Tracking", trackingSettings],
+    ["guessing", "Guessing", guessSettings],
+    ["data", "Your data", dataSettings],
+  ];
+
+  function renderSettings() {
+    const view = $("view-settings");
+    if (!state.config) {
+      clear(view, state.failed.config ? problem(state.failed.config.what, state.failed.config.err, loadSettings) : loading());
       return;
     }
-
-    for (const c of cats) {
-      const delBtn = el("button", { type: "button", className: "btn btn-danger-outline btn-sm", textContent: "Delete" });
-      delBtn.addEventListener("click", () => {
-        saveListItem({ list: "categories", op: "delete", key: c.id || c.name || "", was: c }, "Deleted category: " + (c.name || ""));
-      });
-
-      const ambigBadge = c.ambiguous
-        ? el("span", { className: "pill pill-neutral", textContent: "Ambiguous (ML)" })
-        : null;
-
-      let activityField = null;
-      if (ACTIVITIES.some((a) => a.group === c.group)) {
-        const select = el("select", { className: "input" });
-        fillActivitySelect(select, c.group, c.activity);
-        select.addEventListener("change", () => {
-          saveListItem(
-            { list: "categories", op: "update", key: c.id || c.name || "", was: c, set: { activity: select.value || null } },
-            "Updated category: " + (c.name || "")
-          );
-        });
-        activityField = el("label", { className: "field cat-activity" }, [el("span", { textContent: "Activity" }), select]);
-      }
-
-      container.appendChild(
-        el("div", { className: "cat-row" }, [
-          el("div", { className: "cat-row-top" }, [
-            el("div", { className: "rule-title-group" }, [
-              el("span", { className: "rule-pattern", textContent: "P" + (c.priority ?? 0) }),
-              el("span", { className: "rule-name", textContent: c.name || "Unnamed" }),
-              el("span", { className: groupPillClass(c.group), textContent: groupLabel(c.group) }),
-              ambigBadge,
-            ]),
-            el("div", { className: "cat-actions" }, [activityField, delBtn]),
-          ]),
-          el("div", { className: "cat-meta-grid" }, [
-            el("div", { className: "field" }, [
-              el("span", { textContent: "App Regex" }),
-              el("div", { className: "regex-box", textContent: c.appRegex || "(any app)" }),
-            ]),
-            el("div", { className: "field" }, [
-              el("span", { textContent: "Title Regex" }),
-              el("div", { className: "regex-box", textContent: c.titleRegex || "(any title)" }),
-            ]),
-          ]),
-        ])
-      );
-    }
+    if (view.querySelector(".settings")) return; // Built once; syncSettings() keeps it current.
+    syncers.length = 0;
+    clear(view,
+      el("header", { class: "view-head" }, el("div", null, el("h1", null, "Settings"), el("p", { class: "lead" }, "Changes save as you make them."))),
+      el("div", { class: "settings" },
+        el("nav", { class: "side", "aria-label": "Settings sections" }, SECTIONS.map(([id, name]) => el("a", { href: "#settings/" + id, data: { section: id } }, name))),
+        el("div", { class: "sections" }, SECTIONS.map(([id, name, build]) => el("section", { class: "group", id: "set-" + id, tabindex: -1, "aria-label": name }, el("h2", null, name), build())))));
+    watchSections();
   }
 
-  // ---------- Event Wiring ----------
-  function switchView(viewName) {
-    if (!VIEW_META[viewName]) return;
-    state.view = viewName;
-
-    document.querySelectorAll(".nav-item").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.view === viewName);
-    });
-    document.querySelectorAll(".view").forEach((sec) => {
-      sec.classList.toggle("active", sec.id === "view-" + viewName);
-    });
-
-    $("view-title").textContent = VIEW_META[viewName].title;
-    $("view-subtitle").textContent = VIEW_META[viewName].subtitle;
-
-    const showRange = viewName === "overview" || viewName === "insights";
-    $("range-switcher").classList.toggle("hidden", !showRange);
+  function sessionsSettings() {
+    const off = (key) => (cfg) => cfg.coach?.[key] === false;
+    return [
+      numberRow("coach.focusMinutes", "Focus for", "Pauses while you chill or are away.", 50, { min: 5, max: 240, step: 5, unit: "min" }),
+      numberRow("coach.breakMinutes", "Then rest for", "", 10, { min: 1, max: 60, step: 5, unit: "min" }),
+      switchRow("coach.nudgeEnabled", "Remind me to do something useful", "", true),
+      under(numberRow("coach.nudgeMinutes", "After this long without focus", "", 30, { min: 5, max: 240, step: 5, unit: "min" }, off("nudgeEnabled"))),
+      switchRow("coach.standEnabled", "Remind me to get up", "", true),
+      under(numberRow("coach.standMinutes", "After this long without a pause", "", 60, { min: 15, max: 240, step: 5, unit: "min" }, off("standEnabled"))),
+    ];
   }
 
-  function wireEvents() {
-    // Sidebar navigation
-    document.querySelectorAll(".nav-item").forEach((btn) => {
-      btn.addEventListener("click", () => switchView(btn.dataset.view));
-    });
+  function savedVolumes(cfg) {
+    return Object.fromEntries(Object.entries(cfg.coach?.soundVolumes || {}).filter(([, o]) => Number.isFinite(o?.volume)));
+  }
 
-    // Range switcher
-    document.querySelectorAll("#range-switcher .seg-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const nextRange = btn.dataset.range;
-        if (!nextRange || nextRange === state.range) return;
-        state.range = nextRange;
-        document.querySelectorAll("#range-switcher .seg-btn").forEach((b) => {
-          b.classList.toggle("active", b.dataset.range === nextRange);
-        });
-        Promise.all([loadOverview(), loadInsights(), loadCoach()]).catch((err) => {
-          showToast(err.message || "Failed to refresh range", "error");
-        });
-      });
-    });
-
-    // Global refresh
-    $("btn-refresh").addEventListener("click", () => {
-      refreshAll().then(() => showToast("Dashboard refreshed", "success"));
-    });
-
-    // Top Apps vs Top Titles switcher + search
-    document.querySelectorAll("#top-list-switcher .seg-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.topListMode = btn.dataset.toplist || "apps";
-        document.querySelectorAll("#top-list-switcher .seg-btn").forEach((b) => {
-          b.classList.toggle("active", b.dataset.toplist === state.topListMode);
-        });
-        renderTopList();
-      });
-    });
-
-    $("top-search-input").addEventListener("input", (evt) => {
-      state.topSearch = evt.target.value || "";
-      renderTopList();
-    });
-
-    // ML Settings: each control sends only its own setting
-    const saveMlSetting = async (changed) => {
-      try {
-        await apiPost("/api/ml/settings", changed);
-        showToast("ML settings saved", "success");
-      } catch (err) {
-        showToast(err.message || "Failed to update ML settings", "error");
-        await loadInsights().catch(() => {});
-      }
+  function soundSettings() {
+    const volume = el("input", { type: "range", class: "slider", min: 5, max: 100, step: 5, id: "volume" });
+    const shown = el("output", { class: "num", for: "volume" });
+    const volumeRow = row("Volume", " ", el("span", { class: "slider-line" }, volume, shown), "volume");
+    const name = volumeRow.querySelector(".row-label");
+    const hint = volumeRow.querySelector(".quiet");
+    const syncVolume = () => {
+      const saved = savedVolumes(state.config);
+      const output = state.sounds?.output;
+      const value = (output && saved[output.id]?.volume) ?? state.config.coach?.soundVolume ?? 60;
+      if (!volume.matches(":active")) volume.value = String(value);
+      volume.disabled = state.config.coach?.soundEnabled === false;
+      shown.textContent = volume.value + "%";
+      name.textContent = output ? "Volume on " + output.name : "Volume";
+      const others = Object.entries(saved).filter(([id]) => id !== output?.id).map(([, o]) => o.name + " " + o.volume + "%");
+      hint.textContent = "Speakers and headphones each keep their own." + (others.length ? " Also saved: " + others.join(", ") + "." : "");
     };
-
-    $("ml-enabled-toggle").addEventListener("change", (evt) => saveMlSetting({ enabled: evt.target.checked }));
-    $("ml-threshold-slider").addEventListener("input", (evt) => {
-      $("ml-threshold-val").textContent = evt.target.value + "%";
-    });
-    $("ml-threshold-slider").addEventListener("change", (evt) => {
-      saveMlSetting({ confidenceThreshold: Number(evt.target.value) / 100 });
-    });
-
-    // ML Reset (2-click inline confirmation)
-    bindTwoClickConfirm($("btn-ml-reset"), async () => {
-      try {
-        await apiPost("/api/ml/reset", {});
-        showToast("Personal ML model reset", "success");
-        await Promise.all([loadInsights(), loadOverview()]);
-      } catch (err) {
-        showToast(err.message || "Failed to reset ML model", "error");
-      }
-    });
-
-    // Clear Data controls (2-click inline confirmation)
-    const clearLabels = {
-      today: "Cleared today's activity history",
-      history: "Cleared all activity history",
-      model: "Reset Personal ML model",
-      all: "Cleared all activity history and reset AI model",
+    // Headphones may have been plugged in or out since the page was drawn.
+    const checkOutput = async () => {
+      if (!state.sounds || volume.matches(":active")) return;
+      const { output } = await api("/api/sounds");
+      if (output?.id === state.sounds.output?.id) return;
+      state.sounds.output = output;
+      syncVolume();
     };
-
-    document.querySelectorAll("[data-clear-target]").forEach((btn) => {
-      const target = btn.dataset.clearTarget;
-      bindTwoClickConfirm(btn, async () => {
-        try {
-          await apiPost("/api/data/clear", { target });
-          showToast(clearLabels[target] || "Data cleared", "success");
-          await Promise.all([loadOverview(), loadInsights(), loadCoach()]);
-        } catch (err) {
-          showToast(err.message || "Failed to clear data", "error");
-        }
-      });
-    });
-
-    // ML Live Sandbox
-    $("ml-sandbox-form").addEventListener("submit", async (evt) => {
-      evt.preventDefault();
-      const app = $("ml-test-app").value.trim();
-      const title = $("ml-test-title").value.trim();
-      if (!app && !title) {
-        showToast("Enter an app or window title to test", "error");
-        return;
-      }
-      try {
-        const res = await apiPost("/api/ml/test", { app, title });
-        const box = $("ml-sandbox-result");
-        clearNode(box);
-        box.appendChild(labelPill(res.group, res.activity));
-        box.appendChild(el("strong", { textContent: res.category || "Uncategorized" }));
-        box.appendChild(el("span", { className: "text-muted", textContent: "Source: " + (res.source || "rule") }));
-        if (res.mlGroup) {
-          const confPct = Math.round(Number(res.confidence || 0) * 100);
-          box.appendChild(el("span", {
-            className: "text-accent",
-            textContent: "ML: " + groupLabel(res.mlGroup) + " (" + confPct + "%)",
-          }));
-        }
-        if (res.activity && res.activityUnsure) {
-          const pair = ACTIVITIES.filter((a) => a.group === res.group).map((a) => a.label);
-          box.appendChild(el("span", { className: "text-muted", textContent: "Not sure if " + pair.join(" or ") }));
-        }
-        box.classList.remove("hidden");
-      } catch (err) {
-        showToast(err.message || "Classifier test failed", "error");
-      }
-    });
-
-    // Refresh Review Queue
-    $("btn-refresh-queue").addEventListener("click", () => {
-      loadInsights().then(() => showToast("Review queue refreshed", "success")).catch((err) => {
-        showToast(err.message || "Failed to refresh queue", "error");
-      });
-    });
-
-    // Global Enforcement Mode buttons
-    ["mode-enforce-btn", "mode-remind-btn"].forEach((id) => {
-      $(id).addEventListener("click", () => {
-        if (!state.config) return;
-        const mode = $(id).dataset.mode === "remind" ? "remind" : "enforce";
-        const next = structuredClone(state.config);
-        next.enforcementMode = mode;
-        saveConfigAndReload(next, "Enforcement mode: " + (mode === "remind" ? "Reminders Only" : "Enforce Blocks"));
-      });
-    });
-
-    // Focus Dwell Delay form
-    $("dwell-form").addEventListener("submit", (evt) => {
-      evt.preventDefault();
-      if (!state.config) return;
-      const raw = Number($("dwell-seconds").value);
-      const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(60, Math.round(raw))) : 4;
-      const next = structuredClone(state.config);
-      next.minDwellSeconds = clamped;
-      saveConfigAndReload(next, "Pass-over delay saved (" + clamped + "s)");
-    });
-
-    // Privacy: Redact incognito / private window titles toggle
-    $("privacy-redact-private").addEventListener("change", (evt) => {
-      if (!state.config) return;
-      const checked = Boolean(evt.target.checked);
-      const next = structuredClone(state.config);
-      next.privacy = { ...(next.privacy || {}), redactPrivateWindows: checked };
-      saveConfigAndReload(
-        next,
-        checked ? "Private window redaction enabled" : "Private window redaction disabled"
-      );
-    });
-
-    // Study Keywords form
-    $("keyword-form").addEventListener("submit", (evt) => {
-      evt.preventDefault();
-      if (!state.config) return;
-      const input = $("keyword-input");
-      const kw = input.value.trim();
-      if (!kw) return;
-      saveListItem({ list: "studyKeywords", op: "add", item: kw }, "Added study keyword: " + kw).then((saved) => {
-        if (saved) input.value = "";
-      });
-    });
-
-    // Focus sessions and reminders form + toggles
-    const submitCoach = (soundProfile) => {
-      if (!state.config) return;
-      const next = structuredClone(state.config);
-      const saved = coachSettings(next);
-      // A toggle saves at once, so a half-typed number keeps its saved value.
-      const minutes = (id, key) => ($(id).checkValidity() ? Number($(id).value) : saved[key]);
-      next.coach = {
-        ...saved,
-        focusMinutes: minutes("coach-focus", "focusMinutes"),
-        breakMinutes: minutes("coach-break", "breakMinutes"),
-        nudgeEnabled: $("coach-nudge-enabled").checked,
-        nudgeMinutes: minutes("coach-nudge", "nudgeMinutes"),
-        standEnabled: $("coach-stand-enabled").checked,
-        standMinutes: minutes("coach-stand", "standMinutes"),
-        soundEnabled: $("coach-sound-enabled").checked,
-        soundProfile: soundProfile || saved.soundProfile,
-      };
-      saveConfigAndReload(next, soundProfile ? "Sound profile saved" : "Focus session settings saved");
-    };
-
-    $("coach-nudge-enabled").addEventListener("change", () => submitCoach());
-    $("coach-stand-enabled").addEventListener("change", () => submitCoach());
-    $("coach-sound-enabled").addEventListener("change", () => submitCoach());
-    $("coach-volume").addEventListener("change", async (evt) => {
-      const volume = Number(evt.target.value);
-      // Saved for the output in use now, which may have changed during the drag.
-      const sounds = await apiGet("/api/sounds").catch(() => state.sounds);
+    volume.addEventListener("input", () => { shown.textContent = volume.value + "%"; });
+    volume.addEventListener("change", () => volumeRow.save(async () => {
+      const value = Number(volume.value);
+      const sounds = await api("/api/sounds").catch(() => state.sounds);
       const output = sounds?.output;
       if (state.sounds) state.sounds.output = output;
-      postConfig(
-        { changes: { coach: output ? { soundVolumes: { [output.id]: { name: output.name, volume } } } : { soundVolume: volume } } },
-        output ? "Volume saved for " + output.name : "Volume saved",
-      );
-    });
-    const soundCard = $("coach-volume").closest(".subcard");
-    for (const [target, type] of [[window, "focus"], [soundCard, "pointerenter"], [soundCard, "focusin"]]) {
-      target.addEventListener(type, () => checkSoundOutput().catch(() => {}));
-    }
-    $("coach-volume").addEventListener("input", (evt) => {
-      $("coach-volume-val").textContent = evt.target.value + "%";
-    });
-    $("sound-profiles").addEventListener("click", (evt) => {
-      const card = evt.target.closest("[data-profile]");
-      if (card && card.dataset.profile !== coachSettings(state.config).soundProfile) submitCoach(card.dataset.profile);
-    });
-    $("coach-sounds").addEventListener("click", async (evt) => {
-      const btn = evt.target.closest("[data-sound]");
-      if (!btn) return;
-      try {
-        await checkSoundOutput();
-        const res = await apiPost("/api/sound", {
-          name: btn.dataset.sound,
-          volume: Number($("coach-volume").value),
-          profile: $("sound-profiles").querySelector(".active")?.dataset.profile,
-        });
-        if (!res.ok) showToast("No sound player found (pw-play or paplay)", "error");
-      } catch (err) {
-        showToast(err.message || "Could not play the sound", "error");
+      await saveConfig({ changes: { coach: output ? { soundVolumes: { [output.id]: { name: output.name, volume: value } } } : { soundVolume: value } } });
+    }));
+
+    const cards = el("div", { class: "profiles", role: "radiogroup", "aria-label": "Sound style" });
+    const profileRow = row("Sound style", "", null);
+    profileRow.classList.add("stacked");
+    profileRow.appendChild(cards);
+    const tests = el("div", { class: "choices" });
+    const testRow = row("Hear a sound", "Do Not Disturb keeps reminders quiet, but not these.", null);
+    testRow.classList.add("stacked");
+    testRow.appendChild(tests);
+    const files = el("code");
+    const activeProfile = () => cards.querySelector("[aria-checked=true]")?.dataset.profile || "gentle";
+
+    syncers.push((cfg) => {
+      syncVolume();
+      const profiles = state.sounds?.profiles || [];
+      const saved = cfg.coach?.soundProfile || "gentle";
+      const known = profiles.some((p) => p.id === saved);
+      const active = known ? saved : "gentle";
+      const focused = cards.contains(document.activeElement);
+      clear(cards, profiles.map((p) => el("button", {
+        type: "button", role: "radio", "aria-checked": String(p.id === active), tabindex: p.id === active ? 0 : -1, data: { profile: p.id },
+        onclick: () => pick(p.id),
+      }, el("strong", null, p.name || p.id), el("span", null, p.description || (p.custom ? "Your own sounds" : "")))));
+      if (focused) cards.querySelector("[aria-checked=true]")?.focus();
+      profileRow.fail(state.sounds && !known ? "The sound style “" + saved + "” was not found, so the gentle sounds play." : "");
+      const events = Object.entries(state.sounds?.events || {});
+      if (tests.children.length !== events.length) {
+        clear(tests, events.map(([id, label]) => {
+          const b = el("button", {
+            type: "button", class: "choice", onclick: () => busy(b, async () => {
+              testRow.fail("");
+              try {
+                await checkOutput();
+                const res = await api("/api/sound", { name: id, volume: Number(volume.value), profile: activeProfile() });
+                if (!res.ok) testRow.fail("No sound player was found (pw-play or paplay).");
+              } catch (err) {
+                testRow.fail(err.message);
+              }
+            }),
+          }, icon("play", 14), label);
+          return b;
+        }));
       }
+      files.textContent = events.map(([id]) => id).join(", ");
     });
-    $("coach-form").addEventListener("submit", (evt) => {
-      evt.preventDefault();
-      submitCoach();
-    });
-
-    // Chill Bank form + toggle
-    const submitPlayBank = () => {
-      if (!state.config) return;
-      const next = structuredClone(state.config);
-      next.playBank = {
-        enabled: $("pb-enabled").checked,
-        mode: $("pb-mode").value === "fixed" ? "fixed" : "ratio",
-        earnMinutesPerWorkHour: Math.max(0, Number($("pb-earn").value) || 0),
-        dailyBasePlayMinutes: Math.max(0, Number($("pb-base").value) || 0),
-        dailyMaxPlayMinutes: Math.max(0, Number($("pb-max").value) || 0),
-        fixedDailyPlayMinutes: Math.max(0, Number($("pb-fixed").value) || 0),
-      };
-      saveConfigAndReload(next, "Chill Bank settings saved");
+    const pick = (id) => {
+      if (id === activeProfile()) return;
+      cards.querySelectorAll("button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.profile === id)));
+      profileRow.save(() => saveConfig(change("coach.soundProfile", id)));
     };
-
-    $("pb-enabled").addEventListener("change", submitPlayBank);
-    $("playbank-form").addEventListener("submit", (evt) => {
+    cards.addEventListener("keydown", (evt) => {
+      const by = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[evt.key];
+      if (!by) return;
       evt.preventDefault();
-      submitPlayBank();
+      const all = [...cards.children];
+      const next = all[(all.indexOf(document.activeElement) + by + all.length) % all.length];
+      next.focus();
+      pick(next.dataset.profile);
     });
+    const area = el("div", { onfocusin: () => checkOutput().catch(() => {}), onpointerenter: () => checkOutput().catch(() => {}) },
+      switchRow("coach.soundEnabled", "Play a sound with each reminder", "", true),
+      volumeRow, profileRow, testRow,
+      disclosure("Add your own sounds",
+        el("p", null, "Make a folder ", el("code", null, "~/.config/focusguard/sounds/<name>/"), " and put WAV, OGG, or FLAC files in it with these names: ", files,
+          ". A missing one plays the gentle sound. Then press Refresh at the top.")));
+    return area;
+  }
 
-    // Add Rule toggle & submit
-    $("btn-toggle-add-rule").addEventListener("click", () => {
-      $("add-rule-form").classList.toggle("hidden");
+  // ---------- Limits ----------
+  const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+  // The plain text behind a pattern like ^Chill > Video$, or null if it says more than that.
+  function plainPattern(pattern, whole) {
+    const p = String(pattern || "").replace(/^\(\?i\)/, "");
+    const inner = whole ? (/^\^(.*)\$$/s.exec(p) || [])[1] : p;
+    if (!inner) return null;
+    const text = inner.replace(/\\([.*+?^${}()|[\]\\ -])/g, "$1");
+    return escapeRegex(text) === inner.replace(/\\([ -])/g, "$1") ? text : null;
+  }
+
+  function groupId(pattern) {
+    const word = String(pattern || "").trim().replace(/^\^|\$$/g, "").toLowerCase();
+    const old = { focus: "work", work: "work", productivity: "work", chill: "play", leisure: "play", play: "play", neutral: "neutral" };
+    return activityInfo(word) ? word : old[word] || null;
+  }
+
+  // What a rule is about, in terms of the form: a kind and a plain value.
+  function ruleTarget(rule) {
+    const type = rule.matchType || "category";
+    if (type === "group") {
+      const id = groupId(rule.pattern);
+      if (id) return { kind: "group", value: id, text: byId(id).label };
+    } else {
+      const plain = plainPattern(rule.pattern, type !== "title");
+      if (plain !== null) {
+        const app = type === "app" ? state.apps.find((a) => a.app.toLowerCase() === plain.toLowerCase()) : null;
+        return { kind: type, value: app?.app || plain, text: type === "app" ? app?.name || plain : type === "category" ? categoryName(plain) : "Titles with “" + plain + "”" };
+      }
+    }
+    return { kind: "pattern", type, value: rule.pattern || "", text: "Windows that match a pattern" };
+  }
+
+  function scheduleText(schedule) {
+    if (!schedule) return "";
+    const days = [...new Set((schedule.days || [1, 2, 3, 4, 5, 6, 7]).map(Number))].sort();
+    const key = days.join("");
+    const when = key === "1234567" ? "every day" : key === "12345" ? "on weekdays" : key === "67" ? "on weekends" : "on " + days.map((d) => DAYS[d - 1]).join(", ");
+    return schedule.start && schedule.end ? when + " from " + schedule.start + " to " + schedule.end : when;
+  }
+
+  function ruleSentence(rule, cfg) {
+    const closes = rule.mode !== "remind" && rule.action === "close";
+    const end = closes ? (cfg.enforcementMode === "remind" ? "you get a reminder" : "the window closes") : "you get a reminder";
+    const when = scheduleText(rule.schedule);
+    const words = rule.mode === "block"
+      ? "Not allowed" + (when ? " " + when : " at any time") + ": " + end + "."
+      : (Number(rule.dailyMinutes) > 0 ? minutes(rule.dailyMinutes) + " a day" : rule.usePlayBank ? "As long as the chill bank lasts" : "No time at all")
+        + (when ? ", counted " + when : "") + ", then " + end + "."
+        + (rule.usePlayBank && Number(rule.dailyMinutes) > 0 ? " Ends sooner if the chill bank is empty." : "");
+    return words;
+  }
+
+  function limitSettings() {
+    const list = el("ul", { class: "rules" });
+    const adding = el("div");
+    let editing = null;
+    const addBtn = button([icon("plus"), "Add a limit"], () => {
+      clear(adding, ruleForm(null, () => { clear(adding); addBtn.hidden = false; addBtn.focus(); }));
+      addBtn.hidden = true;
+      adding.querySelector("select").focus();
     });
-    const patternHints = { category: "e.g. ^Chill > Video$", app: "e.g. ^steam$", title: "e.g. youtube", group: "e.g. playing" };
-    const syncNewRuleForm = () => {
-      $("new-rule-pattern").placeholder = patternHints[$("new-rule-match-type").value] || "";
-      $("new-rule-group-hint").classList.toggle("hidden", $("new-rule-match-type").value !== "group");
-      $("new-rule-action-field").classList.toggle("hidden", $("new-rule-mode").value === "remind");
+    const draw = (cfg) => {
+      const rules = cfg.limits || [];
+      clear(list, rules.map((rule) => {
+        const key = rule.id || rule.name || "";
+        const name = rule.name || key || "Limit";
+        if (editing === key) {
+          const done = () => { editing = null; draw(state.config); [...list.querySelectorAll("[data-edit]")].find((b) => b.dataset.edit === key)?.focus(); };
+          return el("li", { class: "rule editing" }, ruleForm(rule, done));
+        }
+        const on = toggle({ "aria-label": name });
+        on.checked = rule.enabled !== false;
+        on.addEventListener("change", async () => {
+          try {
+            await saveConfig({ edit: { list: "limits", op: "update", key, was: rule, set: { enabled: on.checked } } });
+            announce(name + (on.checked ? " on" : " off"));
+            [...list.querySelectorAll("input")].find((i) => i.getAttribute("aria-label") === name)?.focus();
+          } catch (err) {
+            toast(err.message, { error: true });
+            loadSettings();
+          }
+        });
+        return el("li", { class: "rule" + (on.checked ? "" : " off") }, on,
+          el("div", { class: "grow" }, el("strong", { dir: "auto" }, name), el("p", null, el("span", { class: "rule-what" }, ruleTarget(rule).text), " ", ruleSentence(rule, cfg))),
+          button("Edit", () => { editing = key; draw(state.config); list.querySelector(".editing select")?.focus(); }, { data: { edit: key }, "aria-label": "Edit " + name }));
+      }));
+      if (!rules.length) list.appendChild(el("li", { class: "quiet" }, "No limits yet."));
     };
-    $("new-rule-match-type").addEventListener("change", syncNewRuleForm);
-    $("new-rule-mode").addEventListener("change", syncNewRuleForm);
-    $("btn-cancel-add-rule").addEventListener("click", () => {
-      $("add-rule-form").classList.add("hidden");
+    syncers.push((cfg) => {
+      if (editing !== null && list.querySelector(".editing")?.contains(document.activeElement)) return;
+      draw(cfg);
     });
-    $("add-rule-form").addEventListener("submit", (evt) => {
-      evt.preventDefault();
-      if (!state.config) return;
-      const name = $("new-rule-name").value.trim();
-      const pattern = $("new-rule-pattern").value.trim();
-      if (!name || !pattern) return;
+    return [
+      choiceRow("enforcementMode", "When a limit runs out", "“Only remind me” never closes a window, whatever a limit says.", [["enforce", "Follow each limit"], ["remind", "Only remind me"]], "enforce"),
+      list, adding, el("div", { class: "actions" }, addBtn),
+    ];
+  }
 
-      const mode = $("new-rule-mode").value;
-      const start = $("new-rule-start").value;
-      const end = $("new-rule-end").value;
-      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "rule";
+  const field = (label, control, hint) => el("label", { class: "field" }, el("span", null, label), control, hint ? el("small", { class: "quiet" }, hint) : null);
+  const countsAs = (withGroups) => ["work", "play", "neutral"].map((g) => ({
+    label: groupInfo(g).label,
+    options: [[withGroups === "rule" && g !== "neutral" ? { work: "focus", play: "chill" }[g] : g, g === "neutral" ? groupInfo(g).label : (withGroups === "rule" ? "All " + groupInfo(g).label.toLowerCase() : groupInfo(g).label + ", kind decided by the title")],
+      ...inGroup(g).map((a) => [a.id, a.label])],
+  }));
 
-      const rule = {
-        id: slug + "-" + Date.now().toString(36).slice(-4),
-        name,
-        enabled: true,
-        matchType: $("new-rule-match-type").value,
-        pattern,
-        mode,
-        dailyMinutes: Math.max(0, Number($("new-rule-minutes").value) || 0),
-        usePlayBank: $("new-rule-playbank").checked,
-        schedule: start && end ? { days: [1, 2, 3, 4, 5, 6, 7], start, end } : null,
-        // Kept for a reminder too: it takes effect if the rule becomes a timer or block.
-        action: $("new-rule-action").value === "notify" ? "notify" : "close",
-      };
+  function ruleForm(rule, done) {
+    const start = rule ? ruleTarget(rule) : { kind: "group", value: inGroup("play")[0]?.id || "play" };
+    const blocked = rule?.mode === "block";
+    const oldName = rule ? start.text + " limit" : ""; // Named after its target, so it follows it.
+    const closes = rule ? rule.mode !== "remind" && rule.action === "close" : false;
+    const groupValue = (id) => ({ work: "focus", play: "chill" })[id] || id;
 
-      saveListItem({ list: "limits", op: "add", item: rule }, "Created rule: " + name).then((saved) => {
-        if (!saved) return;
-        $("add-rule-form").reset();
-        syncNewRuleForm();
-        $("add-rule-form").classList.add("hidden");
-      });
-    });
+    const kind = select([["group", "A group or activity"], ["app", "An app"], ["category", "A category"], ["title", "Words in the title"], ["pattern", "A pattern (advanced)"]], start.kind);
+    const group = select(countsAs("rule"), start.kind === "group" ? groupValue(start.value) : undefined);
+    const apps = state.apps.map((a) => [a.app, a.name]);
+    if (start.kind === "app" && !apps.some(([a]) => a === start.value)) apps.unshift([start.value, start.value]);
+    const app = select(apps, start.kind === "app" ? start.value : undefined);
+    const names = [...new Set([...(state.config.categories || []).filter((c) => !String(c.id || "").startsWith("app-label:")).map((c) => c.name), "Uncategorized", ...(start.kind === "category" ? [start.value] : [])])];
+    const category = select(names.map((n) => [n, categoryName(n)]), start.kind === "category" ? start.value : undefined);
+    const title = el("input", { type: "text", class: "input", value: start.kind === "title" ? start.value : "", placeholder: "youtube", autocomplete: "off" });
+    const patternType = select([["app", "App id"], ["title", "Window title"], ["category", "Category name"], ["group", "Group name"]], start.type || "app");
+    const pattern = el("input", { type: "text", class: "input code", value: start.kind === "pattern" ? start.value : "", placeholder: "^(steam|lutris)$", autocomplete: "off", spellcheck: "false" });
 
-    // Add Category toggle & submit
-    const syncNewCategoryForm = () => {
-      const group = $("new-cat-group").value;
-      fillActivitySelect($("new-cat-activity"), group, $("new-cat-activity").value);
-      $("new-cat-activity-field").classList.toggle("hidden", !ACTIVITIES.some((a) => a.group === group));
+    const targets = {
+      group: field("Which one", group), app: field("Which app", app), category: field("Which category", category), title: field("Words", title),
+      pattern: el("div", { class: "form-line" }, field("Match against", patternType), field("Pattern", pattern, "A regular expression. Capital letters do not matter.")),
     };
-    $("new-cat-group").addEventListener("change", syncNewCategoryForm);
-    syncNewCategoryForm();
-    $("btn-toggle-add-cat").addEventListener("click", () => {
-      $("add-cat-form").classList.toggle("hidden");
-    });
-    $("btn-cancel-add-cat").addEventListener("click", () => {
-      $("add-cat-form").classList.add("hidden");
-    });
-    $("add-cat-form").addEventListener("submit", (evt) => {
-      evt.preventDefault();
-      if (!state.config) return;
-      const name = $("new-cat-name").value.trim();
-      if (!name) return;
+    const type = segmented("Kind of limit", [["timer", "Time per day"], ["block", "Not allowed"]], blocked ? "block" : "timer", (v) => { type.set(v); sync(); });
+    const mins = stepper({ min: 0, max: 1440, step: 5, unit: "min a day", label: "Minutes a day" });
+    mins.input.value = String(rule?.dailyMinutes ?? 30);
+    const bank = toggle({});
+    bank.checked = Boolean(rule?.usePlayBank);
+    const outcome = segmented("Then", [["notify", "Remind me"], ["close", "Close the window"]], closes ? "close" : "notify", (v) => outcome.set(v));
+    const timed = toggle({});
+    timed.checked = Boolean(rule?.schedule);
+    const chosen = new Set((rule?.schedule?.days || [1, 2, 3, 4, 5, 6, 7]).map(Number));
+    const days = el("div", { class: "days", role: "group", "aria-label": "Days" }, DAYS.map((d, i) => el("button", {
+      type: "button", "aria-pressed": String(chosen.has(i + 1)), onclick: (evt) => {
+        if (chosen.has(i + 1)) chosen.delete(i + 1);
+        else chosen.add(i + 1);
+        evt.currentTarget.setAttribute("aria-pressed", String(chosen.has(i + 1)));
+      },
+    }, d)));
+    const from = el("input", { type: "time", class: "input", value: rule?.schedule?.start || "" });
+    const until = el("input", { type: "time", class: "input", value: rule?.schedule?.end || "" });
+    const name = el("input", { type: "text", class: "input", value: rule?.name || "", placeholder: "Chosen for you if empty", autocomplete: "off", maxlength: 80 });
+    const error = el("p", { class: "error", role: "alert", hidden: true });
 
-      const cat = {
-        name,
-        group: $("new-cat-group").value,
-        priority: Number($("new-cat-priority").value) || 50,
-        appRegex: $("new-cat-app-regex").value.trim(),
-        titleRegex: $("new-cat-title-regex").value.trim(),
-        ambiguous: $("new-cat-ambiguous").checked,
+    const minsField = el("div", { class: "field" }, el("span", null, "Allow"), mins);
+    const bankLine = el("label", { class: "switch-line" }, bank, el("span", null, "End sooner if the chill bank is empty"));
+    const when = el("div", { class: "form-line" }, el("div", { class: "field" }, el("span", null, "Days"), days), field("From", from), field("Until", until));
+    const sync = () => {
+      for (const [id, node] of Object.entries(targets)) node.hidden = id !== kind.value;
+      const block = type.value() === "block";
+      minsField.hidden = bankLine.hidden = block;
+      when.hidden = !timed.checked;
+    };
+    kind.addEventListener("change", sync);
+    timed.addEventListener("change", sync);
+    sync();
+
+    const collect = () => {
+      const k = kind.value;
+      const text = title.value.trim();
+      if (k === "title" && !text) throw new Error("Type the words to look for in the title.");
+      if (k === "pattern" && !pattern.value.trim()) throw new Error("Type a pattern.");
+      const target = {
+        group: { matchType: "group", pattern: group.value }, app: { matchType: "app", pattern: "^" + escapeRegex(app.value) + "$" },
+        category: { matchType: "category", pattern: "^" + escapeRegex(category.value) + "$" }, title: { matchType: "title", pattern: escapeRegex(text) },
+        pattern: { matchType: patternType.value, pattern: pattern.value.trim() },
+      }[k];
+      const block = type.value() === "block";
+      if (!block && mins.problem()) throw new Error(mins.problem());
+      if (timed.checked && !chosen.size) throw new Error("Choose at least one day.");
+      if (timed.checked && Boolean(from.value) !== Boolean(until.value)) throw new Error("Give both times, or leave both empty for the whole day.");
+      const what = { group: () => byId(groupId(group.value)).label, app: () => app.selectedOptions[0].text, category: () => category.selectedOptions[0].text, title: () => text, pattern: () => "Pattern" }[k]();
+      const same = rule && block === blocked && (outcome.value() === "close") === closes;
+      return {
+        name: name.value.trim() && name.value.trim() !== oldName ? name.value.trim() : what + " limit",
+        // An untouched target keeps its exact old pattern.
+        ...(rule && k === start.kind && k !== "pattern" && ruleTarget({ ...target }).value === start.value ? { matchType: rule.matchType || "category", pattern: rule.pattern } : target),
+        mode: same ? rule.mode : block ? "block" : outcome.value() === "close" ? "timer" : "remind",
+        action: same ? rule.action : outcome.value(),
+        dailyMinutes: block ? Number(rule?.dailyMinutes ?? 0) : Number(mins.input.value),
+        usePlayBank: bank.checked,
+        schedule: timed.checked ? { days: [...chosen].sort(), start: from.value || null, end: until.value || null } : null,
       };
-      if ($("new-cat-activity").value) cat.activity = $("new-cat-activity").value;
+    };
+    const save = button("Save limit", null, { kind: "primary", type: "submit" });
+    const form = el("form", {
+      class: "form", novalidate: true, "aria-label": rule ? "Edit " + rule.name : "New limit",
+      onsubmit: (evt) => {
+        evt.preventDefault();
+        busy(save, async () => {
+          error.hidden = true;
+          try {
+            const next = collect();
+            if (rule) {
+              const set = Object.fromEntries(Object.entries(next).filter(([key, v]) => JSON.stringify(v) !== JSON.stringify(rule[key] ?? (key === "schedule" ? null : undefined))));
+              if (Object.keys(set).length) await saveConfig({ edit: { list: "limits", op: "update", key: rule.id || rule.name || "", was: rule, set } });
+            } else {
+              const slug = next.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "limit";
+              await saveConfig({ edit: { list: "limits", op: "add", item: { id: slug + "-" + Date.now().toString(36).slice(-4), enabled: true, ...next } } });
+            }
+            done();
+            toast("Saved " + next.name);
+          } catch (err) {
+            error.textContent = err.message;
+            error.hidden = false;
+          }
+        });
+      },
+      onkeydown: (evt) => { if (evt.key === "Escape") { evt.stopPropagation(); done(); } },
+    },
+    el("div", { class: "form-line" }, field("Limit", kind), Object.values(targets)),
+    el("div", { class: "form-line" }, el("div", { class: "field" }, el("span", null, "How"), type), minsField, el("div", { class: "field" }, el("span", null, "Then"), outcome)),
+    bankLine,
+    el("label", { class: "switch-line" }, timed, el("span", null, "Only on some days or hours")), when,
+    field("Name", name), error,
+    el("div", { class: "form-foot" }, save, button("Cancel", done),
+      rule ? confirmButton("Delete limit", "Delete it?", async () => {
+        try {
+          await saveConfig({ edit: { list: "limits", op: "delete", key: rule.id || rule.name || "", was: rule } });
+          done();
+          const back = () => saveConfig({ edit: { list: "limits", op: "add", item: rule } }).then(() => toast("Undone"));
+          toast("Deleted " + (rule.name || "the limit"), { undo: rule.id ? back : null });
+        } catch (err) {
+          error.textContent = err.message;
+          error.hidden = false;
+        }
+      }) : null));
+    return form;
+  }
 
-      saveListItem({ list: "categories", op: "add", item: cat }, "Created category: " + name).then((saved) => {
-        if (!saved) return;
-        $("add-cat-form").reset();
-        syncNewCategoryForm();
-        $("add-cat-form").classList.add("hidden");
-      });
+  // ---------- Chill bank, tracking, guessing ----------
+  function bankSettings() {
+    const off = (cfg) => cfg.playBank?.enabled === false;
+    const ratio = el("div", null,
+      numberRow("playBank.earnMinutesPerWorkHour", "One hour of focus earns", "", 20, { min: 0, max: 120, step: 5, unit: "min" }, off),
+      numberRow("playBank.dailyBasePlayMinutes", "Every day starts with", "", 15, { min: 0, max: 480, step: 5, unit: "min" }, off),
+      numberRow("playBank.dailyMaxPlayMinutes", "Never more in a day than", "", 120, { min: 0, max: 720, step: 15, unit: "min" }, off));
+    const fixed = el("div", null, numberRow("playBank.fixedDailyPlayMinutes", "Chill time every day", "", 60, { min: 0, max: 720, step: 15, unit: "min" }, off));
+    syncers.push((cfg) => {
+      fixed.hidden = cfg.playBank?.mode !== "fixed";
+      ratio.hidden = !fixed.hidden;
+    });
+    return [
+      switchRow("playBank.enabled", "Use a chill bank", "Chill time you can spend each day. Limits can follow it.", true),
+      choiceRow("playBank.mode", "Where it comes from", "", [["ratio", "Earned by focusing"], ["fixed", "Same every day"]], "ratio"),
+      ratio, fixed,
+    ];
+  }
+
+  function trackingSettings() {
+    const time = (s) => (s < 60 ? s + " seconds" : s % 60 ? duration(s) + " " + (s % 60) + "s" : plural(s / 60, "minute"));
+    const watch = (m) => (m === 0 ? "No limit" : m < 60 ? m + " minutes" : m % 60 ? minutes(m) : plural(m / 60, "hour"));
+    return [
+      selectRow("afkTimeoutSeconds", "Count me as away after", "Time without touching the keyboard or mouse.", 180, [60, 120, 180, 300, 600, 900, 1800], time),
+      switchRow("presence.detectWatching", "Notice when I am watching", "A playing video or a call counts as being here, even with no typing.", true),
+      under(selectRow("presence.maxWatchMinutes", "For at most", "Longer than this without input and you count as away.", 120, [30, 60, 90, 120, 180, 240, 0], watch, (cfg) => cfg.presence?.detectWatching === false)),
+      numberRow("minDwellSeconds", "Ignore windows I only pass", "Anything open for less time is not recorded.", 4, { min: 0, max: 60, unit: "sec" }),
+      switchRow("privacy.redactPrivateWindows", "Hide titles of private windows", "They are saved as “Private Window” and never learned from.", true),
+    ];
+  }
+
+  function guessSettings() {
+    const saveMl = async (body) => {
+      const res = await api("/api/ml/settings", body);
+      state.config = { ...state.config, ml: res.ml };
+      syncSettings();
+      renderTeach();
+    };
+    const slider = el("input", { type: "range", class: "slider", min: 50, max: 95, step: 1, id: "sure" });
+    const shown = el("output", { class: "num", for: "sure" });
+    const sureRow = row("How sure a guess must be", "Lower guesses more. Higher asks you more in Teach.", el("span", { class: "slider-line" }, slider, shown), "sure");
+    slider.addEventListener("input", () => { shown.textContent = slider.value + "%"; });
+    slider.addEventListener("change", () => sureRow.save(() => saveMl({ confidenceThreshold: Number(slider.value) / 100 })));
+    syncers.push((cfg) => {
+      slider.value = String(Math.round((cfg.ml?.confidenceThreshold ?? 0.72) * 100));
+      slider.disabled = cfg.ml?.enabled === false;
+      shown.textContent = slider.value + "%";
+    });
+    return [
+      switchRow("ml.enabled", "Guess what each window is", "Learns from your labels. Runs only on this computer.", true, (on) => saveMl({ enabled: on })),
+      sureRow, disclosure("Matching rules (advanced)", categoryList()),
+    ];
+  }
+
+  function categoryList() {
+    const list = el("ul", { class: "rules" });
+    const adding = el("div");
+    let editing = null;
+    const keyOf = (c) => JSON.stringify([c.id, c.name, c.appRegex, c.titleRegex]);
+    const addBtn = button([icon("plus"), "Add a rule"], () => {
+      clear(adding, categoryForm(null, () => { clear(adding); addBtn.hidden = false; addBtn.focus(); }));
+      addBtn.hidden = true;
+      adding.querySelector("input").focus();
+    });
+    const draw = (cfg) => {
+      const items = (cfg.categories || []).filter((c) => !String(c.id || "").startsWith("app-label:")).sort((a, b) => Number(b.priority || 0) - Number(a.priority || 0));
+      clear(list, items.map((c) => {
+        const key = keyOf(c);
+        if (editing === key) {
+          return el("li", { class: "rule editing" }, categoryForm(c, () => { editing = null; draw(state.config); [...list.querySelectorAll("[data-edit]")].find((b) => b.dataset.edit === key)?.focus(); }));
+        }
+        const line = (label, text) => (text ? el("p", { class: "pattern" }, label + " ", el("code", { title: text }, text)) : null);
+        return el("li", { class: "rule" }, swatch(labelInfo(groupId(c.group) || "neutral", c.activity).color),
+          el("div", { class: "grow" }, el("strong", { dir: "auto" }, categoryName(c.name)),
+            el("p", null, groupInfo(groupId(c.group)).label + (c.activity ? ", " + byId(c.activity).label : "") + ". Priority " + (c.priority ?? 0) + (c.ambiguous ? ". Only a hint" : "")),
+            line("App", c.appRegex), line("Title", c.titleRegex)),
+          button("Edit", () => { editing = key; draw(state.config); list.querySelector(".editing input")?.focus(); }, { data: { edit: key }, "aria-label": "Edit " + categoryName(c.name) }));
+      }));
+      if (!items.length) list.appendChild(el("li", { class: "quiet" }, "No rules. FocusGuard only guesses."));
+    };
+    syncers.push((cfg) => {
+      if (editing !== null && list.querySelector(".editing")?.contains(document.activeElement)) return;
+      draw(cfg);
+    });
+    return [el("p", { class: "quiet" }, "Patterns that sort windows before any guess. The highest priority wins, and your own labels beat them all."), list, adding, el("div", { class: "actions" }, addBtn)];
+  }
+
+  function categoryForm(cat, done) {
+    const name = el("input", { type: "text", class: "input", value: cat?.name || "", placeholder: "Focus > Design", autocomplete: "off", maxlength: 80 });
+    const as = select(countsAs("category"), cat ? cat.activity || groupId(cat.group) || "neutral" : "work");
+    const priority = stepper({ min: 0, max: 999, step: 5, label: "Priority" });
+    priority.input.value = String(cat?.priority ?? 85);
+    const appRe = el("input", { type: "text", class: "input code", value: cat?.appRegex || "", placeholder: "(?i)^(figma|blender)$", autocomplete: "off", spellcheck: "false" });
+    const titleRe = el("input", { type: "text", class: "input code", value: cat?.titleRegex || "", placeholder: "(?i)(figma|excalidraw)", autocomplete: "off", spellcheck: "false" });
+    const hint = toggle({});
+    hint.checked = Boolean(cat?.ambiguous);
+    const error = el("p", { class: "error", role: "alert", hidden: true });
+    const save = button("Save rule", null, { kind: "primary", type: "submit" });
+    const key = cat?.id || cat?.name || "";
+    return el("form", {
+      class: "form", novalidate: true, "aria-label": cat ? "Edit " + cat.name : "New rule",
+      onkeydown: (evt) => { if (evt.key === "Escape") { evt.stopPropagation(); done(); } },
+      onsubmit: (evt) => {
+        evt.preventDefault();
+        busy(save, async () => {
+          error.hidden = true;
+          try {
+            if (!name.value.trim()) throw new Error("Give the rule a name.");
+            if (!appRe.value.trim() && !titleRe.value.trim()) throw new Error("Fill in an app pattern, a title pattern, or both.");
+            if (priority.problem()) throw new Error("Priority: " + priority.problem());
+            const activity = activityInfo(as.value);
+            const next = {
+              name: name.value.trim(), group: activity ? activity.group : as.value, activity: activity ? activity.id : null,
+              priority: Number(priority.input.value), appRegex: appRe.value.trim(), titleRegex: titleRe.value.trim(), ambiguous: hint.checked,
+            };
+            if (cat) {
+              const before = { activity: null, ambiguous: false, appRegex: "", titleRegex: "", priority: 0, ...cat, group: groupId(cat.group) };
+              const set = Object.fromEntries(Object.entries(next).filter(([k, v]) => v !== before[k]));
+              if (Object.keys(set).length) await saveConfig({ edit: { list: "categories", op: "update", key, was: cat, set } });
+            } else {
+              await saveConfig({ edit: { list: "categories", op: "add", item: next } });
+            }
+            done();
+            toast("Saved " + categoryName(next.name));
+          } catch (err) {
+            error.textContent = err.message;
+            error.hidden = false;
+          }
+        });
+      },
+    },
+    el("div", { class: "form-line" }, field("Name", name, "Limits find a rule by this name."), field("Counts as", as), el("div", { class: "field" }, el("span", null, "Priority"), priority)),
+    field("App pattern", appRe), field("Title pattern", titleRe),
+    el("label", { class: "switch-line" }, hint, el("span", null, "Only a hint: let the guess decide")),
+    error,
+    el("div", { class: "form-foot" }, save, button("Cancel", done), cat ? confirmButton("Delete rule", "Delete it?", async () => {
+      try {
+        await saveConfig({ edit: { list: "categories", op: "delete", key, was: cat } });
+        done();
+        toast("Deleted " + categoryName(cat.name), { undo: () => saveConfig({ edit: { list: "categories", op: "add", item: cat } }).then(() => toast("Undone")) });
+      } catch (err) {
+        error.textContent = err.message;
+        error.hidden = false;
+      }
+    }) : null));
+  }
+
+  // ---------- Your data ----------
+  function dataSettings() {
+    const link = el("a", { class: "btn", download: true }, "Download");
+    const range = select([["today", "Today"], ["week", "Last 7 days"], ["month", "Last 30 days"], ["all", "Everything"]], "week", { "aria-label": "How much to save" });
+    const format = segmented("File type", [["csv", "Spreadsheet"], ["aw-json", "ActivityWatch"]], "csv", (v) => { format.set(v); sync(); });
+    const sync = () => link.setAttribute("href", "/api/export?format=" + format.value() + "&range=" + range.value);
+    range.addEventListener("change", sync);
+    sync();
+    const wipe = (label, hint, target, action, question, done) => row(label, hint, confirmButton(action, question, async () => {
+      try {
+        await api("/api/data/clear", { target });
+        state.trends = null;
+        await refresh();
+        toast(done);
+      } catch (err) {
+        toast(err.message, { error: true });
+      }
+    }, { "aria-label": label }));
+    const copy = row("Save a copy of your history", "A CSV file for a spreadsheet, or a JSON file for the ActivityWatch app.", null);
+    copy.classList.add("stacked");
+    copy.appendChild(el("div", { class: "export" }, range, format, link));
+    return [
+      copy,
+      wipe("Delete today", "Earlier days and your labels stay.", "today", "Delete", "Delete today?", "Today is deleted"),
+      wipe("Delete all history", "Every day and session. Your labels stay.", "history", "Delete", "Delete every day?", "All history is deleted"),
+      wipe("Forget my labels", "Guessing starts again from the built-in words. Your history stays.", "model", "Forget", "Forget every label?", "Your labels are forgotten"),
+      wipe("Delete everything", "All history and all labels. Settings stay.", "all", "Delete", "Delete it all?", "Everything is deleted"),
+    ];
+  }
+
+  // Marks the section being read in the side list.
+  function watchSections() {
+    const links = [...document.querySelectorAll(".side a")];
+    const mark = () => {
+      if (state.view !== "settings") return;
+      const line = window.innerHeight * 0.3;
+      const atEnd = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4;
+      const all = [...document.querySelectorAll(".group")];
+      const now = atEnd ? all[all.length - 1] : all.filter((s) => s.getBoundingClientRect().top <= line).pop() || all[0];
+      for (const a of links) {
+        const on = "set-" + a.dataset.section === now.id;
+        if (on && a.getAttribute("aria-current") !== "true") {
+          const side = a.parentNode;
+          if (side.scrollWidth > side.clientWidth) side.scrollLeft = a.offsetLeft - side.offsetLeft - 24;
+        }
+        a.setAttribute("aria-current", String(on));
+      }
+    };
+    window.addEventListener("scroll", mark, { passive: true });
+    window.addEventListener("hashchange", mark);
+    mark();
+  }
+
+  // ---------- Moving around ----------
+  function route(first) {
+    const [name, section] = window.location.hash.slice(1).split("/");
+    const view = VIEWS.includes(name) ? name : "today";
+    closeMenu();
+    hideTip();
+    if (view !== state.view) {
+      state.view = view;
+      for (const v of VIEWS) $("view-" + v).hidden = v !== view;
+      for (const tab of document.querySelectorAll(".tab")) {
+        if (tab.dataset.view === view) tab.setAttribute("aria-current", "page");
+        else tab.removeAttribute("aria-current");
+      }
+      window.scrollTo(0, 0);
+      if (view === "trends" && !state.trends && !first) {
+        renderTrends();
+        loadTrends();
+      }
+    }
+    const target = view === "settings" && section ? $("set-" + section) : null;
+    if (target) {
+      target.scrollIntoView();
+      target.focus({ preventScroll: true });
+    }
+  }
+
+  function wire() {
+    window.addEventListener("hashchange", () => route());
+    $("menu").addEventListener("keydown", menuKeys);
+    document.addEventListener("pointerdown", (evt) => {
+      if (!$("menu").contains(evt.target) && !menuAnchor?.contains(evt.target)) closeMenu();
+    });
+    window.addEventListener("scroll", () => { closeMenu(); hideTip(); }, { passive: true });
+    window.addEventListener("resize", () => { closeMenu(); hideTip(); });
+    $("btn-refresh").addEventListener("click", (evt) => busy(evt.currentTarget, async () => {
+      await refresh();
+      if ($("offline").hidden) announce("Refreshed");
+    }));
+    $("btn-retry").addEventListener("click", (evt) => busy(evt.currentTarget, refresh));
+    // Coming back to the page shows what happened meanwhile.
+    window.addEventListener("focus", () => {
+      if (Date.now() - state.loadedAt < 30000 || !$("menu").hidden || document.activeElement?.closest?.("form, .confirm")) return;
+      refresh();
     });
   }
 
-  // ---------- Bootstrap ----------
   async function init() {
-    wireEvents();
-    await loadTheme();
-    startHeartbeat();
-    await refreshAll();
+    state.date = today();
+    wire();
+    route(true);
+    const beat = () => api("/api/heartbeat", {}).catch(() => {});
+    beat();
+    window.setInterval(beat, 15000);
+    for (const view of VIEWS) append($("view-" + view), loading());
+    await Promise.all([
+      loadTheme().catch(() => {}),
+      api("/api/activities").then((data) => { state.groups = data.groups; state.activities = data.activities; }).catch(() => {}),
+    ]);
+    await refresh();
+    route();
   }
 
   document.addEventListener("DOMContentLoaded", init);
