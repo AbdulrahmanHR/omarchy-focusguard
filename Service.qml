@@ -44,6 +44,8 @@ Item {
     playBankEarnedSec: 0,
     playBankEnabled: true
   })
+  // The labels to choose from: { id, group, label }, label null for a built-in name.
+  property var activities: Shared.builtinActivities()
   property string enforcementMode: "enforce"
   // The main switch. Off: nothing is tracked, limited, or reminded.
   property bool switchedOn: true
@@ -132,12 +134,13 @@ Item {
     return sendCommand(msg)
   }
 
-  // A group or activity name the daemon knows, or "auto".
+  // A group or activity name the daemon knows, or "auto". It also knows the
+  // user's own ids ("my-...") after they are removed, so those go through.
   function overrideName(name) {
     var known = ["focus", "chill", "neutral", "gaming", "chilling", "work", "play", "productivity", "leisure"]
-    for (var i = 0; i < Shared.activityRows.length; i++) known = known.concat(Shared.activityRows[i].ids)
+    known = known.concat(Shared.builtinActivities().concat(root.activities).map(function(a) { return a.id }))
     var wanted = String(name || "").toLowerCase()
-    return known.indexOf(wanted) < 0 ? "auto" : wanted
+    return known.indexOf(wanted) < 0 && wanted.indexOf("my-") !== 0 ? "auto" : wanted
   }
 
   function setOverride(group) {
@@ -222,6 +225,11 @@ Item {
   }
 
   function applyStatePayload(msg) {
+    // Set only when it differs: the popup rebuilds its buttons from it.
+    if (msg.activities !== undefined) {
+      var activities = Shared.cleanActivities(msg.activities)
+      if (JSON.stringify(activities) !== JSON.stringify(root.activities)) root.activities = activities
+    }
     if (msg.active && typeof msg.active === "object") {
       var appOv = null
       if (msg.active.appOverride && typeof msg.active.appOverride === "object") {
