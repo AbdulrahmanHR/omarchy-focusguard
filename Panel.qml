@@ -466,7 +466,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(360))
+    contentWidth: panel.fittedContentWidth(Style.space(376))
     contentHeight: panel.fittedContentHeight(column.implicitHeight)
 
     PanelKeyCatcher {
@@ -710,7 +710,7 @@ Panel {
                     readonly property bool isNow: root.activity === modelData && !root.unsure
                     target: "activity:" + modelData
                     width: activityGrid.cellWidth
-                    horizontalPadding: Style.space(4)
+                    horizontalPadding: Style.space(2)
                     text: strings.t("activity." + modelData)
                     selected: isNow
                     tooltipText: isNow && root.activeInfo.chosen === true
