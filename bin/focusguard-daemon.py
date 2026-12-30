@@ -744,7 +744,11 @@ class FocusGuardDaemon:
 
         closes_in = 0.0
         if status == "warn":
-            self._may_close_from(rule_id, now, min(CLOSE_GRACE_SECONDS, decision["remaining_sec"]))
+            closes = matched.get("mode") == "timer" and matched.get("action") == "close"
+            if closes and self.config.get("enforcementMode", "enforce") == "enforce" and self._may_close(matched):
+                self._may_close_from(rule_id, now, min(CLOSE_GRACE_SECONDS, decision["remaining_sec"]))
+        elif status == "ok" and self.snoozed_until.get(rule_id, 0.0) <= now:
+            self.close_from.pop(rule_id, None)  # Time to spare again, so the end will be news again.
         elif status == "exceeded" and decision["should_close"]:
             closes_in = max(0.0, self._may_close_from(rule_id, now, CLOSE_GRACE_SECONDS) - now)
             if closes_in > 0:

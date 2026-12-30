@@ -1259,6 +1259,16 @@ class TestDaemonLearning(unittest.TestCase):
             self.daemon._restore_timers(noon + 250)
             self.daemon._evaluate_limits(noon + 301)
             close.assert_called_once()
+            # Undone and done again: that is a new surprise.
+            before = store.conn.execute("SELECT id, category, group_name FROM spans").fetchall()
+            store.conn.execute("UPDATE spans SET category = 'Uncategorized', group_name = 'neutral'")
+            self.daemon.span_start_ts = noon + 400
+            self.daemon._evaluate_limits(noon + 400)
+            self.assertEqual(self.daemon.last_alert["level"], "none")
+            for row in before:
+                store.conn.execute("UPDATE spans SET category = ?, group_name = ? WHERE id = ?", (row[1], row[2], row[0]))
+            self.daemon._evaluate_limits(noon + 700)
+            close.assert_called_once()
             # The next day has its own warning.
             self.assertGreater(self.daemon._may_close_from("g", noon + 90_000, 300.0), noon + 90_000)
 
@@ -1277,6 +1287,26 @@ class TestDaemonLearning(unittest.TestCase):
                 self.daemon._evaluate_limits(noon + second)
             close.assert_not_called()
             self.daemon._evaluate_limits(noon + 600)
+            close.assert_called_once()
+
+    def test_a_warning_that_could_only_remind_does_not_count(self) -> None:
+        noon = dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+        self.daemon.config["limits"] = [
+            {"id": "g", "name": "Games", "enabled": True, "matchType": "app", "pattern": "^steam$",
+             "mode": "timer", "dailyMinutes": 10, "usePlayBank": False, "schedule": None, "action": "close"}
+        ]
+        with mock.patch.object(self.mod, "_close_window", return_value=True) as close, mock.patch.object(
+            self.mod, "_send_notification"
+        ), mock.patch.object(self.mod, "_play_sound"):
+            self.show("steam", "Steam")
+            self.daemon.span_start_ts = noon
+            self.daemon.config["enforcementMode"] = "remind"
+            for second in (0, 300, 660):
+                self.daemon._evaluate_limits(noon + second)
+            self.daemon.config["enforcementMode"] = "enforce"
+            self.daemon._evaluate_limits(noon + 700)
+            close.assert_not_called()
+            self.daemon._evaluate_limits(noon + 1000)
             close.assert_called_once()
 
     def test_time_is_not_joined_across_an_update(self) -> None:
