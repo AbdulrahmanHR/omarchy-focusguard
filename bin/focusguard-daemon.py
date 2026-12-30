@@ -583,6 +583,10 @@ class FocusGuardDaemon:
         self.is_afk, self.last_presence = False, ("active", "input")
         self._disconnect_hyprland()
         self.next_reconnect_ts = 0.0
+        self._no_window()
+
+    def _no_window(self) -> None:
+        """Nothing is in front, so there is nothing to count or to close."""
         self.active_app = self.active_title = self.active_address = ""
         self.active_pid = None
         self.active_category, self.active_group = "Uncategorized", "neutral"
@@ -984,7 +988,9 @@ class FocusGuardDaemon:
             last_closed = self.last_close_at.get(close_key, 0.0)
             if now - last_closed >= 3.0:
                 if not self.active_address and self.active_pid is None:
-                    _, _, self.active_address, self.active_pid = _query_active_window()
+                    app, title, address, pid = _query_active_window()
+                    if (app, self._redact(app, title, address)) == (self.active_app, self.active_title):
+                        self.active_address, self.active_pid = _bare_address(address), pid
                 if _close_window(self.active_address, self.active_pid):
                     self.last_close_at[close_key] = now
                     # Opened again on time earned since, it warns before it closes again.
@@ -1360,8 +1366,9 @@ class FocusGuardDaemon:
                 self.pending_window = None
             if addr == self.active_address:
                 self._flush_span(now)
-                self.active_address = ""
-                self.active_pid = None
+                # The next window is already in front, but not counted as in use
+                # yet: a limit must not take it for the one that is gone.
+                self._no_window()
                 return True
         return False
 
