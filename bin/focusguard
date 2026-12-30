@@ -177,11 +177,13 @@ def cmd_rules_list(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _find_label(text: str) -> str:
-    """The id of the label the user typed, by name or id; a removed one too, if no visible one fits."""
+def _find_label(text: str, removed_first: bool = False) -> str:
+    """The id of the label the user typed, by name or id, among the visible and then the removed ones, or the other way round."""
     now, wanted = labels(), text.strip()
-    found = [now.named(wanted), wanted.lower() if wanted.lower() in now.visible else None, *(r["id"] for r in now.removed() if wanted.lower() == r["id"] or name_key(wanted) == name_key(r["label"]))]
-    act = next((a for a in found if a), None)
+    visible = [now.named(wanted), wanted.lower() if wanted.lower() in now.visible else None]
+    gone = [r["id"] for r in now.removed() if wanted.lower() == r["id"] or name_key(wanted) == name_key(r["label"])]
+    gone.sort(key=lambda a: (now.name(a) != wanted, a != wanted))  # Exactly as typed first.
+    act = next((a for a in (gone + visible if removed_first else visible + gone) if a), None)
     if act is None:
         raise ValueError(f'There is no label called "{text}".')
     return act
@@ -209,7 +211,7 @@ def cmd_labels(args: argparse.Namespace) -> int:
             if edit["op"] == "add":
                 edit["item"] = {"label": args.name, "group": normalize_group(args.group)}
             else:
-                edit["key"] = _find_label(args.name)
+                edit["key"] = _find_label(args.name, removed_first=edit["op"] == "restore")
             if edit["op"] == "rename":
                 edit["label"] = args.new
             if edit["op"] == "remove":

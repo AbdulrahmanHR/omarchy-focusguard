@@ -498,7 +498,7 @@ def group_names(group: Optional[str]) -> Tuple[str, ...]:
     return (norm, *(a for a in ("focus", "productivity", "chill", "leisure") if GROUP_ALIASES[a] == norm))
 
 
-def _group_rule_matches(pattern: Any, group: Optional[str], activities: Iterable[str]) -> bool:
+def group_rule_matches(pattern: Any, group: Optional[str], activities: Iterable[str]) -> bool:
     """Whether a "group" rule's pattern means this group, or any of these activity ids."""
     plain = str(pattern).strip().removeprefix("^").removesuffix("$")
     wanted = normalize_activity(plain)
@@ -542,7 +542,7 @@ def rule_matches(
     if match_type == "group":
         if normalize_group(group) is None:
             return False
-        return _group_rule_matches(pattern, group, [a for a in (activity, labels().resolve(activity)) if a])
+        return group_rule_matches(pattern, group, [a for a in (activity, labels().resolve(activity)) if a])
     if match_type == "app":
         target = app or ""
     elif match_type == "title":
@@ -567,7 +567,7 @@ def label_users(config: Dict[str, Any], act: str) -> List[str]:
     group, users = labels().group.get(act), []
     for rule in config.get("limits") if isinstance(config.get("limits"), list) else []:
         if isinstance(rule, dict) and rule.get("matchType") == "group" and isinstance(rule.get("pattern"), str) and rule["pattern"]:
-            if _group_rule_matches(rule["pattern"], group, (act,)) and not _group_rule_matches(rule["pattern"], group, ()):
+            if group_rule_matches(rule["pattern"], group, (act,)) and not group_rule_matches(rule["pattern"], group, ()):
                 users.append(f'the limit "{rule["name"]}"' if rule.get("name") else "a limit without a name")
     for category in config.get("categories") if isinstance(config.get("categories"), list) else []:
         if isinstance(category, dict) and not str(category.get("id") or "").startswith(APP_LABEL_ID):

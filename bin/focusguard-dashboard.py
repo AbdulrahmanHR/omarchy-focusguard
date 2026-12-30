@@ -995,9 +995,9 @@ def _check_category_activity(category: Dict[str, Any], stored: Any = None) -> No
         raise ValueError(f"A category's activity must be one of: {', '.join(now.visible)}.")
     group = normalize_group(category.get("group"))
     if now.group[name] != group:
-        fitting = " or ".join(now.visible_in.get(str(group), ()))
+        fitting = " or ".join(map(now.text, now.visible_in.get(str(group), ())))
         raise ValueError(
-            f"The activity '{name}' does not fit this category's group. "
+            f"The activity '{now.text(name)}' does not fit this category's group. "
             + (f"Use {fitting}." if fitting else "This group has no activities.")
         )
 
@@ -1499,7 +1499,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("Invalid 'scope'; expected title or app.")
         # "auto" takes the user's label back. An activity says more than its group, so it is kept as it is.
         forget = body.get("label") == "auto"
-        label = None if forget else read_label(body.get("label"))
+        # Taking a label back may bring back one that has been removed since.
+        again = normalize_activity(body.get("label")) if "undo" in body else None
+        label = None if forget else again or read_label(body.get("label"))
         if label is None and not forget:
             raise ValueError(f"Invalid 'label'; expected {', '.join(labels().visible)}, neutral, focus, chill, or auto.")
         relabel_history = body.get("relabelHistory", True) is not False
@@ -1530,8 +1532,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             previous = None
             for row in store.conn.execute("SELECT app, title, label, activity FROM ml_examples ORDER BY id DESC"):
                 if ml.window_key(row["app"], row["title"]) == key:
-                    group = normalize_group(row["label"])
-                    previous = shown_activity(normalize_activity(row["activity"]), str(group)) or group
+                    previous = normalize_activity(row["activity"]) or normalize_group(row["label"])
                     break
             if forget:
                 ml.forget(app, title)
@@ -1596,7 +1597,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             is_game = ml is not None and ml.known_game(app)
         with config_lock():
             cfg = ensure_config()
-            previous, rule = app_label(cfg, app), _app_rule(cfg, app)
+            rule = _app_rule(cfg, app)
+            # The raw label, as the page only sends it back to undo this.
+            previous = None if rule is None else normalize_activity(rule.get("activity")) or normalize_group(rule.get("group"))
             _set_app_label(cfg, app, label, is_game)
             new_rule = _app_rule(cfg, app)
             save_config(cfg)

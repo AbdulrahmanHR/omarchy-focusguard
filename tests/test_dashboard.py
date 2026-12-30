@@ -785,7 +785,7 @@ class TestServer(TempDirCase):
 
         self.assertEqual(self.label_edit("remove", key=mine, into="browsing")[0], 200)
         _, out = self.teach(app="brave-browser", title="Zzyzx page", label="playing")
-        self.assertEqual(out["previous"], "browsing", "a removed label is never shown")
+        self.assertEqual(out["previous"], mine, "the raw label, to undo with")
         self.assertEqual(self.teach(app="brave-browser", title="Zzyzx page", undo=out["undo"], label="browsing")[0], 200)
         _, seen = self.request("GET", "/api/overview?range=today")
         self.assertNotIn(mine, json.dumps(seen))
@@ -828,16 +828,23 @@ class TestServer(TempDirCase):
         self.assertEqual(self.edit(list="categories", op="add", item=stored)[0], 200)
         self.assertEqual(rule("editor"), stored)
         _, out = self.teach(app="editor", label="coding", scope="app")
-        self.assertEqual((out["previous"], rule("editor")["activity"]), ("browsing", "coding"))
-        self.assertEqual(self.teach(app="editor", label="browsing", scope="app", undo=out["undo"])[0], 200)
+        self.assertEqual((out["previous"], rule("editor")["activity"]), (mine, "coding"))
+        self.assertEqual(self.teach(app="editor", label=mine, scope="app", undo=out["undo"])[0], 200)
         self.assertEqual(rule("editor"), stored, "undo brings the raw label back")
-        _, out = self.teach(app="mailer", label="auto", scope="app")
-        self.assertEqual((out["previous"], rule("mailer")), ("neutral", {}))
-        self.teach(app="mailer", label="neutral", scope="app", undo=out["undo"])
+        self.assertEqual(shown()[0], ("browsing",) * 3)
+        self.label_edit("restore", key=mine)
+        self.assertEqual(shown()[0], before[0])
+        self.label_edit("remove", key=mine, into="browsing")
+        # Also from a server that was started again and does not know the token.
+        for app, was in (("editor", mine), ("mailer", "messaging")):
+            _, out = self.teach(app=app, label="coding", scope="app")
+            self.assertEqual(self.teach(app=app, label=out["previous"], scope="app", undo="gone")[0], 200)
+            self.assertEqual(rule(app)["activity"], was)
 
         self.label_edit("restore", key=mine)
         self.label_edit("restore", key="messaging")
-        self.assertEqual(shown(), before)
+        # Without the token only the label went back, so past time is still Coding.
+        self.assertEqual([(a[0], a[2]) for a in shown()], [(a[0], a[2]) for a in before])
 
     def test_a_rule_that_names_a_removed_label_by_hand_can_still_be_edited(self) -> None:
         self.addCleanup(core.use_labels, None)
