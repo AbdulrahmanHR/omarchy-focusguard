@@ -600,7 +600,7 @@ class FocusGuardDaemon:
         """Hand the coach the other running timers, which it saves with its own."""
         self.coach.extra = {
             "snoozed": self.snoozed_until, "overrides": self.app_overrides, "notified": self.last_notify_at,
-            "closeFrom": self.close_from, "labelFrom": self.label_from, "labels": self.config.get("activities"),
+            "closeFrom": self.close_from, "leastLeft": self.least_left, "labelFrom": self.label_from, "labels": self.config.get("activities"),
         }
 
     def _restore_timers(self, now: float) -> None:
@@ -608,6 +608,7 @@ class FocusGuardDaemon:
         try:
             self.last_notify_at.update({str(k): float(v) for k, v in extra.get("notified", {}).items() if now - float(v) < 3600.0})
             self.snoozed_until.update({str(k): float(v) for k, v in extra.get("snoozed", {}).items() if float(v) > now})
+            self.least_left.update({str(k): float(v) for k, v in extra.get("leastLeft", {}).items()})
             self.close_from.update({str(k): (float(told), float(at)) for k, (told, at) in extra.get("closeFrom", {}).items()})
             self.label_from.update({str(k): float(at) for k, at in extra.get("labelFrom", {}).items()})
             self.app_overrides.update(
@@ -641,6 +642,10 @@ class FocusGuardDaemon:
     @staticmethod
     def _rule_key(rule: Dict[str, Any]) -> str:
         return str(rule.get("id") or rule.get("name") or rule.get("pattern") or "limit")
+
+    def _forget_warnings(self, rule_key: str) -> None:
+        for note in [n for n in self.last_notify_at if n.startswith(f"{rule_key}|warn-")]:
+            del self.last_notify_at[note]
 
     def _warn_afresh(self, rule: Dict[str, Any], limit_key: str) -> None:
         """If labels changed since the user last heard of this timer, start its warning and its five minutes over."""
@@ -918,12 +923,11 @@ class FocusGuardDaemon:
         }
 
         if matched and status in ("ok", "warn", "exceeded") and self.snoozed_until.get(rule_id, 0.0) <= now:
-            left = float(decision["remaining_sec"] or 0.0)
-            if left > self.least_left.get(rule_id, left) + REARM_SECONDS:
-                for note in [n for n in self.last_notify_at if n.startswith(f"{rule_id}|warn-")]:
-                    del self.last_notify_at[note]
-                self.least_left[rule_id] = left
-            self.least_left[rule_id] = min(left, self.least_left.get(rule_id, left))
+            left, note_id = float(decision["remaining_sec"] or 0.0), self._rule_key(matched)
+            if left > self.least_left.get(note_id, left) + REARM_SECONDS:
+                self._forget_warnings(note_id)
+                self.least_left[note_id] = left
+            self.least_left[note_id] = min(left, self.least_left.get(note_id, left))
 
         if decision["should_notify"] and matched:
             if status == "warn":
@@ -960,6 +964,8 @@ class FocusGuardDaemon:
                     _, _, self.active_address, self.active_pid = _query_active_window()
                 if _close_window(self.active_address, self.active_pid):
                     self.last_close_at[close_key] = now
+                    # Opened again on time earned since, it warns before it closes again.
+                    self._forget_warnings(self._rule_key(matched))
 
         next_wakeup = decision["next_wakeup_sec"]
         if app_ovr_wakeup is not None:

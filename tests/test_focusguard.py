@@ -1790,6 +1790,32 @@ class TestDaemonLearning(unittest.TestCase):
             self.assertEqual([c[0][1] for c in note.call_args_list[2:]], ["Games: 4m remaining", "Games: 1m remaining"])
             self.assertEqual(at(841), 1)
 
+    def test_a_closed_window_opened_again_warns_before_it_closes_again(self) -> None:
+        for rule_id in ({"id": "g"}, {}):
+            for restart in (False, True):
+                for kept in (self.daemon.last_notify_at, self.daemon.least_left, self.daemon.last_close_at):
+                    kept.clear()
+                with self.subTest(rule_id=rule_id, restart=restart), self.limits_at(
+                    {**rule_id, "name": "Games", "matchType": "app", "pattern": "^steam$", "dailyMinutes": 10}
+                ) as (at, note):
+                    self.daemon.close_from.clear()
+                    self.daemon.store.conn.execute("DELETE FROM spans")
+                    self.show("steam", "Steam")
+                    for second in (0, 301, 550):
+                        at(second)
+                    self.assertEqual(at(601), 1)
+                    if restart:
+                        self.daemon._keep_timers()
+                        self.daemon.coach.extra = json.loads(json.dumps(self.daemon.coach.extra))
+                        self.daemon.last_notify_at, self.daemon.least_left = {}, {}
+                        self.daemon._restore_timers(self.mod.time.time())
+                    told = note.call_count
+                    self.daemon.config["limits"][0]["dailyMinutes"] = 11.5  # a minute and a half earned
+                    at(602)
+                    at(660)
+                    self.assertEqual(note.call_count, told + 2, "a warning, and the one at a minute")
+                    self.assertEqual(at(691), 2)
+
     def test_a_reminder_is_not_repeated_every_minute(self) -> None:
         with self.limits_at({"id": "v", "name": "Video", "matchType": "app", "pattern": "^mpv$", "dailyMinutes": 1, "action": "notify"}) as (at, note):
             self.show("mpv", "Film")

@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Settings:** each section opens on its own page.
-- A limit warns again after more than two minutes are earned back or given back.
+- A limit warns again after more than two minutes are earned back or given back, and always when a window it closed is opened again.
 
 ## [1.7.2] - 2026-12-30
 
