@@ -17,11 +17,13 @@ if str(SCRIPT_DIR) not in sys.path:
 import focusguard_sound  # noqa: E402
 from focusguard_coach import clean_settings  # noqa: E402
 from focusguard_core import (  # noqa: E402
+    APP_LABEL_ID,
     CONFIG_PATH,
     EXPORTS_DIR,
     ActivityStore,
     Classifier,
     PlayBank,
+    config_lock,
     ensure_config,
     ACTIVITIES,
     ACTIVITY_ALIASES,
@@ -32,6 +34,7 @@ from focusguard_core import (  # noqa: E402
     local_day_bounds,
     normalize_group,
     range_bounds,
+    save_config,
 )
 from focusguard_ml import PersonalClassifier  # noqa: E402
 
@@ -281,8 +284,6 @@ def cmd_ml_teach(args: argparse.Namespace) -> int:
 
 
 def cmd_clear(args: argparse.Namespace) -> int:
-    cfg = ensure_config()
-    ml_cfg = cfg.get("ml") or {}
     deleted_spans = 0
 
     with ActivityStore() as store:
@@ -297,6 +298,16 @@ def cmd_clear(args: argparse.Namespace) -> int:
             deleted_spans = store.clear_history("all")
             model = PersonalClassifier(store.conn)
             model.reset()
+
+    if args.model or args.all:
+        # Whole apps the user labelled are labels too, kept as app rules in the config.
+        with config_lock():
+            cfg = ensure_config()
+            cats = cfg.get("categories", [])
+            kept = [c for c in cats if not (isinstance(c, dict) and str(c.get("id") or "").startswith(APP_LABEL_ID))]
+            if len(kept) != len(cats):
+                cfg["categories"] = kept
+                save_config(cfg)
 
     if args.today:
         print(f"Cleared today's activity history ({deleted_spans} spans deleted).")

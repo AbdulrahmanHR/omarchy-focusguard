@@ -6,7 +6,9 @@ import concurrent.futures
 import contextlib
 import datetime as _dt
 import http.client
+import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import re
@@ -495,6 +497,148 @@ class TestServer(TempDirCase):
         status, out = self.teach(app="brave-browser", title="Zzyzx page", label="auto")
         self.assertEqual((status, out["previous"], out["ml"]["totalExamples"]), (200, "working", 0))
         self.assertEqual({v[0] for v in self.labels().values()}, {"neutral"})
+
+    def spans(self):
+        with ActivityStore(self.db_path) as store:
+            return [tuple(r) for r in store.conn.execute("SELECT * FROM spans ORDER BY id")]
+
+    def examples(self):
+        with ActivityStore(self.db_path) as store:
+            self.dash._make_ml(store)
+            return [tuple(r) for r in store.conn.execute("SELECT * FROM ml_examples ORDER BY id")]
+
+    def history(self) -> None:
+        """Spans as different versions and choices left them, which deciding again would change."""
+        now = _dt.datetime.now().timestamp()
+        rows = []
+        for n, (app, title) in enumerate((app, title) for app in ("brave-browser", "Game.x86_64", "editor", "steam", "mpv") for title in (
+            "Algebra lecture", "(2) Algebra lecture", "Funny videos", "Zzyzx", "", core.PRIVATE_WINDOW_TITLE,
+        )):
+            for days, (category, group, override, activity) in enumerate((
+                ("Uncategorized", "neutral", None, None), ("Focus > AI Learned", "work", None, "working"),
+                ("Chill > AI Learned", "play", "play", "browsing"), ("Focus Session", "work", None, "studying"),
+            )):
+                start = now - days * 86400 - n * 20 - 20
+                rows.append((start, start + 15, app, title, category, group, 0, override, activity))
+        with ActivityStore(self.db_path) as store:
+            store.conn.executemany(
+                "INSERT INTO spans (start_ts, end_ts, app, title, category, group_name, is_afk, override_group, activity)"
+                " VALUES (?,?,?,?,?,?,?,?,?)", rows)
+            store.conn.commit()
+
+    def test_undo_puts_back_exactly_what_a_label_changed(self) -> None:
+        self.history()
+        # Labels from before, one for a page and one for an app.
+        self.teach(app="editor", title="Algebra lecture", label="writing")
+        self.teach(app="mpv", label="watching", scope="app")
+        changed = 0
+        for app in ("brave-browser", "Game.x86_64", "editor", "steam", "mpv"):
+            targets = [{"title": t} for t in ("Algebra lecture", "Funny videos", "Zzyzx")]
+            if app != "brave-browser":
+                targets.append({"scope": "app"})
+            for target in targets:
+                for label in ("playing", "studying", "errands", "neutral", "auto"):
+                    before = self.spans(), self.examples(), sorted(map(repr, self.config()["categories"]))
+                    status, out = self.teach(app=app, label=label, **target)
+                    self.assertEqual(status, 200)
+                    changed += before[0] != self.spans()
+                    if out["undo"] is None:
+                        self.assertEqual(before[0], self.spans())
+                        continue
+                    status, _ = self.teach(app=app, label=out["previous"] or "auto", undo=out["undo"], **target)
+                    self.assertEqual(status, 200)
+                    after = self.spans(), self.examples(), sorted(map(repr, self.config()["categories"]))
+                    self.assertEqual(before, after, (app, target, label))
+        self.assertGreater(changed, 40)
+
+    def test_undo_leaves_what_changed_since(self) -> None:
+        self.record(("brave-browser", "Zzyzx page", 20), ("brave-browser", "Zzyzx page", 10))
+        out = self.teach(app="brave-browser", title="Zzyzx page", label="playing")[1]
+        with ActivityStore(self.db_path) as store:
+            store.conn.execute("UPDATE spans SET group_name = 'work', activity = 'coding' WHERE id = 1")
+            store.conn.commit()
+        self.teach(app="brave-browser", title="Zzyzx page", label="auto", undo=out["undo"])
+        self.assertEqual([row[6] for row in self.spans()], ["work", "neutral"])
+        # An app labelled again since keeps the later label.
+        out = self.teach(app="editor", label="coding", scope="app")[1]
+        self.teach(app="editor", label="writing", scope="app")
+        self.teach(app="editor", label="auto", scope="app", undo=out["undo"])
+        self.assertEqual(self.dash.app_label(self.config(), "editor"), "writing")
+
+    def test_undo_after_a_restart_only_takes_the_label_back(self) -> None:
+        self.record(("brave-browser", "Zzyzx page", 20), ("editor", "main", 20))
+        self.teach(app="brave-browser", title="Zzyzx page", label="playing")
+        self.teach(app="editor", label="coding", scope="app")
+        before = self.spans()
+        self.assertEqual(self.teach(app="brave-browser", title="Zzyzx page", label="auto", undo="gone")[0], 200)
+        self.assertEqual(self.teach(app="editor", label="errands", scope="app", undo="gone")[0], 200)
+        self.assertEqual(self.spans(), before)
+        self.assertEqual(self.examples(), [])
+        self.assertEqual(self.dash.app_label(self.config(), "editor"), "errands")
+
+    def test_only_the_latest_labels_can_be_undone(self) -> None:
+        tokens = [self.server.remember_undo({"spans": [n], "added": [], "removed": []}) for n in range(self.dash.MAX_UNDO + 3)]
+        self.assertIsNone(self.server.take_undo(tokens[2]))
+        self.assertEqual(self.server.take_undo(tokens[3])["spans"], [3])
+        self.assertIsNone(self.server.take_undo(tokens[3]), "once")
+        self.assertIsNone(self.server.remember_undo({"spans": [], "added": [], "removed": []}))
+
+    def test_the_dashboard_is_never_a_question(self) -> None:
+        own = "brave-127.0.0.1__-Default"
+        self.record((own, "FocusGuard Dashboard", 900), ("brave-browser", "FocusGuard Dashboard - Brave", 900),
+                    ("brave-browser", "Algebra lecture homework", 900), ("Game.x86_64", "Zzyzx", 900), ("tool", "Zzyzx", 900))
+        _, seen = self.request("GET", "/api/overview?range=week")
+        apps = {a["app"]: a for a in seen["apps"]}
+        self.assertEqual((apps[own]["name"], apps[own]["unsortedSec"], apps[own]["guess"]), ("FocusGuard Dashboard", 0, None))
+        self.assertEqual({p["title"]: (p["unsortedSec"], p["guess"]) for p in apps["brave-browser"]["pages"]},
+                         {"FocusGuard Dashboard - Brave": (0, None), "Algebra lecture homework": (900, "studying")})
+        self.assertEqual((apps["Game.x86_64"]["guess"], apps["tool"]["guess"]), ("playing", None))
+        # Nothing says which kind of chill this is, so the guess stops at the group.
+        with mock.patch.object(self.dash.PersonalClassifier, "judge", return_value={
+            "group": "play", "confidence": 0.6, "probs": {}, "taught": False, "because": [],
+        }):
+            _, seen = self.request("GET", "/api/overview?range=week")
+            self.assertEqual(next(a["guess"] for a in seen["apps"] if a["app"] == "tool"), "play")
+        _, insights = self.request("GET", "/api/insights?days=7")
+        asked = {(q["app"], q["title"]) for q in insights["reviewQueue"]}
+        self.assertIn(("tool", "Zzyzx"), asked)
+        self.assertFalse([t for _, t in asked if "FocusGuard" in t])
+
+    def test_chill_bank_and_warnings_take_only_sensible_numbers(self) -> None:
+        def save(**changes):
+            return self.request("POST", "/api/config", {"changes": changes})[0]
+
+        good = {"playBank": {"earnMinutesPerWorkHour": 25, "mode": "fixed"}, "warningsMinutes": [10, 2.5], "snoozeMinutes": 10}
+        self.assertEqual(save(**good), 200)
+        cfg = self.config()
+        self.assertEqual((cfg["playBank"]["earnMinutesPerWorkHour"], cfg["playBank"]["dailyBasePlayMinutes"]), (25, 15))
+        for bad in (
+            {"playBank": {"earnMinutesPerWorkHour": "20"}}, {"playBank": {"dailyBasePlayMinutes": None}}, {"playBank": {"dailyMaxPlayMinutes": -1}},
+            {"playBank": {"fixedDailyPlayMinutes": 721}}, {"playBank": {"dailyMaxPlayMinutes": True}}, {"playBank": {"dailyMaxPlayMinutes": float("nan")}},
+            {"playBank": {"enabled": "yes"}}, {"playBank": {"mode": "free"}}, {"playBank": {"mode": []}}, {"playBank": []},
+            {"warningsMinutes": "5"}, {"warningsMinutes": ["5"]}, {"warningsMinutes": [-1]}, {"warningsMinutes": [1] * 11},
+            {"snoozeMinutes": "5"}, {"snoozeMinutes": 0}, {"enforcementMode": "never"}, {"enforcementMode": None},
+        ):
+            self.assertEqual(save(**bad), 400, bad)
+            self.assertEqual(self.request("POST", "/api/config", {**cfg, **bad})[0], 400, bad)
+        self.assertEqual(self.config(), cfg)
+
+    def test_clear_command_forgets_whole_apps_too(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("focusguard_cli_for_dashboard", str(BIN_DIR / "focusguard"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cli = importlib.util.module_from_spec(spec)
+        loader.exec_module(cli)
+        for name in ("ensure_config", "save_config", "config_lock", "ActivityStore"):
+            patcher = mock.patch.object(cli, name, getattr(self.dash, name))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for option, left in (("--today", 1), ("--history", 1), ("--model", 0), ("--all", 0)):
+            self.teach(app="editor", label="coding", scope="app")
+            with contextlib.redirect_stdout(io.StringIO()):
+                args = cli.build_parser().parse_args(["clear", option])
+                self.assertEqual(args.func(args), 0)
+            labelled = [c for c in self.config()["categories"] if str(c.get("id")).startswith("app-label:")]
+            self.assertEqual(len(labelled), left, option)
 
     def test_a_labelled_app_keeps_the_limits_that_fit(self) -> None:
         def name_after(app, label):
