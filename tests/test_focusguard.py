@@ -635,16 +635,18 @@ class TestActivities(unittest.TestCase):
                 "categories": [
                     {"name": "Focus > Coding", "group": "work", "appRegex": "^x$", "activity": "working"},
                     {"name": "Mine", "group": "work", "appRegex": "^y$", "activity": "studying"},
+                    {"name": "Chill > Media Players", "group": "play", "appRegex": "^z$", "activity": "chilling"},
+                    {"name": "Focus > Work Notes", "group": "work", "appRegex": "^w$", "activity": "working"},
                 ],
                 "limits": [
                     {"id": "a", "matchType": "group", "pattern": "working"},
                     {"id": "b", "matchType": "group", "pattern": "^(playing|chilling)$"},
                     {"id": "c", "matchType": "category", "pattern": "working"},
+                    {"id": "e", "matchType": "group", "pattern": "\\bchilling\\b"},
                 ],
             }), encoding="utf-8")
             cfg = ensure_config(path)
-            self.assertNotIn("activity", cfg["categories"][0])
-            self.assertEqual(cfg["categories"][1]["activity"], "studying")
+            self.assertEqual([c["activity"] for c in cfg["categories"]], ["coding", "studying", "watching", "working"])
 
             def hits(i):
                 return [a for a, g in ACTIVITIES.items() if rule_matches(cfg["limits"][i], "", "", "", g, a)]
@@ -652,6 +654,7 @@ class TestActivities(unittest.TestCase):
             self.assertEqual(hits(0), ["coding", "writing", "working"])
             self.assertEqual(hits(1), ["playing", "watching", "browsing"])
             self.assertEqual(cfg["limits"][2]["pattern"], "working")
+            self.assertEqual(hits(3), ["watching", "browsing"])
             saved = path.read_text(encoding="utf-8")
             self.assertEqual(json.loads(saved)["schemaVersion"], CONFIG_SCHEMA)
             # From now on "working" means only that.
@@ -690,6 +693,9 @@ class TestApps(unittest.TestCase):
             with mock.patch.object(Path, "read_bytes", lambda p: files[p.name]):
                 return focusguard_apps.is_game_process(app, 4242)
 
+        for categories, want in (("Graphics;RasterGraphics;Viewer", None), ("Office;Viewer", None), ("AudioVideo;Video;Recorder", None),
+                                 ("Graphics;RasterGraphics", "working"), ("AudioVideo;Player", "watching")):
+            self.assertEqual(focusguard_apps.activity_of_categories(categories.split(";")), want, categories)
         self.assertTrue(ask(b"A=1\0SteamAppId=42\0"))
         self.assertFalse(ask(b"A=1\0SteamAppId=0\0"))
         self.assertTrue(ask(b"", b"game.exe\0-epicapp=abc\0"))
@@ -1126,6 +1132,50 @@ class TestDaemonLearning(unittest.TestCase):
             self.daemon._evaluate_limits()
             note.assert_called_once()
             close.assert_not_called()
+            # A limit of the user's on this very app is not hidden by that one.
+            self.daemon.config["limits"].append({**self.daemon.config["limits"][0], "id": "a", "matchType": "app", "pattern": "^zxqv"})
+            self.daemon._evaluate_limits()
+            close.assert_called_once()
+            # Saying it is a game keeps it under the limit for games.
+            self.daemon._handle_command({"cmd": "override", "group": "playing"})
+            self.assertEqual(self.daemon.active_category, "Chill > Gaming")
+            # Clearing history clears what was stored about apps, not what is true.
+            self.daemon.store.clear_history("all")
+            self.daemon._refresh_classification()
+            self.assertTrue(self.daemon.ml_model.known_game("zxqv.exe"))
+
+    def test_a_guessed_activity_never_closes_a_window(self) -> None:
+        self.daemon.config["limits"] = [
+            {"id": "g", "name": "Games", "enabled": True, "matchType": "group", "pattern": "playing",
+             "mode": "block", "dailyMinutes": 0, "usePlayBank": False, "schedule": None, "action": "close"}
+        ]
+        with mock.patch.object(self.mod, "_close_window", return_value=True) as close, mock.patch.object(
+            self.mod, "_send_notification"
+        ):
+            self.show("brave-browser", "Zelda boss fight - YouTube - Brave")
+            self.assertEqual(self.daemon.active_activity, "playing")
+            self.daemon._evaluate_limits()
+            close.assert_not_called()
+            self.daemon._handle_command({"cmd": "override", "group": "playing"})
+            close.assert_called_once()
+
+    def test_an_app_is_looked_up_once_its_address_is_known(self) -> None:
+        self.daemon.config["minDwellSeconds"] = 0
+        with mock.patch.object(self.mod, "is_game_process", side_effect=lambda _a, pid: pid == 7), mock.patch.object(
+            self.mod, "_query_pid", side_effect=lambda a: 7 if a == "b7" else None
+        ):
+            self.daemon._handle_hypr_line("activewindow>>zxqv.exe,Zxqv", now_ts=time.time())
+            self.daemon._handle_hypr_line("activewindowv2>>b7", now_ts=time.time())
+        self.assertEqual(self.daemon.active_activity, "playing")
+
+    def test_updating_history_leaves_todays_groups_alone(self) -> None:
+        now, store = time.time(), self.daemon.store
+        today = self.mod.local_day_bounds(now)[0]
+        for start in (today - 500, today + 1):
+            store.record_span(start, start + 60, "Zxqv.x86_64", "Zxqv", "Uncategorized", "neutral", False)
+        store.conn.execute("PRAGMA user_version = 4")
+        self.daemon._update_history()
+        self.assertEqual([r[0] for r in store.conn.execute("SELECT group_name FROM spans ORDER BY start_ts")], ["play", "neutral"])
 
     def test_plain_group_labels_stay_open_until_an_activity_is_chosen(self) -> None:
         self.show("brave-browser", "Zorblax 1 - Brave")

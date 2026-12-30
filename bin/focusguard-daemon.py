@@ -280,7 +280,7 @@ class FocusGuardDaemon:
         self.app_overrides: Dict[str, Tuple[str, float]] = {}
         self.last_status_ts = 0.0
         self._desktop_apps = DesktopApps()
-        self._known_apps: set = set()  # apps already looked up while this runs
+        self._known_apps: Dict[str, Optional[str]] = {}  # what looking up each app found while this runs
         # How the active window was decided; see Classifier.decide.
         self.active_reason: Dict[str, Any] = {}
         self._running = self._switched_on()  # the main switch
@@ -397,8 +397,10 @@ class FocusGuardDaemon:
             self.active_category = self._app_override_category(self.active_group)
             guess, sure = self._activity_in(self.active_group)
             self.active_activity = normalize_activity(app_ovr[0]) or guess
-            unclear = self.active_activity is not None and normalize_activity(app_ovr[0]) is None and sure < ACTIVITY_SURE
-            self.active_reason = {"source": "session", "activityUnsure": unclear}
+            guessed = self.active_activity is not None and normalize_activity(app_ovr[0]) is None
+            self.active_reason = {
+                "source": "session", "activityUnsure": guessed and sure < ACTIVITY_SURE, "activityGuessed": guessed and sure < 1.0,
+            }
             return
         if self.coach.phase == "focus" and decision["unsure"]:
             # In a focus session the user gets the benefit of the doubt.
@@ -406,6 +408,7 @@ class FocusGuardDaemon:
             self.active_reason = {**decision, "source": "session", "unsure": False}
             self.active_activity, sure = self._activity_in("work")
             self.active_reason["activityUnsure"] = sure < ACTIVITY_SURE
+            self.active_reason["activityGuessed"] = sure < 1.0
             return
         self.active_category, self.active_group = decision["category"], decision["group"]
         self.active_activity = decision["activity"]
@@ -414,15 +417,19 @@ class FocusGuardDaemon:
     def _look_up_app(self) -> None:
         """Ask the system, once per app, what the app in front is for."""
         app = self.active_app.strip().lower()
-        if not app or app in self._known_apps:
+        if not app:
             return
-        self._known_apps.add(app)
-        found = self._desktop_apps.activity(app)
-        if found is None and not shows_pages(app) and self.ml_model.app_activity(app) is None:
-            # Nobody knows this app, so see whether a game launcher started it.
-            if is_game_process(app, self.active_pid or _query_pid(self.active_address)):
-                found = "playing"
-        self.ml_model.learn_app(app, found)
+        if app not in self._known_apps:
+            found = self._desktop_apps.activity(app)
+            if found is None and not shows_pages(app) and self.ml_model.app_activity(app) is None:
+                # Nobody knows this app, so see whether a game launcher started it.
+                if not self.active_pid and not self.active_address:
+                    return  # Its address comes with the next event.
+                if is_game_process(app, self.active_pid or _query_pid(self.active_address)):
+                    found = "playing"
+            self._known_apps[app] = found
+        # Again each time, because clearing history also clears what was stored.
+        self.ml_model.learn_app(app, self._known_apps[app])
 
     def _update_history(self) -> None:
         """Go over history once after an update that changed how windows are decided."""
@@ -437,7 +444,10 @@ class FocusGuardDaemon:
             self.ml_model.learn_app(app, self._desktop_apps.activity(app))
         self.ml_model.update_legacy_labels()
         if self._ml_enabled():
-            self.store.rescore_uncertain(self.classifier, self.ml_model, self.config.get("ml"), 0.0)
+            # Not today: that would change what is left of today's limits and chill
+            # time all at once, and a limit may close windows.
+            today, _ = local_day_bounds()
+            self.store.rescore_uncertain(self.classifier, self.ml_model, self.config.get("ml"), 0.0, until_ts=today)
         self.store.fill_activities(self.classifier, self.ml_model, self.config.get("ml"))
         conn.execute(f"PRAGMA user_version = {HISTORY_VERSION}")
         conn.commit()
@@ -604,6 +614,26 @@ class FocusGuardDaemon:
             used += max(0.0, now_ts - max(self.span_start_ts, day_start))
         return used
 
+    def _may_close(self, rule: Dict[str, Any]) -> bool:
+        """Whether this limit may close the window in front, or only remind.
+
+        A window is never closed on the model's word alone: not when only the
+        model's own category made the limit match, nor when the limit is on an
+        activity that is the model's guess.
+        """
+        match_type = rule.get("matchType", "category")
+        if match_type not in ("category", "group"):
+            return True
+        reason = self.active_reason
+        if reason.get("source") == "ml" and (
+            self.active_category.endswith(AI_CATEGORY_SUFFIX) or bool(reason.get("remindOnly"))
+        ):
+            return False
+        if match_type == "group" and reason.get("activityGuessed"):
+            # Does it still match when only the group is known?
+            return rule_matches(rule, self.active_app, self.active_title, self.active_category, self.active_group, None)
+        return True
+
     def _evaluate_limits(self, now_ts: Optional[float] = None) -> Optional[float]:
         """Evaluate active window against limits, enforce if needed, return next_wakeup_sec."""
         now = now_ts if now_ts is not None else time.time()
@@ -632,6 +662,7 @@ class FocusGuardDaemon:
             snoozed_until_map=self.snoozed_until,
             warnings_minutes=self.config.get("warningsMinutes", [5, 1]),
             play_bank_enabled=bool(pb["enabled"]),
+            may_close=self._may_close,
         )
 
         matched = decision.get("matched_rule")
@@ -675,15 +706,7 @@ class FocusGuardDaemon:
                 )
                 _play_sound("warn" if status == "warn" else "limit", self.config.get("coach"))
 
-        # A window is never closed on the model's word alone: when only its own
-        # category made the limit match, the limit just reminds.
-        model_only = (
-            self.active_reason.get("source") == "ml"
-            and (self.active_category.endswith(AI_CATEGORY_SUFFIX) or bool(self.active_reason.get("remindOnly")))
-            and matched is not None
-            and matched.get("matchType", "category") in ("category", "group")
-        )
-        if decision["should_close"] and not model_only:
+        if decision["should_close"]:
             close_key = self.active_address or self.active_app or "active"
             last_closed = self.last_close_at.get(close_key, 0.0)
             if now - last_closed >= 3.0:

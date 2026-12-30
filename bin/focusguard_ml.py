@@ -541,8 +541,9 @@ class PersonalClassifier:
             return None, round(even, 4)
         best = max(names, key=lambda a: scores[a])
         # Its share among all of them, so more choices make it harder to be sure.
+        # Never 1, which means the user said so.
         total = sum(math.exp(scores[a] - scores[best]) for a in names)
-        return best, round(1.0 / total, 4)
+        return best, min(0.9999, round(1.0 / total, 4))
 
     def predict(
         self,

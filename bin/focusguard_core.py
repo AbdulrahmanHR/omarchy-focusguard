@@ -198,6 +198,12 @@ def rename_legacy_categories(config: Dict[str, Any]) -> bool:
     return changed
 
 
+def activity_in_name(category: Any, choices: Iterable[str]) -> Optional[str]:
+    """The first activity, among choices, that a category's own name speaks of."""
+    allowed, name = set(choices), str(category or "").split(">")[-1]
+    return next((a for a, words in _CATEGORY_ACTIVITY if a in allowed and words.search(name)), None)
+
+
 def update_legacy_activities(config: Dict[str, Any]) -> bool:
     """Bring a config from when there were four activities up to date, in place.
 
@@ -209,16 +215,18 @@ def update_legacy_activities(config: Dict[str, Any]) -> bool:
     except (TypeError, ValueError):
         pass
     categories, limits = config.get("categories"), config.get("limits")
+    successors = {"working": FORMER_WORKING, **LEGACY_ACTIVITIES}
     for entry in categories if isinstance(categories, list) else []:
-        # Without the field, the category's name and the window decide.
-        if isinstance(entry, dict) and str(entry.get("activity") or "").strip().lower() in ("working", *LEGACY_ACTIVITIES):
-            del entry["activity"]
+        old = str(entry.get("activity") or "").strip().lower() if isinstance(entry, dict) else ""
+        if old in successors:
+            # The category's name may say which one; else the group's "anything else".
+            entry["activity"] = activity_in_name(entry.get("name"), successors[old]) or successors[old][-1]
     for rule in limits if isinstance(limits, list) else []:
         if not isinstance(rule, dict) or rule.get("matchType") != "group" or not isinstance(rule.get("pattern"), str):
             continue
-        for old, new in {"working": FORMER_WORKING, **LEGACY_ACTIVITIES}.items():
+        for old, new in successors.items():
             rule["pattern"] = re.sub(
-                rf"(?<!\w){old}(?!\w)", lambda _m, names=new: f"(?:{'|'.join(names)})", rule["pattern"], flags=re.IGNORECASE
+                rf"(?:(?<!\w)|(?<=\\b)|(?<=\\A)){old}(?!\w)", lambda _m, names=new: f"(?:{'|'.join(names)})", rule["pattern"], flags=re.IGNORECASE
             )
     config["schemaVersion"] = CONFIG_SCHEMA
     return True
@@ -439,6 +447,8 @@ def rule_matches(
     pattern = rule.get("pattern") or ""
     if not pattern:
         return False
+    if activity in LEGACY_ACTIVITIES:
+        activity = LEGACY_ACTIVITIES[activity][0]
     match_type = rule.get("matchType", "category")
     if match_type == "group":
         if normalize_group(group) is None:
@@ -499,8 +509,8 @@ _CATEGORY_ACTIVITY = (
     ("coding", re.compile(r"(?i)\bcod(e|ing)|program|develop|software")),
     ("writing", re.compile(r"(?i)writ|document|thesis")),
     ("working", re.compile(r"(?i)work|office|project|admin|meeting|design")),
-    ("playing", re.compile(r"(?i)gam|play")),
-    ("watching", re.compile(r"(?i)video|music|sport|series|film|movie|stream")),
+    ("playing", re.compile(r"(?i)\bgam(e|es|ing)\b|\bplay(ing)?\b")),
+    ("watching", re.compile(r"(?i)video|music|media|player|playlist|sport|series|film|movie|stream")),
     ("browsing", re.compile(r"(?i)social|news|forum|shop|brows")),
     ("messaging", re.compile(r"(?i)communicat|messag|chat|mail")),
     ("worship", re.compile(r"(?i)worship|pray|relig|quran|bible|faith")),
@@ -541,9 +551,7 @@ class Classifier:
         for cat in sorted_cats:
             name = str(cat.get("name") or "Uncategorized")
             group = normalize_group(cat.get("group")) or "neutral"
-            guess = next(
-                (a for a, words in _CATEGORY_ACTIVITY if ACTIVITIES[a] == group and words.search(name.split(">")[-1])), None
-            )
+            guess = activity_in_name(name, (a for a, parent in ACTIVITIES.items() if parent == group))
             named = normalize_activity(cat.get("activity"))
             self._category_activity[name] = (named or guess, named is not None)
             app_re = _compile_regex(cat.get("appRegex"))
@@ -570,7 +578,8 @@ class Classifier:
         """
         out = self._decide_group(app, title, override_group, ml_model, ml_config)
         group = out["group"]
-        out["activity"], out["activityUnsure"] = None, False
+        # activityGuessed: only the model says so, which is too little to close a window.
+        out["activity"], out["activityUnsure"], out["activityGuessed"] = None, False, False
         if group not in VALID_GROUPS or out["source"] in ("privacy", "default"):
             return out
         chosen = normalize_activity(override_group)
@@ -599,6 +608,7 @@ class Classifier:
         strength = 6.0 if firm else (CATEGORY_ACTIVITY_STRENGTH if named else CATEGORY_NAME_STRENGTH)
         out["activity"], sure = ml_model.activity(app or "", title or "", group, hint, strength)
         out["activityUnsure"] = out["activity"] is not None and sure < ACTIVITY_SURE
+        out["activityGuessed"] = out["activity"] is not None and sure < 1.0 and not firm
         return out
 
     def _decide_group(
@@ -666,8 +676,19 @@ class Classifier:
             else:
                 title_rule = title_rule or rule
 
+        def games_category() -> Optional[str]:
+            """The user's own category for games, when the system says this app is one."""
+            if ml_model is not None and ml_model.known_game(app_s):
+                for name, (activity, _named) in self._category_activity.items():
+                    if activity == "playing":
+                        return name
+            return None
+
         if norm_override is not None:
-            return result(first_rule[0] if first_rule else "Uncategorized", norm_override, "override")
+            name = first_rule[0] if first_rule else "Uncategorized"
+            if first_rule is None and normalize_activity(override_group) == "playing":
+                name = games_category() or name
+            return result(name, norm_override, "override")
 
         if not use_model:
             rule = first_firm or ambiguous_rule
@@ -687,16 +708,11 @@ class Classifier:
                     return rule[0]
             return ai_category_for_group(chosen)
 
-        def games_category() -> Optional[str]:
-            """The user's own category for games, when the system says this app is one."""
-            if ml_model.known_game(app_s):
-                for name, (activity, _named) in self._category_activity.items():
-                    if activity == "playing":
-                        return name
-            return None
-
         if verdict["taught"]:
-            return result(name_for(group), group, "taught", **seen)
+            name = name_for(group)
+            if name.endswith(AI_CATEGORY_SUFFIX) and ml_model.activity(app_s, title_s, group)[0] == "playing":
+                name = games_category() or name
+            return result(name, group, "taught", **seen)
         # An app with one clear purpose (an editor, a game) is that, whatever its title.
         if app_rule is not None:
             return result(app_rule[0], app_rule[1], "rule")
@@ -801,8 +817,12 @@ class LimitEvaluator:
         warnings_minutes: Optional[Iterable[Union[int, float]]] = None,
         play_bank_enabled: bool = True,
         activity: Optional[str] = None,
+        may_close: Callable[[Dict[str, Any]], bool] = lambda _rule: True,
     ) -> Dict[str, Any]:
-        """Evaluate rules and return structured decision dict."""
+        """Evaluate rules and return structured decision dict.
+
+        A rule that may not close only reminds, and does not hide one that may.
+        """
         now_ts = now_dt.timestamp()
         snoozed_map = snoozed_until_map or {}
         warn_thresholds_sec = sorted(
@@ -857,7 +877,7 @@ class LimitEvaluator:
                         "reason": f"{rule_name} snoozed",
                     }
                 else:
-                    should_close = (enforcement_mode == "enforce") and (action == "close")
+                    should_close = (enforcement_mode == "enforce") and (action == "close") and may_close(rule)
                     cand = {
                         "status": "blocked",
                         "should_close": should_close,
@@ -898,6 +918,7 @@ class LimitEvaluator:
                             (enforcement_mode == "enforce")
                             and (mode == "timer")
                             and (action == "close")
+                            and may_close(rule)
                         )
                         cand = {
                             "status": "exceeded",
@@ -1656,6 +1677,7 @@ class ActivityStore:
         ml_config: Optional[Dict[str, Any]],
         since_ts: float,
         window: Optional[Tuple[str, str]] = None,
+        until_ts: float = float("inf"),
     ) -> int:
         """Decide again about past windows with what the model knows now.
 
@@ -1665,10 +1687,11 @@ class ActivityStore:
         rows = self._conn.execute(
             """
             SELECT DISTINCT app, title, category, group_name, activity FROM spans
-            WHERE is_afk = 0 AND override_group IS NULL AND end_ts > ? AND title != ? AND category NOT LIKE '% Session'
+            WHERE is_afk = 0 AND override_group IS NULL AND end_ts > ? AND end_ts <= ? AND title != ?
+              AND category NOT LIKE '% Session'
             """
             + (" AND app = ? AND title = ?" if window else ""),
-            (float(since_ts), PRIVATE_WINDOW_TITLE, *(window or ())),
+            (float(since_ts), float(until_ts), PRIVATE_WINDOW_TITLE, *(window or ())),
         ).fetchall()
         changed = 0
         for row in rows:
@@ -1679,11 +1702,12 @@ class ActivityStore:
                 """
                 UPDATE spans SET category = ?, group_name = ?, activity = ?
                 WHERE app = ? AND title = ? AND category = ? AND group_name = ? AND activity IS ?
-                  AND is_afk = 0 AND override_group IS NULL AND end_ts > ?
+                  AND is_afk = 0 AND override_group IS NULL AND end_ts > ? AND end_ts <= ?
                 """,
                 (
                     d["category"], d["group"], d["activity"],
                     row["app"], row["title"], row["category"], row["group_name"], row["activity"], float(since_ts),
+                    float(until_ts),
                 ),
             ).rowcount
         self._conn.commit()

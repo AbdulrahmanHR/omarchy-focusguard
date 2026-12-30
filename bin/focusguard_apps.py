@@ -24,16 +24,17 @@ _CATEGORY_ACTIVITY = (
     ("GUIDesigner", "coding"), ("WebDevelopment", "coding"),
     ("WordProcessor", "writing"), ("Presentation", "writing"), ("Spreadsheet", "writing"), ("Publishing", "writing"),
     ("VideoConference", "working"), ("ProjectManagement", "working"), ("Calendar", "working"),
-    ("AudioVideoEditing", "working"), ("VectorGraphics", "working"), ("RasterGraphics", "working"),
-    ("3DGraphics", "working"), ("Photography", "working"),
+    ("AudioVideoEditing", "working"), ("VectorGraphics", "working"), ("RasterGraphics", "working"), ("3DGraphics", "working"),
     ("Languages", "studying"), ("Education", "studying"), ("Science", "studying"), ("Math", "studying"),
     ("Finance", "errands"), ("Maps", "errands"),
     ("News", "browsing"), ("Feed", "browsing"),
-    ("Player", "watching"), ("Video", "watching"), ("TV", "watching"), ("Music", "watching"),
+    ("Player", "watching"), ("TV", "watching"),
     ("Development", "coding"), ("Office", "writing"),
 )
 # Class names only games have: Steam's, and what Unity, Godot, Unreal, and Source give their builds.
 _GAME_CLASS_RE = re.compile(r"(?i)^steam_(app|proton)|\.x86(_64|_32)?$|-(linux|win64|wingdk)-shipping(\.exe)?$|_linux(32|64)?$|^gamescope$")
+# A viewer opens such files without making any, whatever it lists.
+_NOT_IN_A_VIEWER = frozenset({"Office", "Publishing", "VectorGraphics", "RasterGraphics", "3DGraphics"})
 _GAME_ENV = (
     b"SteamAppId=", b"SteamGameId=", b"STEAM_COMPAT_APP_ID=", b"HEROIC_APP_NAME=", b"LUTRIS_GAME_UUID=",
 )
@@ -44,6 +45,8 @@ _NOT_A_GAME_RE = re.compile(r"(?i)^steam$|steamwebhelper|browser|firefox|chrom|b
 def activity_of_categories(categories: Iterable[str]) -> Optional[str]:
     """The activity a .desktop file's categories point to, or None."""
     have = {c.strip() for c in categories}
+    if "Viewer" in have:
+        have -= _NOT_IN_A_VIEWER
     if "WebBrowser" in have:
         return None
     return next((activity for name, activity in _CATEGORY_ACTIVITY if name in have), None)
