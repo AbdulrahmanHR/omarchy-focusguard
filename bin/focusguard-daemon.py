@@ -1719,6 +1719,9 @@ class FocusGuardDaemon:
                 self.config.get("studyKeywords", []),
             )
             if self._switched_on() != self._running:
+                if self._running:  # Off: the session and the limits count up to now, as with "power".
+                    self._coach_tick(now)
+                    self._watch_limits_now(now)
                 self._apply_switch(now)
             if self._running:
                 self._redact_current()

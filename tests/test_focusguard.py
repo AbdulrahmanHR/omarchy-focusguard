@@ -1096,6 +1096,48 @@ class TestDaemonLearning(unittest.TestCase):
             self.assertLess(self.daemon.coach.since_focus, 1)
             self.daemon._disconnect_hyprland()
 
+    def test_the_switch_saved_to_the_file_does_what_the_popups_does(self) -> None:
+        # The popup sends "power"; the Dashboard saves "enabled" and the service then sends "reload".
+        def switched(way: str) -> tuple:
+            self.daemon.selector.close()
+            self.daemon.store.close()
+            folder = Path(self.tmp.name) / way
+            self.daemon = self.mod.FocusGuardDaemon(config_path=folder / "config.json", db_path=folder / "a.db")
+            limit = {"id": "g", "name": "Games", "matchType": "app", "pattern": "zxqv", "dailyMinutes": 70}
+            with self.limits_at(limit) as (at, _note), mock.patch.object(
+                self.mod, "_query_active_window", return_value=("zxqv", "Zxqv", "aa", None)
+            ), mock.patch.object(self.mod, "_send_reminder"), mock.patch.object(self.daemon, "_connect_hyprland"):
+                noon = self.mod.time.time()
+                rows = lambda sql: [tuple(row) for row in self.daemon.store.conn.execute(sql)]  # noqa: E731
+
+                def switch(second: int, on: bool) -> tuple:
+                    if way == "power":
+                        at(second, {"cmd": "power", "on": on})
+                    else:
+                        focusguard_core.save_config({**self.daemon.config, "enabled": on}, self.daemon.config_path)
+                        at(second, {"cmd": "reload"})
+                    state = self.sent[-1]
+                    return (
+                        state["enabled"], state["active"]["app"], state["coach"]["phase"], state["today"],
+                        rows("SELECT start_ts, end_ts, app FROM spans"),
+                        rows("SELECT end_ts, focus_sec FROM coach_sessions"),
+                        {key: value[:2] for key, value in self.daemon.limit_left.items()},
+                        dict(self.daemon.close_from),
+                    )
+
+                focusguard_core.save_config(self.daemon.config, self.daemon.config_path)  # "power" reads it again.
+                self.show("zxqv", "Zxqv")
+                at(0, {"cmd": "session", "action": "start"})
+                at(0)
+                off, on = switch(400, False), switch(500, True)
+                self.assertEqual(off[:3], (False, "", "idle"))
+                self.assertEqual(off[5], [(noon + 400, 400.0)], "the session ends with its time counted")
+                self.assertEqual(off[6]["g"], (noon + 400, 201.0), "the limit counts up to the switch")
+                self.assertEqual(off[4][-1], (noon, noon + 400, "zxqv"))
+                return off, on
+
+        self.assertEqual(switched("reload"), switched("power"))
+
     def test_card_shown_again_is_heard_once(self) -> None:
         def due(**extra: object) -> None:
             reminder = {"kind": "break", "minutes": 5, "session": 1, **extra}
