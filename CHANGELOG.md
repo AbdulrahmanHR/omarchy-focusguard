@@ -5,6 +5,23 @@ All notable changes to FocusGuard (`abdo.focusguard`) will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-30
+
+### Added
+- **Watching or away:** with no input, FocusGuard now tells watching a video or being in a call from being gone. It sees gamepads and the lock screen, and no longer counts the minutes before it noticed you had left. No camera, no microphone. Settings are in **Dashboard > Settings > Tracking**.
+- **Ten activities instead of four:** Coding, Writing, Studying, Working (Focus); Gaming, Watching, Browsing (Chill); Messaging, Worship, Errands (not counted). Old history, labels, and rules carry over.
+- **Two sound profiles:** *Military*, with drill orders, snare rolls, and field radio callouts, and *Nature documentary*, where a calm narrator observes the student.
+- Label a whole app, or a page, right where you see it in the Dashboard, with Undo.
+
+### Changed
+- **New Dashboard:** Today, Trends, Teach, and Settings, in plain words. Settings save by themselves, and limits can be edited.
+- **Tidier popup:** activities in rows by group, with arrow keys in both directions.
+- Games and apps are recognised better, from their launcher and their `.desktop` file.
+
+### Fixed
+- Today's limits are not used up by deciding older windows again after an update.
+- A window opened just before you leave is no longer forgotten.
+
 ## [1.6.6] - 2026-12-30
 
 ### Changed

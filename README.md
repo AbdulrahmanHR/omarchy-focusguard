@@ -4,14 +4,15 @@ Lightweight, event-driven activity tracker, Chill Bank, and per-app reminder/tim
 
 ## Features
 
-- **Zero-polling window tracking & pass-over filtering:** Subscribes directly to Hyprland's IPC event socket (`socket2.sock`) and Wayland `IdleMonitor` for AFK detection—no background polling loops in the daemon or QML panel. Configurable `minDwellSeconds` (default `3s`) ignores brief Alt-Tab or hover pass-overs so fleeting windows aren't logged or counted toward limits.
-- **Focus vs Chill Balance & Chill Bank:** Automatically classifies apps and window titles into categories (`work` / Focus, `play`, `neutral`), tracks daily totals, and optionally lets Focus time earn Chill Bank minutes.
+- **Zero-polling window tracking & pass-over filtering:** Subscribes directly to Hyprland's IPC event socket (`socket2.sock`) and Wayland `IdleMonitor`—no background polling loops in the daemon or QML panel. Configurable `minDwellSeconds` (default `3s`) ignores brief Alt-Tab or hover pass-overs so fleeting windows aren't logged or counted toward limits.
+- **Focus vs Chill Balance & Chill Bank:** Automatically sorts apps and window titles into Focus, Chill, or not counted, tracks daily totals, and optionally lets Focus time earn Chill Bank minutes.
+- **Ten activities in three groups:** Coding, Writing, Studying, Working (Focus); Gaming, Watching, Browsing (Chill); Messaging, Worship, Errands (tracked, not counted).
 - **Flexible Per-App Rules (`remind` / `timer` / `block`):**
   - **Remind:** Gentle desktop notifications at configurable intervals.
   - **Timer:** Daily allowance with countdown warnings and optional enforcement when exhausted.
   - **Block:** Immediate hard block during focus sessions or scheduled windows.
-- **Bar popup:** Shows chill time left, today's focus and chill time, and the window in front, with **Working / Studying / Playing / Chilling** buttons (the detected one is lit; press one to correct it, in a browser for that page), a **Focus session** with a break timer, an **Enforce limits** switch, a button to the Dashboard, and a main switch that turns everything off. Works with the mouse or the keyboard. Right-click the bar icon to show or hide the minutes (`showMinutes` in the widget settings).
-- **Standalone Web Dashboard:** Click **Dashboard** in the bar popup (or run `focusguard dashboard` / `omarchy-shell focusguard dashboard`) to launch the offline, Omarchy-themed analytics web app with a 24-hour ActivityWatch-style timeline, 7d/30d trend charts, focus heatmap, distraction triggers, visual rule & category editors, Personal ML controls, and 1-click exports. The local server automatically shuts down shortly after you close the window for zero idle resource usage.
+- **Bar popup:** Shows chill time left, today's focus and chill time, and the window in front, with ten activity buttons (the detected one is lit; press one to correct it, in a browser for that page), a **Focus session** with a break timer, an **Enforce limits** switch, a button to the Dashboard, and a main switch that turns everything off. Works with the mouse or the keyboard. Right-click the bar icon to show or hide the minutes (`showMinutes` in the widget settings).
+- **Dashboard:** Click its button in the popup (or run `focusguard dashboard`) for a local web app in your Omarchy theme: how today is going, trends, teaching, and every setting. The server shuts down shortly after you close the window.
 - **Personal AI model:** Decides what each window counts as, tells you why, and asks when it is not sure. It starts with basic words in English, Arabic, and Turkish, learns from every button you press, and runs only on your computer: plain Python, no downloads, under a millisecond per window. It never closes a window on its own guess.
 - **Private / Incognito Window Redaction:** Enabled by default (`privacy.redactPrivateWindows: true`). Detects private/incognito browser windows and logs them as `Private Window`—never saving page titles to history or training the Personal ML model on them.
 - **ActivityWatch-Compatible Export:** Export Today, 7-Day, 30-Day, or All-time activity to ActivityWatch JSON (`aw-json`) or CSV (`csv`).
@@ -40,7 +41,7 @@ FocusGuard is designed for laptop battery life:
 - **Event-driven daemon:** Sleeps on Hyprland's IPC socket and stdin commands, waking only when the active window changes, a timer/limit threshold is due, AFK state transitions, or once a minute to update the bar while focus or chill time is counting.
 - **Zero QML background timers:** `Panel.qml` runs no periodic timers, uses zero scrolling views, and receives live state updates pushed by `Service.qml`.
 - **On-demand dashboard with auto-shutdown:** The local web dashboard server only starts when opened and monitors a 15-second heartbeat from the open tab, shutting down automatically when you close it so there is zero idle CPU or memory cost.
-- **Wayland-native AFK:** Uses `Quickshell.Wayland.IdleMonitor` with `respectInhibitors: true` so watching lectures or fullscreen media isn't misclassified as AFK.
+- **Knows watching from away:** When keyboard, mouse, and gamepad go quiet, FocusGuard checks whether a video is playing on screen or you are in a call. If so, the time still counts. If not, or if the screen is locked, you are away from your last input on. It never uses the camera or listens to the microphone, and it looks only while you are idle.
 
 ## Configuration
 
@@ -49,6 +50,10 @@ User configuration lives at `~/.config/focusguard/config.json` (auto-created fro
 ```json
 {
   "afkTimeoutSeconds": 180,
+  "presence": {
+    "detectWatching": true,
+    "maxWatchMinutes": 120
+  },
   "minDwellSeconds": 3,
   "enforcementMode": "enforce",
   "privacy": {
@@ -104,7 +109,8 @@ User configuration lives at `~/.config/focusguard/config.json` (auto-created fro
 }
 ```
 
-- **`privacy.redactPrivateWindows` (default `true`):** When enabled, private/incognito browser windows are logged as `Private Window` and their page titles are never stored in history or used to train the Personal ML classifier. Toggleable in the Dashboard under **Limits & Controls**.
+- **`privacy.redactPrivateWindows` (default `true`):** When enabled, private/incognito browser windows are logged as `Private Window` and their page titles are never stored in history or used to train the Personal ML classifier. Toggleable in **Dashboard > Settings > Tracking**.
+- **`presence`:** `detectWatching` counts a playing video or a call as being here. `maxWatchMinutes`: with no input for this long you count as away even if a video is playing; `0` means no maximum. `afkTimeoutSeconds` is how long without input before FocusGuard looks.
 
 ### Studying in Brave / YouTube
 
@@ -128,7 +134,7 @@ omarchy-shell focusguard status
 omarchy-shell focusguard mode remind
 omarchy-shell focusguard mode enforce
 
-# Override current window classification ("working", "studying", "playing", "chilling", "focus", "chill", "neutral", or "auto")
+# Override current window classification (an activity such as "studying" or "gaming", or "focus", "chill", "neutral", "auto")
 omarchy-shell focusguard override focus
 omarchy-shell focusguard override auto
 
@@ -156,11 +162,11 @@ focusguard clear --all       # Clear all activity history and reset AI model
 
 Pick a focus length and a break length in the popup and press **Start**. The countdown runs while you focus and pauses while you are on chill or away, so 50 minutes means 50 minutes of focus. Then FocusGuard tells you to get up, times the break, and calls you back.
 
-Outside a session it speaks up in two cases: 30 minutes at the PC without focus, and 60 minutes at the PC without a pause. Change the times or switch either off in **Dashboard > Limits & Controls**.
+Outside a session it speaks up in two cases: 30 minutes at the PC without focus, and 60 minutes at the PC without a pause. Change the times or switch either off in **Dashboard > Settings**. Watching a film counts as sitting; the reminder to get up waits until fullscreen ends.
 
 Each reminder has its own gentle sound. Volume, on/off, and a button to hear each one are in the same place, and Do Not Disturb keeps them quiet. Each sound output (speakers, headphones, Bluetooth) remembers its own volume: set it once while that output is in use.
 
-Two sound profiles are built in, *Gentle* and *Airplane*. For your own, put sound files named `break`, `resume`, `nudge`, `stand`, `drift`, `warn`, and `limit` (`.wav`, `.ogg`, or `.flac`) in `~/.config/focusguard/sounds/<name>/`; any that are missing use the gentle one.
+Four sound profiles are built in: *Gentle*, *Airplane*, *Military*, and *Nature documentary*. For your own, put sound files named `break`, `resume`, `nudge`, `stand`, `drift`, `warn`, and `limit` (`.wav`, `.ogg`, or `.flac`) in `~/.config/focusguard/sounds/<name>/`; any that are missing use the gentle one.
 
 Restarting the bar does not stop a session or reset a counter.
 
@@ -176,21 +182,24 @@ Every reminder is stored with what came of it. It counts as followed when you do
 4. App rules: an editor is focus and a game is chill, whatever the title.
 5. The model, which weighs the words of the title, your past labels, and any matching title rule. Below the confidence threshold it falls back to the rule, or leaves the time uncounted and asks you.
 
+A label for a whole app, given in the Dashboard, comes right after your labels for single pages. Apps are also recognised from the categories in their `.desktop` file, and games from their launcher.
+
 Try it from a terminal: `focusguard test-match brave-browser "Hash Tables Lecture 4 - YouTube"`.
 
 ## Standalone Dashboard Web App & Personal AI Model
 
 Click **Dashboard** in the FocusGuard bar popup (or run `omarchy-shell focusguard dashboard`) to open the full desktop analytics view:
 
-- **Overview & Charts:** Range switcher (`Today` / `7 Days` / `30 Days`), KPI cards (Focus, Chill, Focus %, Chill Bank, Longest Focus Streak), an interactive **24-Hour Swimlane Timeline** with hover tooltips, **Daily Trend Stacked Bar Chart**, **Category Donut Chart**, and searchable **Top Apps & Top Window Titles**.
-- **Insights & AI Model:** **24-Hour Focus Heatmap**, **Distraction Triggers**, and the **Personal AI Model** card (your labels, self-check, on/off, confidence threshold, top learned words, a box to try titles, reset, and the **Review & Teach** queue, most uncertain time first).
-- **Limits & Controls:** Visual editor for global enforcement mode, pass-over delay (`minDwellSeconds` — ignore windows/tabs hovered or passed over briefly), private/incognito window title redaction (`privacy.redactPrivateWindows`), Chill Bank settings, `studyKeywords` chips, and per-app/category limit rules (with schedules and modes).
-- **Categories:** Visual editor for priority-ordered regex categories (`appRegex`, `titleRegex`, group, ambiguous flag).
-- **Export & Data:** 1-click downloads for ActivityWatch JSON (`aw-json`) and CSV across Today, 7 Days, 30 Days, or All history, plus safe 2-click **Clear Data** controls (Clear Today's History, Clear All Activity History, Reset AI Model Only, or Clear History & AI Model).
+- **Today:** the day in one line, what the time went to, and every app and page. Press a label to correct it on the spot, with Undo.
+- **Trends:** 7 or 30 days: focus and chill per day, your best focus hours, what pulls you out of focus, sessions, and reminders.
+- **Teach:** one question at a time about windows FocusGuard is unsure of, words that always mean focus, and what it has learned.
+- **Settings:** sessions and reminders, sounds, limits, the chill bank, tracking and away detection, guessing (with the matching rules), and your data (export and delete). Changes save by themselves.
+
+A label for a whole app is stricter than a guess: if you label a game Gaming, the Gaming Limit may close it.
 
 ## ActivityWatch JSON & CSV Export
 
-Open the **Dashboard → Export & Data** tab, pick your range (`Today`, `7 Days`, `30 Days`, or `All`), and download:
+Open the **Dashboard > Settings > Your data**, pick a range and a file type, and download:
 
 - **ActivityWatch JSON (`aw-json`)** — writes an ActivityWatch-compatible bucket JSON file (`aw-watcher-window` event schema) so you can import your history into ActivityWatch or external analytics tools.
 - **CSV (`csv`)** — writes a flat spreadsheet-ready CSV of tracked window intervals.

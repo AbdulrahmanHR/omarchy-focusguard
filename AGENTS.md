@@ -6,49 +6,52 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
 
 - `manifest.json` — Omarchy plugin metadata (`service` + `bar-widget`, `keepLoaded: true`) and SemVer `version`.
 - `default-config.json` — Default user configuration copied to `~/.config/focusguard/config.json` on first run.
-- `Service.qml` — Always-loaded Quickshell service. Spawns `bin/focusguard-daemon.py`, bridges Wayland `IdleMonitor` (`respectInhibitors: true`) and `FileView` config hot-reload, and exposes `Commons.ShellIpc` target `focusguard` (`status`, `mode`, `override`, `study`, `dashboard`).
+- `Service.qml` — Always-loaded Quickshell service. Spawns `bin/focusguard-daemon.py`, bridges Wayland `IdleMonitor` (`respectInhibitors: false`: real input only) and `FileView` config hot-reload, and exposes `Commons.ShellIpc` target `focusguard` (`status`, `mode`, `override`, `study`, `dashboard`).
 - `Panel.qml` — Bar widget and popup, built from `qs.Ui` controls with one cursor shared by keyboard and mouse. Reads shared state from `Service.qml` via `Shared.js` and asks for fresh totals when opened. Rules, charts, and settings belong in the Dashboard.
 - `Shared.js` — `.pragma library` singleton holding the active `Service.qml` instance and pure formatting/markup-neutralization helpers.
 - `i18n/en.json` — Translation catalog consumed by `Commons.Translations` in `Panel.qml`.
 - `bin/focusguard_core.py` — Pure stdlib core: config loading/saving, private-window ingress redaction (`redact_title_if_private`), priority regex `Classifier`, `PlayBank`, `LimitEvaluator`, and SQLite WAL `ActivityStore` (`~/.local/share/focusguard/activity.db`) with AW JSON/CSV export.
-- `bin/focusguard_ml.py` — `PersonalClassifier`: every title word votes with the log of how lopsided its history is; `judge()` returns group, confidence, and the words behind it; `activity()` then picks one of the two activities in that group. Labels live in the `ml_examples` table. A browser class is never evidence.
+- `bin/focusguard_ml.py` — `PersonalClassifier`: every title word votes with the log of how lopsided its history is; `judge()` returns group, confidence, and the words behind it; `activity()` then picks one of the activities in that group. Labels live in the `ml_examples` table. A browser class is never evidence.
+- `bin/focusguard_apps.py` — What the system says an app is for, from `.desktop` categories and launcher marks on game processes. Results are kept in the `app_hints` table.
+- `bin/focusguard_presence.py` — `watching()` and `Presence` decide active, watching, or away from plain data; `gather()` and `Gamepads` read the desktop, only while idle.
 - `bin/focusguard_coach.py` — `Coach`: focus sessions, breaks, and reminders. Told what is going on through `observe()`, says when to wake through `next_wakeup()`, stores outcomes in `coach_sessions` / `coach_prompts` and every running timer in `coach_state`, so a restart loses nothing.
-- `bin/focusguard_sound.py`, `sounds/`, `tools/` — Reminder sounds: the player (asks `pactl` for the current output only when a sound is due, to use its volume from `coach.soundVolumes`), one folder per profile, and the scripts that make them (`make_sounds.py` for *Gentle*; `make_airplane_sounds.py` for *Airplane*, which needs Kokoro and ffmpeg). Change the scripts, not the files.
+- `bin/focusguard_sound.py`, `sounds/`, `tools/` — Reminder sounds: the player (asks `pactl` for the current output only when a sound is due, to use its volume from `coach.soundVolumes`), one folder per profile, and the scripts that make them (`make_sounds.py` for *Gentle*; `make_airplane_sounds.py` for *Airplane*, which needs Kokoro and ffmpeg; `make_military_sounds.py` and `make_documentary_sounds.py` use its helpers). Change the scripts, not the files.
 - `bin/focusguard_seed.py` — built-in starter words. Only general vocabulary that fits one group; measure changes on titles you did not write the words for.
 - `bin/focusguard-daemon.py` — Long-lived headless tracker listening on Hyprland `socket2.sock` + `stdin` via `selectors.DefaultSelector()`, enforcing `minDwellSeconds` pass-over debounce, limits, notifications, and `hyprctl dispatch closewindow`.
 - `bin/focusguard-dashboard.py` — On-demand local HTTP server (`127.0.0.1:47621`) and `omarchy-launch-webapp` launcher with 45s idle auto-shutdown and Omarchy `colors.toml` theme parsing.
 - `bin/focusguard` — User CLI (`stats`, `export`, `rules list`, `test-match`, `config-path`, `dashboard`, `ml stats|teach`, `clear`).
+- Activities: `ACTIVITIES` and `ACTIVITY_LABELS` in `focusguard_core.py` are the only list; the Dashboard gets it from the server. A whole-app label is a category whose id starts with `app-label:`.
 - `web/` (`index.html`, `styles.css`, `app.js`) — Zero-dependency offline Dashboard UI using DOM/SVG builders.
-- `tests/test_focusguard.py` — Unit and integration test suite (`unittest`).
+- `tests/` — Unit and integration tests (`unittest`).
 
 ## Protocols & APIs
 
 ### Daemon ↔ `Service.qml` (stdin/stdout JSON lines)
 - **Commands (`Service.qml` → daemon `stdin`):**
-  - `ping`, `afk` (`afk: bool`), `snapshot` (`range: "today"|"week"`)
+  - `ping`, `input` (`idle: bool`, `lastInput`: epoch seconds), `afk` (`afk: bool`, for older callers), `snapshot` (`range: "today"|"week"`)
   - `set_enforcement` (`mode: "enforce"|"remind"`)
-  - `override` / `set_override` (`group: "work"|"play"|"neutral"|"auto"` — `"focus"` / `"productivity"` mean `"work"`, `"chill"` / `"leisure"` mean `"play"`, and an activity (`working`, `studying`, `playing`, `chilling`) means its group and is stored in `activity`; the UI says Focus and Chill, the code keeps `work` / `play`)
+  - `override` / `set_override` (`group: "work"|"play"|"neutral"|"auto"` — `"focus"` / `"productivity"` mean `"work"`, `"chill"` / `"leisure"` mean `"play"`, and an activity (a name in `ACTIVITIES`, or an alias such as `gaming`) means its group and is stored in `activity`; the UI says Focus and Chill, the code keeps `work` / `play`)
   - `app_override` (`app`, `group`, `minutes`)
   - `power` (`on: bool`, saved as `enabled`; off stops tracking, limits, reminders, and the Hyprland connection)
   - `session` (`action: "start"|"stop"|"skip"|"extend"|"dismiss"|"seen"`, with `:<session id>` to act only on that session, optional `focus` / `break` minutes, which are saved)
   - `snooze` (`ruleId`, `minutes`), `toggle_rule` (`ruleId`, optional `enabled`), `set_rule_mode` (`ruleId`, `mode`), `add_rule` (`rule` or `app`/`mode`/`dailyMinutes`), `delete_rule` (`ruleId`)
   - `export` (`format: "aw-json"|"csv"`, `range`, optional `out`), `reload`
 - **Events (daemon `stdout` → `Service.qml`):**
-  - `status` (`active`, `today`, `enforcementMode`, `afk`, `alert`, `afkTimeoutSeconds`, `configPath`)
+  - `status` (`active`, `today`, `enforcementMode`, `afk`, `presence` (`active`, `watching`, `away`), `presenceReason`, `alert`, `afkTimeoutSeconds`, `configPath`)
   - `snapshot` (`range`, `summary`, `categories`, `topApps`, `topTitles`, `hourly`, `limits`, `configPath`)
   - `exported` (`format`, `path`)
   - `error` (`message`)
 
 ### Dashboard REST API (`bin/focusguard-dashboard.py`, `127.0.0.1` only)
-- **GET:** `/api/health`, `/api/theme`, `/api/overview`, `/api/insights`, `/api/coach`, `/api/sounds`, `/api/config`, `/api/export` (plus strict static allowlist `/`, `/styles.css`, `/app.js`).
-- **POST** (Host-validated, 1 MiB body cap): `/api/heartbeat`, `/api/ml/teach`, `/api/ml/test`, `/api/ml/settings`, `/api/ml/reset`, `/api/data/clear`, `/api/sound`, `/api/config`. Requests with a foreign `Origin` are refused. `/api/config` takes `{"changes": {...}}` for settings and `{"edit": {...}}` for one rule, keyword, or category; anything that saves the config does so from a fresh copy inside `config_lock()`.
+- **GET:** `/api/health`, `/api/theme`, `/api/activities`, `/api/apps`, `/api/overview`, `/api/insights`, `/api/coach`, `/api/sounds`, `/api/config`, `/api/export` (plus strict static allowlist `/`, `/styles.css`, `/app.js`).
+- **POST** (Host-validated, 1 MiB body cap): `/api/heartbeat`, `/api/ml/teach`, `/api/ml/test`, `/api/ml/settings`, `/api/ml/reset`, `/api/data/clear`, `/api/sound`, `/api/config`. Requests with a foreign `Origin` are refused. `/api/config` takes `{"changes": {...}}` for settings and `{"edit": {...}}` for one rule, keyword, or category; anything that saves the config does so from a fresh copy inside `config_lock()`. `/api/ml/teach` also takes `scope: "app"` and `label: "auto"` (undo).
 
 ## Hard Invariants
 
 1. **Python 3 stdlib only:** Never add `pip` / third-party runtime dependencies in `bin/`.
 2. **Offline, zero-CDN `web/`:** No external fonts, scripts, stylesheets, or network calls. Never use `innerHTML` or `window.confirm` in `web/app.js`—construct DOM/SVG nodes via `createElement` / `createElementNS` and use inline 2-click confirmations.
 3. **Zero idle CPU / no polling:**
-   - `focusguard-daemon.py` must sleep in `selectors.DefaultSelector.select(timeout)` using dynamic next-wakeup deadlines (pending `minDwellSeconds` commit, limit warning/block, app override expiry, reconnect, or the 60s totals refresh while `work` / `play` time is counting or a session is on, the next coach deadline, and a store of what was counted every 60s, or 300s while away), never fixed tick polling.
+   - `focusguard-daemon.py` must sleep in `selectors.DefaultSelector.select(timeout)` using dynamic next-wakeup deadlines (pending `minDwellSeconds` commit, limit warning/block, app override expiry, reconnect, or the 60s totals refresh while `work` / `play` time is counting or a session is on, the next coach deadline, the next presence look (only while idle or locked), and a store of what was counted every 60s, or 300s while away), never fixed tick polling.
    - `Panel.qml` must not introduce background `Timer` loops.
    - `focusguard-dashboard.py` runs only on demand and exits automatically after 45s without a `/api/heartbeat`.
 4. **QML safety & Omarchy conventions (`Panel.qml`):**
@@ -56,8 +59,9 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
    - Use `Style.duration(...)` for animations so `Animations: Off` is respected.
    - Put all user-facing strings in `i18n/en.json` via `Commons.Translations`.
 5. **Privacy at ingress:** Keep `redact_title_if_private()` enforced before window spans are stored, emitted, or passed to `PersonalClassifier.train_example()` when `privacy.redactPrivateWindows` is enabled.
-6. **The model decides, but never closes a window alone:** `Classifier.decide()` is the only place that ranks label, keyword, app rule, model, and title rule. A category ending in ` > AI Learned` with source `ml` is limited to reminders.
-7. **Subprocess safety:** Pass argv lists (`shell=False` default) to `subprocess`—never shell interpolation.
+6. **The model decides, but never closes a window alone:** `Classifier.decide()` is the only place that ranks label, keyword, app rule, model, and title rule. A category ending in ` > AI Learned` with source `ml` is limited to reminders. So is a limit on an activity the model guessed, or on a game only the system recognised.
+7. **An update never spends today's limits:** time from before an update that changed how windows are decided stays as it was counted. Use `ActivityStore.rescore_from()`, not midnight, when deciding today's windows again.
+8. **Subprocess safety:** Pass argv lists (`shell=False` default) to `subprocess`—never shell interpolation.
 
 ## Versioning & Release Workflow
 
