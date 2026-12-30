@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import random
 import sys
 import unittest
@@ -95,6 +96,20 @@ class TestTheRightWindow(LimitCase):
                     desk.wait(300)
                     self.assertEqual((desk.daemon.active_app, desk.daemon.active_address), ("steam", desk.front["address"]))
                     self.assertNear(36000 - desk.left(), 420)
+
+    def test_the_two_lines_about_a_window_read_apart(self) -> None:
+        """Between them nobody knows which window it is, so nothing is closed, and nothing said."""
+        with Desk({**GAMES, "mode": "block", "schedule": {"start": "18:01", "end": "23:00"}}, minDwellSeconds=0) as desk:
+            desk.use("steam", seconds=30).use("editor", seconds=60)
+            desk.daemon.hypr_sock = mock.Mock()
+            game = desk.windows[0]
+            desk.windows.reverse()
+            for line in ("activewindow>>steam,Steam", f"activewindowv2>>{game['address']}"):
+                desk.daemon._handle_hypr_line(line, desk.now)
+                desk.tick()
+                self.assertEqual(desk.closed(), [])
+            self.assertEqual([e.text for e in desk.said()], ["Games is blocked now. This window closes in 5 min, so save your work."])
+            desk.daemon.hypr_sock = None
 
     def test_a_process_is_not_a_window(self) -> None:
         with Desk(GAMES) as desk:
@@ -257,6 +272,20 @@ class TestSeveralLimits(LimitCase):
                 self.assertNear(desk.closed()[0], 600)
                 self.told_before(desk, desk.closed()[0], 0)
 
+    def test_a_window_that_does_not_close_keeps_what_the_other_limit_owes_it(self) -> None:
+        """The first one asks it to close, in vain. That is no notice about the second."""
+        block = {**GAMES, "id": "b", "name": "Block", "mode": "block", "enabled": False}
+        with Desk(GAMES, block) as desk:
+            desk.use("steam", seconds=550).do("toggle_rule", ruleId="b").wait(30)
+            self.assertEqual(desk.said("Block"), [])  # the other one closes it first
+            desk.asks_first = True
+            desk.wait(23).do("toggle_rule", ruleId="g").wait(5)
+            asked = [e.limit for e in desk.events if e.kind == "asked"]
+            self.assertEqual(set(asked), {"Games"})
+            self.assertIn("closes in 5 min", desk.said("Block")[0].text)
+            desk.wait(280)
+            self.assertEqual([e.limit for e in desk.events if e.kind == "asked"], asked)
+
     def test_one_name_for_two_limits(self) -> None:
         """What one of them said is not said for the other."""
         with Desk(GAMES, {**GAMES, "id": "o", "pattern": "^other$", "dailyMinutes": 5}, warningsMinutes=[]) as desk:
@@ -266,6 +295,205 @@ class TestSeveralLimits(LimitCase):
             desk.use("other", seconds=700)
             self.assertNear(desk.closed(since=opened)[0], opened + 600)
             self.assertIn("closes in 5 min", desk.said(since=opened)[0].text)
+
+
+class TestTheClockIsSet(LimitCase):
+    BLOCK = {**GAMING, "mode": "block", "enabled": False}
+
+    def back(self, desk: Desk, seconds: float) -> None:
+        desk.now -= seconds
+        desk.began -= seconds
+        desk.tick()
+
+    def test_back_during_the_wait(self) -> None:
+        """What is left of five minutes does not become an hour."""
+        with Desk(self.BLOCK, start="21:00") as desk:
+            desk.use("steam", seconds=20).do("toggle_rule", ruleId="g").wait(100)
+            self.back(desk, 3600)
+            desk.wait(190)
+            self.assertEqual(desk.closed(), [])
+            desk.wait(20)
+            self.assertEqual(len(desk.closed()), 1)
+
+    def test_back_after_the_limit_was_heard_of(self) -> None:
+        """What was said a minute ago was still said a minute ago, and half an hour is half an hour."""
+        for wait, minutes in ((60, 1), (1900, 5)):
+            with self.subTest(wait=wait), Desk(self.BLOCK, start="21:00") as desk:
+                desk.use("steam", seconds=20).do("toggle_rule", ruleId="g").wait(400)
+                self.assertEqual(len(desk.closed()), 1)
+                desk.do("toggle_rule", ruleId="g").use("steam", seconds=20).use("code", seconds=5)
+                self.back(desk, 7200)
+                desk.wait(wait).do("toggle_rule", ruleId="g")
+                back = desk.at
+                desk.use("steam", seconds=minutes * 60)
+                self.assertEqual(desk.closed(since=back), [])
+                self.assertIn(f"closes in {minutes} min", desk.said(since=back)[0].text)
+                desk.wait(10)
+                self.assertEqual(len(desk.closed(since=back)), 1)
+
+
+class TestALimitThatChanges(LimitCase):
+    """What the user was told counts for the windows the limit covered then, and for half an hour if it was changed since."""
+
+    def used_up(self, desk: Desk) -> None:
+        desk.use("mpv", "Film", 700).use("steam", seconds=605).use("code", seconds=60)
+        self.assertEqual(len(desk.closed()), 1)
+
+    def test_it_covers_another_app_from_now_on(self) -> None:
+        """Also one that was put in its place by hand, and a window that is only opened later."""
+        for name, change in {
+            "another pattern": lambda cfg: cfg["limits"][0].update(pattern="^mpv$", name="Films"),
+            "both": lambda cfg: cfg["limits"][0].update(pattern="^(steam|mpv)$", name="Films"),
+            "another in its place": lambda cfg: cfg.update(limits=[{**cfg["limits"][0], "id": "f", "pattern": "^mpv$", "name": "Films"}]),
+        }.items():
+            for later in (0, 2400):
+                for window in ("mpv", "new"):
+                    with self.subTest(name, later=later, window=window), Desk(GAMES) as desk:
+                        self.used_up(desk)
+                        desk.edit(change).wait(later)
+                        opened = desk.at
+                        desk.use("mpv", "Another film", 290, name=window)
+                        self.assertEqual(desk.closed(since=opened), [])
+                        self.assertIn("closes in 5 min", desk.said("Films", opened)[0].text)
+                        desk.wait(20)
+                        self.assertEqual(len(desk.closed("Films", opened)), 1)
+
+    def test_what_it_covered_before_and_still_does_keeps_its_wait(self) -> None:
+        with Desk(GAMES, warningsMinutes=[]) as desk:
+            desk.use("steam", seconds=605)
+            for n in range(12):
+                desk.wait(20).edit(lambda cfg, n=n: cfg["limits"][0].update(pattern="^(steam|mpv)$" if n % 2 else "steam"))
+            desk.wait(80)
+            self.assertNear(desk.closed()[0], 900)
+            for n in range(4):
+                desk.edit(lambda cfg, n=n: cfg["limits"][0].update(pattern="^steam" if n % 2 else "steam"))
+                opened = desk.at
+                desk.use("steam", seconds=30)
+                self.assertNear(desk.closed(since=opened)[0], opened + 3)
+
+    OFF_AND_ON = {
+        "switched": (lambda desk: desk.do("toggle_rule", ruleId="g"),) * 2,
+        "reminding": (lambda desk: desk.do("set_enforcement", mode="remind"), lambda desk: desk.do("set_enforcement", mode="enforce")),
+        "taken out and put back": (lambda desk: desk.edit(lambda cfg: cfg.update(limits=[])), lambda desk: desk.edit(lambda cfg: cfg.update(limits=[
+            {**GAMES, "enabled": True, "matchType": "app", "mode": "timer", "schedule": None, "usePlayBank": False, "action": "close"}]))),
+        "more minutes and less": (lambda desk: desk.edit(lambda cfg: cfg["limits"][0].update(dailyMinutes=300)),
+                                  lambda desk: desk.edit(lambda cfg: cfg["limits"][0].update(dailyMinutes=10))),
+    }
+
+    def test_on_again_with_the_window_open(self) -> None:
+        for name, (off, on) in self.OFF_AND_ON.items():
+            for away, minutes in ((1200, 1), (1900, 5)):
+                if name == "more minutes and less":
+                    minutes = 5  # there was time left again, and it was used
+                with self.subTest(name, away=away), Desk(GAMES) as desk:
+                    desk.use("steam", seconds=590)
+                    off(desk).wait(away)
+                    on(desk)
+                    began = desk.at
+                    desk.wait(minutes * 60 - 5)
+                    self.assertEqual(desk.closed(), [])
+                    self.assertIn(f"closes in {minutes} min", desk.said(since=began)[0].text)
+                    desk.wait(10)
+                    self.assertEqual(len(desk.closed()), 1)
+
+    def test_on_again_and_again(self) -> None:
+        """A minute in every half hour, whatever is done every fifty seconds."""
+        for name, (off, on) in self.OFF_AND_ON.items():
+            with self.subTest(name), Desk(GAMES) as desk:
+                desk.use("steam", seconds=605)
+                over = 0.0
+                for _ in range(72):  # an hour
+                    off(desk).wait(1)
+                    on(desk)
+                    opened = desk.at
+                    desk.use("steam", seconds=49)
+                    closed = desk.closed(since=opened)
+                    over += (closed[0] if closed else desk.at) - opened
+                self.assertLess(over, 72 * 4 + 3 * 60)
+
+    def test_two_with_one_id(self) -> None:
+        """One added and taken out again does not make the other forget what it said."""
+        with Desk(GAMES) as desk:
+            desk.use("steam", seconds=605)
+            for n in range(6):
+                desk.edit(lambda cfg, n=n: cfg["limits"].pop() if n % 2 else cfg["limits"].append({**cfg["limits"][0], "pattern": "^other$"}))
+                opened = desk.at
+                desk.use("steam", seconds=30)
+                self.assertNear(desk.closed(since=opened)[0], opened + 3)
+
+    def test_the_bank_is_used_up_by_something_else(self) -> None:
+        """With the settings FocusGuard comes with: eleven minutes of a game, then a film, then the game again."""
+        for film in (360, 2400):
+            with self.subTest(film=film), Desk() as desk:
+                desk.use("steam", seconds=661)
+                self.assertEqual([e.text for e in desk.said()], ["Gaming Limit: 5m remaining"])
+                desk.use("mpv", "Film", film)
+                back = desk.at
+                desk.use("steam", seconds=295)
+                self.assertEqual(desk.closed(), [])
+                self.assertIn("closes in 5 min", desk.said("Gaming Limit", back)[0].text)
+                desk.wait(20)
+                self.assertEqual(len(desk.closed()), 1)
+
+    def test_a_glance_at_something_else_is_no_reason_to_wait(self) -> None:
+        with Desk({**GAMING, "dailyMinutes": 0, "usePlayBank": True}, playBank=BANK) as desk:
+            desk.use("steam", seconds=570).use("mpv", "Film", 20).use("steam", seconds=60)
+            self.assertNear(desk.closed()[0], 600)
+
+
+class TestTheSaveDialog(LimitCase):
+    """ "Save changes?" in a window of its own is the last chance to save."""
+
+    def test_it_gets_the_five_minutes(self) -> None:
+        for limit in (GAMES, {**GAMES, "mode": "block", "schedule": {"start": "18:05", "end": "23:00"}}):
+            with self.subTest(limit.get("mode")), Desk(limit, warningsMinutes=[]) as desk:
+                desk.use("steam", "Unsaved", 600 if limit is GAMES else 300)
+                desk.front["pid"] = 42
+                desk.asks_first = True
+                desk.wait(300)
+                asked = [e for e in desk.events if e.kind == "asked"]
+                self.assertEqual(len(asked), 1)
+                desk._open("steam", "Save changes?", "dialog")["pid"] = 42
+                desk.use("steam", name="dialog", seconds=290)
+                self.assertEqual([e for e in desk.events if e.kind == "asked"], asked)
+                self.assertIn("closes in 5 min", desk.said(since=asked[0].at + 1)[0].text)
+                desk.wait(20)
+                self.assertEqual(len([e for e in desk.events if e.kind == "asked"]) > 1, True)
+                # Once in half an hour, or it would be a way to stay.
+                desk.windows = [w for w in desk.windows if w["name"] != "dialog"]
+                desk.use("steam", seconds=5)
+                desk._open("steam", "Save changes?", "another")["pid"] = 42
+                before = len([e for e in desk.events if e.kind == "asked"])
+                desk.use("steam", name="another", seconds=10)
+                self.assertGreater(len([e for e in desk.events if e.kind == "asked"]), before)
+
+    def test_a_window_opened_after_the_other_has_closed_is_no_dialog(self) -> None:
+        with Desk(GAMES) as desk:
+            desk.use("code", seconds=5).use("steam", seconds=590)
+            desk.front["pid"] = 42
+            desk.wait(20)
+            self.assertEqual(len(desk.closed()), 1)
+            desk._open("steam", "Again")["pid"] = 42
+            opened = desk.at
+            desk.use("steam", seconds=5)
+            self.assertNear(desk.closed(since=opened)[0], opened + 3)
+
+    def test_another_process_or_a_window_that_was_there_is_no_dialog(self) -> None:
+        for pid, before in ((43, False), (42, True)):
+            with self.subTest(pid=pid, before=before), Desk(GAMES) as desk:
+                if before:
+                    desk.use("steam", "Lobby", 10, name="second")
+                    desk.front["pid"] = pid
+                desk.use("steam", seconds=580)
+                desk.front["pid"] = 42
+                desk.asks_first = True
+                desk.wait(20)
+                if not before:
+                    desk._open("steam", "Again", "second")["pid"] = pid
+                asked = len([e for e in desk.events if e.kind == "asked"])
+                self.assertGreater(asked, 0)
+                desk.use("steam", name="second", seconds=6)
+                self.assertGreater(len([e for e in desk.events if e.kind == "asked"]), asked)
 
 
 class TestAppSessions(LimitCase):
@@ -377,16 +605,25 @@ class TestWindowsBroughtIn(LimitCase):
                 if mode == "timer":
                     desk.use("steam", seconds=610)
                 desk.use("brave", self.PAGE, 20, name="a").use("code", seconds=5)
-                daemon = desk.daemon
-                daemon.ml_model.train_example("brave", self.PAGE, "play", source="user")
+                desk.teach("brave", self.PAGE, "play")
                 back = desk.at
                 desk.use("brave", name="a", seconds=5)
+                self.waits(desk, back)
+
+    def test_each_window_that_was_open_gets_all_of_it(self) -> None:
+        """Also when another one was labelled a few minutes before."""
+        with Desk({**self.LEISURE, "mode": "block"}) as desk:
+            desk.use("zxqv", self.OTHER, 20, name="a").use("zxqv", self.PAGE, 20, name="b")
+            for name in "ab":
+                desk.use("code", seconds=60).teach("zxqv", self.OTHER if name == "a" else self.PAGE, "play")
+                back = desk.at
+                desk.use("zxqv", name=name, seconds=5)
                 self.waits(desk, back)
 
     def test_also_when_the_window_showed_something_else_in_between(self) -> None:
         with Desk({**self.LEISURE, "mode": "block"}) as desk:
             desk.use("brave", self.PAGE, 20).use("brave", self.OTHER, 20).use("code", seconds=5)
-            desk.daemon.ml_model.train_example("brave", self.PAGE, "play", source="user")
+            desk.teach("brave", self.PAGE, "play")
             back = desk.at
             desk.use("brave", self.PAGE, 8)
             self.waits(desk, back)
@@ -577,6 +814,55 @@ class TestBlocksThatBegin(LimitCase):
                     self.assertEqual(desk.closed(), [])
                     self.assertIn("closes in 5 min", desk.said(since=back)[0].text)
 
+    def test_a_wait_of_yesterday_is_not_one_of_today(self) -> None:
+        with Desk({**self.BLOCK, "schedule": {"start": "18:10", "end": "19:00"}}) as desk:
+            desk.use("steam", seconds=605).use("code", seconds=86400 + 600)
+            back = desk.at
+            desk.use("steam", seconds=290)
+            self.assertEqual(desk.closed(), [])
+            self.assertIn("closes in 5 min", desk.said(since=back)[0].text)
+
+    def test_nor_if_another_window_was_told_about_first_today(self) -> None:
+        with Desk({**self.BLOCK, "schedule": {"start": "18:10", "end": "19:00"}}) as desk:
+            desk.use("steam", seconds=5).use("lutris", seconds=600).use("steam", seconds=30).use("code", seconds=86400)
+            self.assertEqual(desk.closed(), [])
+            for app in ("lutris", "steam"):
+                back = desk.at
+                desk.use(app, seconds=100)
+                self.assertIn("closes in 5 min", desk.said(since=back)[0].text)
+                desk.use("code", seconds=5)
+
+    def test_in_front_for_less_than_it_takes_to_count(self) -> None:
+        with Desk({**self.BLOCK, "schedule": self.AFTERWARDS}) as desk:
+            desk.use("steam", seconds=1).use("code", seconds=700).use("steam", seconds=60)
+            self.assertEqual(desk.closed(), [])
+
+    def test_opened_while_it_was_switched_off(self) -> None:
+        with Desk(self.BLOCK) as desk:
+            desk.use("code").do("power", on=False)
+            desk.use("steam").use("code").wait(60).do("power", on=True)
+            desk.wait(60).use("steam", seconds=60)
+            self.assertEqual(desk.closed(), [])
+
+    def test_after_the_daemon_was_down_for_hours(self) -> None:
+        with Desk({**self.BLOCK, "schedule": {"start": "19:00", "end": "23:00"}}) as desk:
+            desk.use("steam", seconds=60).use("code", seconds=30).restart(gap=7200)
+            desk.use("steam", seconds=60)
+            self.assertEqual(desk.closed(), [])
+
+    def test_not_announced_by_the_desktop(self) -> None:
+        """Connected, the daemon hears of every new window. One it knows nothing about may have been there before."""
+        with Desk(self.BLOCK) as desk:
+            desk.use("code")
+            desk.daemon.hypr_sock = mock.Mock()
+            desk.use("steam")
+            del desk.daemon.known_at[desk.front["address"]]
+            desk.wait(200)
+            self.assertEqual(desk.closed(), [])
+            desk.wait(110)
+            self.assertEqual(len(desk.closed()), 1)
+            desk.daemon.hypr_sock = None
+
     def test_a_window_from_before_the_daemon_gets_the_five_minutes_once(self) -> None:
         """Nobody knows whether it was open before the block began."""
         with Desk(self.NEW) as desk:
@@ -591,6 +877,20 @@ class TestBlocksThatBegin(LimitCase):
             self.assertEqual(desk.closed(), [])
             desk.wait(20)
             self.assertEqual(len(desk.closed()), 1)
+
+    def test_two_windows_each_get_what_they_were_told(self) -> None:
+        """One was open before the block, the other was opened just after the user heard of it, and nobody knows when."""
+        with Desk({**self.BLOCK, "enabled": False}) as desk:
+            desk.use("steam", seconds=30).do("toggle_rule", ruleId="g").wait(30)
+            desk.daemon.hypr_sock = mock.Mock()
+            desk.use("lutris")
+            del desk.daemon.known_at[desk.front["address"]]
+            desk.wait(5)
+            self.assertIn("closes in 1 min", desk.said()[-1].text)
+            told = desk.said()[-1].at
+            desk.wait(90)
+            self.assertNear(desk.closed()[0], told + 60)
+            desk.daemon.hypr_sock = None
 
     def test_no_title_buys_time_from_a_block_that_was_there(self) -> None:
         blocked = {**self.NEW, "matchType": "title", "pattern": "notes"}
@@ -698,13 +998,13 @@ class TestLimitsWithoutAnId(LimitCase):
                 desk.wait(60)
                 self.assertNear(desk.closed()[0], 320)
 
-    def test_a_wait_saved_under_the_old_name_is_kept(self) -> None:
+    def test_a_wait_that_an_older_version_saved_is_not_cut_short(self) -> None:
         with Desk(self.BLOCK) as desk:
             self.removal(desk)
-            daemon = desk.daemon
-            daemon.label_from["No games"] = daemon.label_from.pop("block:group:playing")  # as 1.8.1 saved it
+            extra = desk.daemon.coach.extra  # as 1.8.1 saved it, under the name of the limit
+            desk.daemon.coach.extra = {"labels": extra["labels"], "closeFrom": {}, "labelFrom": {"No games": desk.now + 300}, "notified": {}}
             desk.restart()
-            desk.wait(200)
+            desk.wait(290)
             self.assertEqual(desk.closed(), [])
 
     def test_limits_that_look_alike_each_speak_for_themselves(self) -> None:
@@ -740,6 +1040,27 @@ class TestOpenWindows(unittest.TestCase):
 class TestWhatIsSaved(LimitCase):
     """The saved state is kept beside the history, and does not say more than that."""
 
+    KEPT = ("close_from", "heard", "promised", "given_back", "last_in_front", "began", "known_at", "again_at", "brought_by", "sessions_over", "dialogs")
+
+    def test_a_restart_loses_none_of_it(self) -> None:
+        with Desk({**GAMING, "matchType": "group", "pattern": "play"}, {**GAMES, "id": "b", "mode": "block", "pattern": "^lutris$", "enabled": False},
+                  warningsMinutes=[]) as desk:
+            desk.use("steam", seconds=605).use("lutris", seconds=5).do("toggle_rule", ruleId="b").wait(5)
+            desk.do("toggle_rule", ruleId="g").do("toggle_rule", ruleId="g").wait(400)
+            desk.use("mpv", "Film", 20).do("app_override", app="mpv", group="work", minutes=1).use("code", seconds=70)  # it ends behind
+            desk.do("session", action="start", focus=5).wait(400).leave(300)
+            daemon = desk.daemon
+            daemon.dialogs["42"] = daemon.again_at["g"] = desk.now
+            daemon.brought_by["g"] = (desk.now, daemon.looks)
+            daemon.promised[desk.windows[0]["address"]] = {"b": (desk.now + 200, daemon.looks), "g": (-300.0, 3)}
+            before = {name: json.loads(json.dumps(getattr(daemon, name))) for name in self.KEPT}
+            self.assertEqual([name for name in self.KEPT if not before[name]], [])
+            daemon.coach.save(desk.now)
+            looks, desk.mod.FocusGuardDaemon._apply_switch = daemon.looks, lambda *_a: None
+            desk.restart(killed=True)
+            self.assertGreaterEqual(desk.daemon.looks, looks)
+            self.assertEqual({name: json.loads(json.dumps(getattr(desk.daemon, name))) for name in self.KEPT}, before)
+
     def saved(self, desk: Desk) -> str:
         desk.daemon.coach.save(desk.now)
         return desk.daemon.store.conn.execute("SELECT state FROM coach_state").fetchone()[0]
@@ -765,6 +1086,8 @@ class TestWhatIsSaved(LimitCase):
 
 class TestNoDodging(LimitCase):
     """Five minutes to save, not five minutes again and again."""
+
+    SWITCHES = ("off and on in the file", "reminding and closing in the file", "enforcing switched", "main switch", "limit switched", "limit mode")
 
     @staticmethod
     def tricks() -> dict:
@@ -819,8 +1142,10 @@ class TestNoDodging(LimitCase):
                         continue
                     with self.subTest(name, id=limit.get("id"), warnings=warnings), Desk(limit, warningsMinutes=warnings) as desk:
                         desk.use("code").use("steam", seconds=603 if warnings == [] else 590)
-                        # And ten times three seconds, until a window counts.
-                        self.assertLess(self.overtime(desk, trick, 3 if warnings == [] else -10), 345)
+                        # Ten times three seconds, until a window counts, and a minute in every half
+                        # hour for a limit that starts closing again.
+                        again = 120 if name in self.SWITCHES else 0
+                        self.assertLess(self.overtime(desk, trick, 3 if warnings == [] else -10), 345 + again)
 
     def test_nor_does_it_for_a_block(self) -> None:
         block = {**GAMES, "mode": "block", "schedule": {"start": "18:10", "end": "23:59"}}
@@ -829,9 +1154,7 @@ class TestNoDodging(LimitCase):
                 with self.subTest(name), Desk(block) as desk:
                     desk.use("code").use("steam", seconds=603)
                     self.assertIn("closes in 5 min", desk.said()[-1].text)
-                    # Opened anew while it was off, it was open before the block: a minute each time.
-                    again = 600 if name in ("off and on in the file", "reminding and closing in the file", "enforcing switched", "main switch", "limit switched") else 0
-                    self.assertLess(self.overtime(desk, trick, 3), 345 + again)
+                    self.assertLess(self.overtime(desk, trick, 3), 345 + (120 if name in self.SWITCHES else 0))
 
     def test_a_wait_goes_on_whatever_else_is_changed(self) -> None:
         """And at its end the window closes, as the user was told."""

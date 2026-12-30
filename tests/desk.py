@@ -58,6 +58,7 @@ class Desk:
         self.events: List[Event] = []
         self.windows: List[Dict[str, str]] = []  # the last one is in front
         self._made = 0
+        self.asks_first = False  # a window that is asked to close stays, and what comes of it is up to the test
         self.gone = False  # nobody is there, whether the daemon knows it yet or not
         self.closed_address = ""  # of the last window that a limit closed
         self._closing: List[str] = []
@@ -77,7 +78,7 @@ class Desk:
             "_emit": lambda _payload: None, "_close_window": self._close, "_send_notification": self._note,
             "_send_reminder": lambda kind, *_a: self.events.append(Event(self.at, "coach", "", kind)),
             "_play_sound": lambda *_a: False, "_cannot_show": lambda *_a: False, "_query_initial_title": lambda _a: "",
-            "_query_pid": lambda _a: None, "is_game_process": lambda *_a: False, "gather": lambda *_a, **_k: dict(_EMPTY_DESKTOP),
+            "_query_pid": lambda address: next((w.get("pid") for w in self.windows if w["address"] == address), None), "is_game_process": lambda *_a: False, "gather": lambda *_a, **_k: dict(_EMPTY_DESKTOP),
             "_query_active_window": self._front,
         }
         self._patches = [mock.patch.object(self.mod, name, side_effect=stub) for name, stub in stubs.items()]
@@ -168,6 +169,9 @@ class Desk:
 
     def _close(self, address: str, _pid: Optional[int]) -> bool:
         window = next((w for w in self.windows if w["address"] == address), None)
+        if window is not None and self.asks_first:
+            self.events.append(Event(self.at, "asked", str(self.daemon.last_alert["ruleName"]), window["name"]))
+            return True
         if window is not None:
             self.events.append(Event(self.at, "close", str(self.daemon.last_alert["ruleName"]), window["name"]))
             self._closing.append(address)
@@ -268,6 +272,12 @@ class Desk:
         change(cfg)
         self.write(cfg)
         return self.do("reload") if reload else self
+
+    def teach(self, app: str, title: str, group: str) -> "Desk":
+        """Label a window in the Dashboard, which is another process."""
+        with focusguard_core.ActivityStore(self.dir / "activity.db") as store:
+            self.mod.PersonalClassifier(store.conn).train_example(app, title, group, source="user")
+        return self
 
     # ---- what happened ----
 
