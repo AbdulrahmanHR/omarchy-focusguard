@@ -1510,6 +1510,39 @@ class TestDaemonLearning(unittest.TestCase):
             self.assertEqual(at(701), 1)
             self.assertEqual(at(703), 2)
 
+    def test_a_limit_warns_only_at_the_times_in_the_settings(self) -> None:
+        with self.limits_at({"id": "g", "name": "Games", "matchType": "app", "pattern": "^steam$", "dailyMinutes": 10}) as (at, note):
+            self.show("steam", "Steam")
+            for second in range(0, 600, 7):
+                self.assertEqual(at(second), 0)
+            self.assertEqual([c[0][1] for c in note.call_args_list], ["Games: 5m remaining", "Games: 1m remaining"])
+            self.assertEqual(at(601), 1)
+
+    def test_earning_a_little_back_does_not_start_the_warnings_over(self) -> None:
+        with self.limits_at({"id": "g", "name": "Games", "matchType": "app", "pattern": "^steam$", "dailyMinutes": 10}) as (at, note):
+            self.show("steam", "Steam")
+            at(0)
+            at(301)
+            at(550)
+            self.assertEqual(note.call_count, 2)
+            limit = self.daemon.config["limits"][0]
+            for second, more in ((555, 2), (560, 7), (561, 2)):  # as the Chill Bank moves
+                limit["dailyMinutes"] = 10 + more
+                at(second)
+            self.assertEqual(note.call_count, 2)
+            limit["dailyMinutes"] = 10 + 33
+            at(1500)
+            limit["dailyMinutes"] = 1500 / 60 + 4
+            at(1501)  # much later, with four minutes again
+            self.assertEqual(note.call_count, 3)
+
+    def test_a_reminder_is_not_repeated_every_minute(self) -> None:
+        with self.limits_at({"id": "v", "name": "Video", "matchType": "app", "pattern": "^mpv$", "dailyMinutes": 1, "action": "notify"}) as (at, note):
+            self.show("mpv", "Film")
+            for second in range(0, 1800, 20):
+                self.assertEqual(at(second), 0)
+            self.assertEqual(note.call_count, 3, "one minute left, reached, and once more after a quarter of an hour")
+
     def test_a_limit_that_warned_closes_on_time(self) -> None:
         noon = dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
         self.daemon.config["limits"] = [

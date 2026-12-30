@@ -62,6 +62,8 @@ from focusguard_presence import AWAY, Gamepads, Presence, gather  # noqa: E402
 STATUS_REFRESH_SECONDS = 60.0
 # How long a window stays open when its limit is reached without a warning before.
 CLOSE_GRACE_SECONDS = 300.0
+# How long before the same warning, or the same reminder, may be sent again.
+REPEAT_SECONDS = 900.0
 LIMIT_JUMP_SECONDS = 5.0  # a change that takes more than this from a limit is a surprise
 NOT_TOLD = -1.0  # in place of when the user heard about a limit: something changed since
 AWAY_STORE_SECONDS = 300.0
@@ -593,7 +595,7 @@ class FocusGuardDaemon:
     def _restore_timers(self, now: float) -> None:
         extra = self.coach.extra if isinstance(self.coach.extra, dict) else {}
         try:
-            self.last_notify_at.update({str(k): float(v) for k, v in extra.get("notified", {}).items() if now - float(v) < 600.0})
+            self.last_notify_at.update({str(k): float(v) for k, v in extra.get("notified", {}).items() if now - float(v) < 3600.0})
             self.snoozed_until.update({str(k): float(v) for k, v in extra.get("snoozed", {}).items() if float(v) > now})
             self.close_from.update({str(k): (float(told), float(at)) for k, (told, at) in extra.get("closeFrom", {}).items()})
             self.app_overrides.update(
@@ -753,7 +755,8 @@ class FocusGuardDaemon:
                 )
             if surprise and left < CLOSE_GRACE_SECONDS:
                 self.close_from[key] = (NOT_TOLD, 0.0)
-                self.last_notify_at.pop(f"{rule.get('id', '')}|exceeded-closing", None)
+                for note in [n for n in self.last_notify_at if n.startswith((f"{rule.get('id', '')}|exceeded-closing", f"{rule.get('id', '')}|warn-"))]:
+                    del self.last_notify_at[note]
             self.limit_left[key] = (now, left, matches or (uses_bank and self.active_group == "play"), closable)
         for known in (self.limit_left, self.close_from):
             for key in [k for k in known if k not in keys.values()]:
@@ -855,18 +858,22 @@ class FocusGuardDaemon:
 
         if decision["should_notify"] and matched:
             if status == "warn":
-                bucket = f"warn-{max(1, (rem + 59) // 60)}"
-                cooldown = 300.0
+                # One warning for each time in the settings, not one a minute. Earning
+                # a little back does not start them over.
+                steps = sorted(float(m) * 60.0 for m in self.config.get("warningsMinutes") or [5, 1] if float(m) > 0)
+                passed = [step for step in steps if step >= decision["remaining_sec"]]
+                reached = passed[0] if passed else steps[-1]
+                buckets = [f"warn-{step:g}" for step in steps if step <= reached]
+                cooldown = max(REPEAT_SECONDS, reached)
                 urgency = "normal"
             else:
-                bucket = f"{status}-closing" if closes_in > 0 else status
-                cooldown = CLOSE_GRACE_SECONDS if closes_in > 0 else 60.0
+                buckets = [f"{status}-closing" if closes_in > 0 else status]
+                cooldown = CLOSE_GRACE_SECONDS if closes_in > 0 else 60.0 if decision["should_close"] else REPEAT_SECONDS
                 urgency = "critical"
 
-            notify_key = f"{rule_id}|{bucket}"
-            last_sent = self.last_notify_at.get(notify_key, 0.0)
+            last_sent = max(self.last_notify_at.get(f"{rule_id}|{bucket}", 0.0) for bucket in buckets)
             if now - last_sent >= cooldown:
-                self.last_notify_at[notify_key] = now
+                self.last_notify_at[f"{rule_id}|{buckets[-1]}"] = now
                 _send_notification(
                     f"FocusGuard: {rule_name}",
                     f"{rule_name} is used up. This window closes in {max(1, round(closes_in / 60))} min, so save your work."

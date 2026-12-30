@@ -5,6 +5,12 @@ All notable changes to FocusGuard (`abdo.focusguard`) will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.2] - 2026-12-30
+
+### Fixed
+- A limit that is close warns at 5 minutes and at 1 minute, not every minute in between. Earning a little time back does not start the warnings over.
+- A limit that only reminds repeats itself every 15 minutes, not every minute.
+
 ## [1.7.1] - 2026-12-30
 
 ### Added
