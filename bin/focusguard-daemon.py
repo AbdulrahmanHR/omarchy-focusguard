@@ -50,6 +50,7 @@ from focusguard_core import (  # noqa: E402
     rule_matches,
     save_config,
 )
+from focusguard_apps import DesktopApps, is_game_process  # noqa: E402
 from focusguard_coach import SLEEP_SEC, Coach, clean_settings  # noqa: E402
 import focusguard_sound  # noqa: E402
 from focusguard_ml import PersonalClassifier, shows_pages  # noqa: E402
@@ -58,6 +59,9 @@ from focusguard_ml import PersonalClassifier, shows_pages  # noqa: E402
 # How often the totals are re-sent while focus or chill time is running.
 STATUS_REFRESH_SECONDS = 60.0
 AWAY_STORE_SECONDS = 300.0
+# The database's user_version once history has been decided again: 4 in 1.6.0,
+# 5 for the ten activities.
+HISTORY_VERSION = 5
 
 
 def _emit(payload: Dict[str, Any]) -> None:
@@ -108,9 +112,9 @@ def _bare_address(address: Optional[str]) -> str:
     return str(address or "").strip().lower().removeprefix("0x")
 
 
-def _query_initial_title(address: str) -> Optional[str]:
-    """Return the title a window opened with, or None if it cannot be found."""
-    if not shutil.which("hyprctl"):
+def _query_client(address: str) -> Optional[Dict[str, Any]]:
+    """Return what Hyprland knows about one window, or None if it cannot be found."""
+    if not address or not shutil.which("hyprctl"):
         return None
     try:
         proc = subprocess.run(
@@ -118,10 +122,21 @@ def _query_initial_title(address: str) -> Optional[str]:
         )
         for client in json.loads(proc.stdout or "[]"):
             if _bare_address(client.get("address")) == _bare_address(address):
-                return str(client.get("initialTitle") or "")
+                return client
     except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
         pass
     return None
+
+
+def _query_initial_title(address: str) -> Optional[str]:
+    """Return the title a window opened with, or None if it cannot be found."""
+    client = _query_client(address)
+    return None if client is None else str(client.get("initialTitle") or "")
+
+
+def _query_pid(address: str) -> Optional[int]:
+    pid = (_query_client(address) or {}).get("pid")
+    return pid if isinstance(pid, int) and pid > 0 else None
 
 
 # What each reminder says, and the buttons under it: (label, session action).
@@ -264,6 +279,8 @@ class FocusGuardDaemon:
         self.overrides_by_key: Dict[str, str] = {}
         self.app_overrides: Dict[str, Tuple[str, float]] = {}
         self.last_status_ts = 0.0
+        self._desktop_apps = DesktopApps()
+        self._known_apps: set = set()  # apps already looked up while this runs
         # How the active window was decided; see Classifier.decide.
         self.active_reason: Dict[str, Any] = {}
         self._running = self._switched_on()  # the main switch
@@ -370,6 +387,7 @@ class FocusGuardDaemon:
     def _refresh_classification(self, now_ts: Optional[float] = None) -> None:
         now = now_ts if now_ts is not None else time.time()
         self.ml_model.refresh()  # The Dashboard and CLI teach too.
+        self._look_up_app()
         self.active_override = normalize_group(self.overrides_by_key.get(self._window_key()))
         app_ovr = self._active_app_override(self.active_app, now)
         decision = self._decide_active()
@@ -392,6 +410,37 @@ class FocusGuardDaemon:
         self.active_category, self.active_group = decision["category"], decision["group"]
         self.active_activity = decision["activity"]
         self.active_reason = decision
+
+    def _look_up_app(self) -> None:
+        """Ask the system, once per app, what the app in front is for."""
+        app = self.active_app.strip().lower()
+        if not app or app in self._known_apps:
+            return
+        self._known_apps.add(app)
+        found = self._desktop_apps.activity(app)
+        if found is None and not shows_pages(app) and self.ml_model.app_activity(app) is None:
+            # Nobody knows this app, so see whether a game launcher started it.
+            if is_game_process(app, self.active_pid or _query_pid(self.active_address)):
+                found = "playing"
+        self.ml_model.learn_app(app, found)
+
+    def _update_history(self) -> None:
+        """Go over history once after an update that changed how windows are decided."""
+        conn = self.store.conn
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= HISTORY_VERSION:
+            if self.store.has_legacy_activities():
+                self.store.fill_activities(self.classifier, self.ml_model, self.config.get("ml"))
+            return
+        # Every step only touches what still needs it, so being stopped halfway,
+        # or meeting another process, costs nothing but doing it again.
+        for (app,) in conn.execute("SELECT DISTINCT app FROM spans").fetchall():
+            self.ml_model.learn_app(app, self._desktop_apps.activity(app))
+        self.ml_model.update_legacy_labels()
+        if self._ml_enabled():
+            self.store.rescore_uncertain(self.classifier, self.ml_model, self.config.get("ml"), 0.0)
+        self.store.fill_activities(self.classifier, self.ml_model, self.config.get("ml"))
+        conn.execute(f"PRAGMA user_version = {HISTORY_VERSION}")
+        conn.commit()
 
     def _activity_in(self, group: str) -> Tuple[Optional[str], float]:
         return self.ml_model.activity(self.active_app, self.active_title, group)
@@ -630,7 +679,7 @@ class FocusGuardDaemon:
         # category made the limit match, the limit just reminds.
         model_only = (
             self.active_reason.get("source") == "ml"
-            and self.active_category.endswith(AI_CATEGORY_SUFFIX)
+            and (self.active_category.endswith(AI_CATEGORY_SUFFIX) or bool(self.active_reason.get("remindOnly")))
             and matched is not None
             and matched.get("matchType", "category") in ("category", "group")
         )
@@ -1396,13 +1445,7 @@ class FocusGuardDaemon:
         os.set_blocking(stdin_fd, False)
         self.selector.register(stdin_fd, selectors.EVENT_READ, data="stdin")
 
-        # Go over history once after an update that changed how windows are decided.
-        if self.store.conn.execute("PRAGMA user_version").fetchone()[0] < 4:
-            if self._ml_enabled():
-                self.store.rescore_uncertain(self.classifier, self.ml_model, self.config.get("ml"), 0.0)
-            self.store.fill_activities(self.classifier, self.ml_model, self.config.get("ml"))
-            self.store.conn.execute("PRAGMA user_version = 4")
-            self.store.conn.commit()
+        self._update_history()
 
         # Initial window state
         self._apply_switch(time.time())

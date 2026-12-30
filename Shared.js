@@ -21,6 +21,14 @@ function unsubscribe(fn) {
   if (idx !== -1) listeners.splice(idx, 1)
 }
 
+// What the user can say they are doing, as the popup lays it out: one row per
+// group. The same ids and groups as ACTIVITIES in bin/focusguard_core.py.
+var activityRows = [
+  { group: "work", ids: ["coding", "writing", "studying", "working"] },
+  { group: "play", ids: ["playing", "watching", "browsing"] },
+  { group: "neutral", ids: ["messaging", "worship", "errands"] }
+]
+
 function formatDuration(seconds) {
   var s = Number(seconds)
   if (!isFinite(s) || s <= 0) return "0m"
