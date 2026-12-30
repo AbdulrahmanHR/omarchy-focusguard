@@ -411,22 +411,25 @@
   // ---------- Labels: say what an app or a page was ----------
   const targetKey = (t) => [t.scope, t.app, t.title || ""].join("\n");
 
-  async function teach(target, label, { undoing } = {}) {
+  async function teach(target, label, { undo } = {}) {
     let out;
     try {
-      out = await api("/api/ml/teach", { app: target.app, title: target.title || "", scope: target.scope, label });
+      out = await api("/api/ml/teach", { app: target.app, title: target.title || "", scope: target.scope, label, undo });
     } catch (err) {
       toast(err.message, { error: true });
       return false;
     }
     await Promise.all([loadDay(), loadReview(), state.trends ? loadTrends() : null, target.scope === "app" ? loadSettings() : null]);
     const name = target.scope === "app" ? target.name : "This page";
-    if (undoing) {
+    if (undo) {
       toast("Undone");
     } else {
       const text = label === "auto" ? "FocusGuard decides again" : name + " now counts as " + byId(label).label;
       const kept = out.keptPages ? ". " + plural(out.keptPages, "page keeps", "pages keep") + " the label you gave " + (out.keptPages === 1 ? "it" : "them") : "";
-      toast(text + kept, { undo: out.previous !== label ? () => teach(target, out.previous || "auto", { undoing: true }) : null });
+      toast(text + kept, {
+        // The label goes along in case the server was started again and no longer knows what this one changed.
+        undo: out.undo ? () => teach(target, out.previous || "auto", { undo: out.undo }) : null,
+      });
     }
     return true;
   }
@@ -523,6 +526,7 @@
   }
 
   // The same choices as buttons, where the question is the main thing on screen.
+  // The guess may be one of them, or only a group, whose name then stands out.
   function choices(onpick, guess, grouped) {
     const chip = (id, label, color) => {
       const node = el("button", {
@@ -535,9 +539,9 @@
       group === "neutral" ? chip("neutral", groupInfo("neutral").label, groupInfo("neutral").color) : null,
     ];
     if (!grouped) return el("div", { class: "choices" }, ["work", "play", "neutral"].map(of));
-    return el("div", { class: "choice-groups" }, ["work", "play", "neutral"].map((group) => el("div", { class: "choice-row", role: "group", "aria-label": groupInfo(group).label },
-      el("span", { class: "choice-label", "aria-hidden": "true" }, group === "neutral" ? "Neither" : groupInfo(group).label),
-      el("div", { class: "choices" }, of(group)))));
+    return el("div", { class: "choice-groups" }, ["work", "play", "neutral"].map((group) => el("div", { class: "choice-row", role: "group", "aria-label": groupInfo(group).label + (group === guess ? ", my guess" : "") },
+      el("span", { class: "choice-label" + (group === guess && group !== "neutral" ? " guess" : ""), "aria-hidden": "true" }, group === "neutral" ? "Neither" : groupInfo(group).label),
+      el("div", { class: "choices" }, of(group), group === guess && group !== "neutral" ? el("small", { class: "quiet" }, "my guess is one of these") : null))));
   }
 
   // ---------- Shared parts of Today and Trends ----------
@@ -745,8 +749,8 @@
     const asks = [];
     for (const app of data.apps) {
       if (app.app === "" || app.taught) continue;
-      if (!app.browser) asks.push({ scope: "app", app: app.app, name: app.name, seconds: app.unsortedSec });
-      else for (const page of app.pages) asks.push({ scope: "title", app: app.app, name: app.name, title: page.title, seconds: page.unsortedSec });
+      if (!app.browser) asks.push({ scope: "app", app: app.app, name: app.name, seconds: app.unsortedSec, guess: app.guess });
+      else for (const page of app.pages) asks.push({ scope: "title", app: app.app, name: app.name, title: page.title, seconds: page.unsortedSec, guess: page.guess });
     }
     const ask = asks.filter((a) => a.seconds >= 300 && !state.dismissed.has(targetKey(a))).sort((a, b) => b.seconds - a.seconds)[0];
     if (ask) {
@@ -754,7 +758,7 @@
         el("div", { class: "ask-head" },
           el("p", null, el("strong", { dir: "auto" }, pageName(ask.title, ask.name) || ask.name), " took " + duration(ask.seconds) + ". What was it?"),
           button("Not now", () => { state.dismissed.add(targetKey(ask)); renderToday(); $("main").focus({ preventScroll: true }); }, { kind: "bare" })),
-        choices((label) => teach(ask, label).then(() => focusTarget(targetKey(ask))), null, state.activities.length > 6));
+        choices((label) => teach(ask, label).then(() => focusTarget(targetKey(ask))), ask.guess, state.activities.length > 6));
     }
     const bank = data.playBank;
     if (bank.enabled !== false && bank.remainingSec <= 0 && bank.usedSec > 0) {
@@ -1065,7 +1069,7 @@
   }
 
   function reviewCard(item, left) {
-    const guess = item.predictedActivity || item.predictedGroup;
+    const guess = (!item.predictedActivityUnsure && item.predictedActivity) || item.predictedGroup;
     // Named after the app, so the choice survives a refresh but not a new question.
     const all = item.browser ? null : toggle({ id: "whole-app " + targetKey(queueTarget(item)) });
     const onpick = (label) => teach(queueTarget(item, Boolean(all?.checked)), label).then((ok) => {
@@ -1230,8 +1234,8 @@
         timer = window.setTimeout(() => clear(status), 2500);
       } catch (err) {
         clear(status);
+        syncSettings(); // Shows the saved value again, and may clear an old message.
         node.fail(err.message);
-        syncSettings();
       }
     };
     return node;

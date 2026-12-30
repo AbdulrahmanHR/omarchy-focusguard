@@ -16,8 +16,10 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -43,12 +45,15 @@ import focusguard_sound  # noqa: E402
 from focusguard_apps import _desktop_dirs  # noqa: E402
 from focusguard_core import (  # noqa: E402
     ACTIVITIES,
+    ACTIVITY_SURE,
+    APP_LABEL_ID,
     DB_PATH,
     PRIVATE_WINDOW_TITLE,
     ActivityStore,
     Classifier,
     PlayBank,
     VALID_ACTIONS,
+    VALID_ENFORCEMENT_MODES,
     VALID_MATCH_TYPES,
     VALID_RULE_MODES,
     activity_in_name,
@@ -77,6 +82,7 @@ DEFAULT_PORT = 47621
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 IDLE_TIMEOUT_SEC = 45.0
 WATCHDOG_POLL_SEC = 10.0
+MAX_UNDO = 20  # Labels that can still be taken back exactly.
 
 STATIC_ROUTES: Dict[str, Tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -452,17 +458,24 @@ def is_browser(app: str) -> bool:
     return shows_pages(app) and "__" not in (app or "")
 
 
-APP_LABEL_ID = "app-label:"
+def is_dashboard(app: str, title: str) -> bool:
+    """Whether this window is the Dashboard itself, which is nothing to ask the user about."""
+    return shows_pages(app) and re.match(r"(\(\d+\) )?FocusGuard Dashboard\b", title or "") is not None
+
+
 APP_LABEL_PRIORITY = 1000  # Over every other app rule.
+
+
+def _app_rule(cfg: Dict[str, Any], app: str) -> Optional[Dict[str, Any]]:
+    """The app rule that holds a whole app's label, if it has one."""
+    key = APP_LABEL_ID + (app or "").strip().lower()
+    return next((c for c in cfg.get("categories", []) if isinstance(c, dict) and c.get("id") == key), None)
 
 
 def app_label(cfg: Dict[str, Any], app: str) -> Optional[str]:
     """What the user said a whole app is: an activity, or a group."""
-    key = APP_LABEL_ID + (app or "").strip().lower()
-    for category in cfg.get("categories", []):
-        if isinstance(category, dict) and category.get("id") == key:
-            return normalize_activity(category.get("activity")) or normalize_group(category.get("group"))
-    return None
+    rule = _app_rule(cfg, app)
+    return None if rule is None else normalize_activity(rule.get("activity")) or normalize_group(rule.get("group"))
 
 
 def _app_label_category(cfg: Dict[str, Any], app: str, group: str, activity: Optional[str], is_game: bool) -> str:
@@ -531,6 +544,63 @@ def _forget_labels(ml: Any) -> None:
             save_config(cfg)
 
 
+class TeachLog:
+    """Every row one label changed, so that taking it back restores them instead of deciding again.
+
+    A trigger that only this connection has notes what each span was and what it
+    became. Whatever the daemon writes meanwhile is not in it.
+    """
+
+    COLUMNS = ("category", "group_name", "activity", "override_group")
+
+    def __init__(self, store: ActivityStore) -> None:
+        self._conn = store.conn
+        old = ", ".join(f"OLD.{c}" for c in self.COLUMNS)
+        new = ", ".join(f"NEW.{c}" for c in self.COLUMNS)
+        self._conn.executescript(
+            f"""
+            CREATE TEMP TABLE taught_spans (id INTEGER PRIMARY KEY, {", ".join("was_" + c for c in self.COLUMNS)},
+                {", ".join("now_" + c for c in self.COLUMNS)});
+            CREATE TEMP TRIGGER taught_span AFTER UPDATE ON main.spans WHEN ({old}) IS NOT ({new}) BEGIN
+                INSERT OR IGNORE INTO taught_spans VALUES (OLD.id, {old}, {new});
+                UPDATE taught_spans SET {", ".join(f"now_{c} = NEW.{c}" for c in self.COLUMNS)} WHERE id = NEW.id;
+            END;
+            """
+        )
+        self._examples = self._read_examples()
+
+    def _read_examples(self) -> Dict[int, Tuple[Any, ...]]:
+        try:
+            return {row["id"]: tuple(row) for row in self._conn.execute("SELECT * FROM ml_examples")}
+        except sqlite3.OperationalError:
+            return {}
+
+    def changes(self) -> Dict[str, Any]:
+        size = len(self.COLUMNS)
+        spans = [tuple(row) for row in self._conn.execute("SELECT * FROM taught_spans")]
+        now = self._read_examples()
+        return {
+            "spans": [row for row in spans if row[1:size + 1] != row[size + 1:]],
+            "added": [i for i in now if i not in self._examples],
+            "removed": [row for i, row in self._examples.items() if i not in now],
+        }
+
+    @classmethod
+    def undo(cls, store: ActivityStore, changes: Dict[str, Any]) -> int:
+        """Put back the labels, and each span that still is what the label made it."""
+        conn, size = store.conn, len(cls.COLUMNS)
+        conn.executemany("DELETE FROM ml_examples WHERE id = ?", [(i,) for i in changes["added"]])
+        for row in changes["removed"]:
+            conn.execute(f"INSERT OR IGNORE INTO ml_examples VALUES ({', '.join('?' * len(row))})", row)
+        restored = conn.executemany(
+            f"UPDATE spans SET {', '.join(f'{c} = ?' for c in cls.COLUMNS)} WHERE id = ? AND "
+            + " AND ".join(f"{c} IS ?" for c in cls.COLUMNS),
+            [(*row[1:size + 1], row[0], *row[size + 1:]) for row in changes["spans"]],
+        ).rowcount
+        conn.commit()
+        return max(0, restored)
+
+
 def _query_apps(store: ActivityStore, ml: Optional[Any], cfg: Dict[str, Any], start_ts: float, end_ts: float) -> List[Dict[str, Any]]:
     """Time per app, split by label, with the pages (window titles) inside each."""
     rows = store.conn.execute(
@@ -551,14 +621,31 @@ def _query_apps(store: ActivityStore, ml: Optional[Any], cfg: Dict[str, Any], st
         # Unread counters and spinners change a title, not the page.
         key = ml.window_key(app, title) if ml is not None else title.lower()
         page = item["pages"].setdefault(key, {"title": title, "seconds": 0.0, "unsorted": 0.0, "parts": {}})
+        unsorted = row["unsorted"] and not is_dashboard(app, title)
         for target in (item, page):
             target["seconds"] += seconds
-            target["unsorted"] += seconds if row["unsorted"] else 0.0
+            target["unsorted"] += seconds if unsorted else 0.0
             target["parts"][label] = target["parts"].get(label, 0.0) + seconds
 
     def top_label(parts: Dict[Tuple[str, Optional[str]], float]) -> Dict[str, Any]:
         group, activity = max(parts, key=lambda k: parts[k])
         return {"group": group, "activity": activity}
+
+    clf = _make_classifier(cfg, ml)
+
+    def likely(app: str, page: Dict[str, Any]) -> Optional[str]:
+        """The best guess at time that is not sorted yet, for the question on Today."""
+        if ml is None or page["unsorted"] < 60:
+            return None
+        known = ml.app_activity(app)
+        if known is not None:
+            return known
+        group = clf.decide(app, page["title"], ml_model=ml, ml_config=cfg.get("ml"))["mlGroup"]
+        if group is None:
+            return None
+        activity, sure = ml.activity(app, page["title"], group)
+        # Only the group, when naming one of its activities would be a coin toss.
+        return activity if activity is not None and sure >= ACTIVITY_SURE else group
 
     result = []
     for app, item in sorted(apps.items(), key=lambda kv: -kv[1]["seconds"])[:80]:
@@ -566,8 +653,9 @@ def _query_apps(store: ActivityStore, ml: Optional[Any], cfg: Dict[str, Any], st
         result.append(
             {
                 "app": app,
-                "name": names.label(app),
+                "name": "FocusGuard Dashboard" if all(is_dashboard(app, p["title"]) for p in pages) else names.label(app),
                 "browser": is_browser(app),
+                "guess": likely(app, max(pages, key=lambda p: p["unsorted"])),
                 **top_label(item["parts"]),
                 "taught": app_label(cfg, app) is not None,
                 "seconds": int(round(item["seconds"])),
@@ -585,6 +673,7 @@ def _query_apps(store: ActivityStore, ml: Optional[Any], cfg: Dict[str, Any], st
                         "private": p["title"] == PRIVATE_WINDOW_TITLE,
                         "seconds": int(round(p["seconds"])),
                         "unsortedSec": int(round(p["unsorted"])),
+                        "guess": likely(app, p),
                     }
                     for p in pages[:40]
                     if p["title"]
@@ -778,10 +867,22 @@ def _validate_coach_config(coach: Any) -> Optional[str]:
     return None
 
 
-def _validate_away_config(data: Dict[str, Any]) -> Optional[str]:
-    """When no keyboard or mouse input counts as being away."""
+# Settings in minutes in config["playBank"] and the most each one accepts.
+PLAY_BANK_LIMITS: Dict[str, int] = {
+    "earnMinutesPerWorkHour": 120,
+    "dailyBasePlayMinutes": 480,
+    "dailyMaxPlayMinutes": 720,
+    "fixedDailyPlayMinutes": 720,
+}
+
+
+def _validate_new_values(data: Dict[str, Any]) -> Optional[str]:
+    """Check settings that are being changed. What the file already holds is not checked here."""
+    def number(value: Any, low: float, high: float) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and low <= value <= high
+
     def whole(value: Any, low: int, high: int) -> bool:
-        return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+        return isinstance(value, int) and number(value, low, high)
 
     if "afkTimeoutSeconds" in data and not whole(data["afkTimeoutSeconds"], 30, 3600):
         return "Config 'afkTimeoutSeconds' must be a whole number between 30 and 3600."
@@ -792,6 +893,25 @@ def _validate_away_config(data: Dict[str, Any]) -> Optional[str]:
         return "Config 'presence.detectWatching' must be a boolean."
     if not whole(presence.get("maxWatchMinutes", 0), 0, 600):
         return "Config 'presence.maxWatchMinutes' must be a whole number between 0 and 600."
+
+    bank = data.get("playBank", {})
+    if not isinstance(bank, dict):
+        return "Config 'playBank' must be an object."
+    if not isinstance(bank.get("enabled", True), bool):
+        return "Config 'playBank.enabled' must be a boolean."
+    if bank.get("mode", "ratio") not in ("ratio", "fixed"):
+        return "Config 'playBank.mode' must be ratio or fixed."
+    for key, most in PLAY_BANK_LIMITS.items():
+        if not number(bank.get(key, 0), 0, most):
+            return f"Config 'playBank.{key}' must be a number between 0 and {most}."
+
+    warnings = data.get("warningsMinutes", [])
+    if not isinstance(warnings, list) or len(warnings) > 10 or not all(number(m, 0, 1440) for m in warnings):
+        return "Config 'warningsMinutes' must be a list of up to 10 numbers between 0 and 1440."
+    if not number(data.get("snoozeMinutes", 5), 1, 1440):
+        return "Config 'snoozeMinutes' must be a number between 1 and 1440."
+    if data.get("enforcementMode", "remind") not in VALID_ENFORCEMENT_MODES:
+        return f"Config 'enforcementMode' must be one of: {', '.join(VALID_ENFORCEMENT_MODES)}."
     return None
 
 
@@ -979,12 +1099,29 @@ class DashboardServer(ThreadingHTTPServer):
         self._activity_lock = threading.Lock()
         self._last_activity = time.monotonic()
         self.stop_event = threading.Event()
+        self._undo_lock = threading.Lock()
+        self._undo: Dict[str, Dict[str, Any]] = {}
         super().__init__(server_address, DashboardRequestHandler)
         self.port = self.server_address[1]  # The real one when asked for port 0.
 
     def touch(self) -> None:
         with self._activity_lock:
             self._last_activity = time.monotonic()
+
+    def remember_undo(self, changes: Dict[str, Any]) -> Optional[str]:
+        """Keep what a label changed and return the token that takes it back, if it changed anything."""
+        if not any(changes.values()):
+            return None
+        token = secrets.token_hex(8)
+        with self._undo_lock:
+            self._undo[token] = changes
+            while len(self._undo) > MAX_UNDO:
+                del self._undo[next(iter(self._undo))]
+        return token
+
+    def take_undo(self, token: Any) -> Optional[Dict[str, Any]]:
+        with self._undo_lock:
+            return self._undo.pop(str(token), None)
 
     def idle_seconds(self) -> float:
         with self._activity_lock:
@@ -1309,6 +1446,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     "ml": ml.stats() if ml is not None else None,
                     "suggestions": [],
                 }
+        if "reviewQueue" in result:
+            result["reviewQueue"] = [q for q in result["reviewQueue"] if not is_dashboard(q["app"], q["title"])]
         for item in (*result.get("distractionTriggers", []), *result.get("reviewQueue", [])):
             item["name"] = app_names().label(item["app"])
             item["browser"] = is_browser(item["app"])
@@ -1333,14 +1472,22 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         label = None if forget else normalize_activity(body.get("label")) or normalize_group(body.get("label"))
         if label is None and not forget:
             raise ValueError(f"Invalid 'label'; expected {', '.join(ACTIVITIES)}, neutral, focus, chill, or auto.")
+        relabel_history = body.get("relabelHistory", True) is not False
+        if "undo" in body:
+            changes = self.server.take_undo(body["undo"])
+            if changes is not None:
+                self._undo_teach(app, changes)
+                return
+            # This server no longer knows what the label changed (it was started
+            # again), so only the label goes back and past time stays as it is.
+            relabel_history = False
         if scope == "app":
-            self._teach_app(app, label)
+            self._teach_app(app, label, relabel_history)
             return
 
         now_dt = _dt.datetime.now()
         hour = int(body.get("hour", now_dt.hour)) % 24
         dow = int(body.get("dow", now_dt.weekday())) % 7
-        relabel_history = bool(body.get("relabelHistory", True))
 
         with ActivityStore() as store:
             ml = _make_ml(store)
@@ -1348,6 +1495,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "Personal ML module is unavailable.")
                 return
 
+            log = TeachLog(store)
             key = ml.window_key(app, title)
             previous = None
             for row in store.conn.execute("SELECT app, title, label, activity FROM ml_examples ORDER BY id DESC"):
@@ -1379,10 +1527,30 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     relabeled += sum(store.relabel_events(app, t, label, kept, decision["activity"]) for t in same)
                 relabeled += store.rescore_uncertain(clf, ml, cfg.get("ml"), store.rescore_from(now_dt.timestamp()))
             stats = ml.stats()
+            undo = self.server.remember_undo(log.changes())
 
-        self._send_json({"ok": True, "relabeled": relabeled, "previous": previous, "ml": stats})
+        self._send_json({"ok": True, "relabeled": relabeled, "previous": previous, "undo": undo, "ml": stats})
 
-    def _teach_app(self, app: str, label: Optional[str]) -> None:
+    def _undo_teach(self, app: str, changes: Dict[str, Any]) -> None:
+        """Take one label back: exactly what it changed, and nothing decided again."""
+        if "rule" in changes:
+            before, after = changes["rule"]
+            with config_lock():
+                cfg = ensure_config()
+                # Labelled again since? Then that later label stays.
+                if _app_rule(cfg, app) == after:
+                    key = APP_LABEL_ID + app.lower()
+                    cfg["categories"] = [c for c in cfg["categories"] if not (isinstance(c, dict) and c.get("id") == key)]
+                    if before is not None:
+                        cfg["categories"].append(before)
+                    save_config(cfg)
+        with ActivityStore() as store:
+            restored = TeachLog.undo(store, changes)
+            ml = _make_ml(store)
+            stats = ml.stats() if ml is not None else None
+        self._send_json({"ok": True, "relabeled": restored, "previous": None, "undo": None, "ml": stats})
+
+    def _teach_app(self, app: str, label: Optional[str], relabel_history: bool = True) -> None:
         """One label for all of an app, from now on and for its past time.
 
         It is saved as an app rule, because a word vote could still lose to a
@@ -1397,19 +1565,28 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             is_game = ml is not None and ml.known_game(app)
         with config_lock():
             cfg = ensure_config()
-            previous = app_label(cfg, app)
+            previous, rule = app_label(cfg, app), _app_rule(cfg, app)
             _set_app_label(cfg, app, label, is_game)
+            new_rule = _app_rule(cfg, app)
             save_config(cfg)
 
         relabeled = kept = 0
         with ActivityStore() as store:
             ml = _make_ml(store)
             clf = _make_classifier(cfg, ml)
+            log = TeachLog(store)
             for (title,) in store.conn.execute("SELECT DISTINCT title FROM spans WHERE app = ? AND is_afk = 0", (app,)).fetchall():
-                relabeled += store.rescore_uncertain(clf, ml, cfg.get("ml"), 0.0, (app, title))
+                if relabel_history:
+                    relabeled += store.rescore_uncertain(clf, ml, cfg.get("ml"), 0.0, (app, title))
                 kept += int(bool(title) and ml is not None and ml.has_user_label(app, title))
             stats = ml.stats() if ml is not None else None
-        self._send_json({"ok": True, "relabeled": relabeled, "previous": previous, "keptPages": kept, "ml": stats})
+            changes = log.changes()
+        if rule != new_rule:
+            changes["rule"] = (rule, new_rule)
+        undo = self.server.remember_undo(changes)
+        self._send_json(
+            {"ok": True, "relabeled": relabeled, "previous": previous, "keptPages": kept, "undo": undo, "ml": stats}
+        )
 
     def _handle_ml_test(self, body: Any) -> None:
         if not isinstance(body, dict):
@@ -1501,7 +1678,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 if not isinstance(changes, dict):
                     raise ValueError("'changes' must be an object.")
                 # Only new values are checked, so an odd hand-written one does not stop other saves.
-                err_msg = _validate_away_config(changes)
+                err_msg = _validate_new_values(changes)
                 if err_msg is not None:
                     raise ValueError(err_msg)
                 config = ensure_config()
@@ -1524,7 +1701,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     _apply_config_edit(config, body["edit"])
                 body = config
             elif isinstance(body, dict):
-                err_msg = _validate_away_config(body)
+                err_msg = _validate_new_values(body)
                 if err_msg is not None:
                     raise ValueError(err_msg)
                 for category in body["categories"] if isinstance(body.get("categories"), list) else []:
