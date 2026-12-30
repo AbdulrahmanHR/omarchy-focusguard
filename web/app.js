@@ -534,9 +534,9 @@
 
   // ---------- Guide: only opens when asked ----------
   const GUIDE = {
-    today: "The bars show when you focused and when you chilled. If the label beside an app is wrong, press it and pick another.",
+    today: "The bars show when you focused and when you chilled. If a label with an arrow is wrong, press it. For a browser, press Label pages.",
     trends: "How your week or month went. There is nothing to do here.",
-    teach: "Answer as many or as few as you like. Each answer makes later guesses better.",
+    teach: "Answer as many or as few as you like. Each answer also corrects past time.",
     settings: "Only for when something bothers you. Notifications, Sounds, Labels and Limits are the ones worth knowing.",
   };
 

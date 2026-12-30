@@ -300,6 +300,10 @@ class TestWebFiles(unittest.TestCase):
         self.assertEqual(re.findall(r'^    (\w+): "\S', guide, re.M), views)
         strings = json.loads((PLUGIN_DIR / "i18n/en.json").read_text("utf-8"))
         self.assertIn(f'press {strings["session.start"]}."', app)
+        # A browser's row says this instead of showing a label.
+        self.assertIn("press Label pages.", guide)
+        self.assertIn('"Label pages"', app)
+        self.assertNotIn("later guesses", guide, "not so while guessing is off")
 
     def test_undo_puts_the_keyboard_back_on_what_was_labelled(self) -> None:
         app = (PLUGIN_DIR / "web/app.js").read_text("utf-8")
