@@ -11,6 +11,9 @@
     days: 7,
     groups: [],
     activities: [],
+    removed: [],
+    labelRules: {},
+    section: "",
     config: null,
     sounds: null,
     apps: [],
@@ -62,6 +65,7 @@
     check: ["M5 12.5l4.5 4.5L19 7.5"],
     close: ["M7 7l10 10", "M17 7L7 17"],
     play: ["M8 5.5v13l10.5-6.5z"],
+    pencil: ["M4 20h4L19 9l-4-4L4 16z", "M13.5 6.5l4 4"],
     minus: ["M6 12h12"],
     plus: ["M6 12h12", "M12 6v12"],
     undo: ["M9 14L4 9l5-5", "M4 9h10a6 6 0 0 1 0 12h-3"],
@@ -95,6 +99,8 @@
   const minutes = (n) => duration(n * 60);
   const percent = (part, whole) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
   const plural = (n, one, many) => n + " " + (n === 1 ? one : many || one + "s");
+  // A name inside a sentence, so one in Arabic does not reorder the words and numbers after it.
+  const inline = (name) => "\u2068" + name + "\u2069";
 
   function clock(ts) {
     const d = new Date(ts * 1000);
@@ -129,6 +135,14 @@
   const groupInfo = (id) => state.groups.find((g) => g.id === id) || { id: "neutral", label: "Not counted", color: "var(--neutral)" };
   const activityInfo = (id) => state.activities.find((a) => a.id === id) || null;
   const inGroup = (id) => state.activities.filter((a) => a.group === id);
+
+  // Where the time of a removed label counts now: the label it was given to, or that one's, or its group.
+  function countedAs(id) {
+    const passed = new Set();
+    let at = id;
+    for (let gone; (gone = state.removed.find((a) => a.id === at)) && !passed.has(at); at = gone.into || gone.group) passed.add(at);
+    return at;
+  }
 
   // A label is an activity, or a whole group when the activity is not known.
   const labelInfo = (group, activity) => activityInfo(activity) || groupInfo(group);
@@ -304,7 +318,7 @@
   // ---------- Tooltip ----------
   function showTip(x, y, title, lines) {
     const tip = $("tip");
-    clear(tip, el("strong", null, title), lines.filter(Boolean).map((line) => el("div", null, line)));
+    clear(tip, el("strong", { dir: "auto" }, title), lines.filter(Boolean).map((line) => el("div", null, line)));
     tip.hidden = false;
     const box = tip.getBoundingClientRect();
     const left = Math.min(Math.max(8, x - box.width / 2), document.documentElement.clientWidth - box.width - 8);
@@ -405,7 +419,16 @@
   async function refresh() {
     state.loadedAt = Date.now();
     if (state.onToday) state.date = today(); // Past midnight, today is another day.
+    await loadLabels().catch(() => {}); // First, because everything is drawn with them.
     await Promise.all([loadDay(), loadReview(), state.trends || state.view === "trends" ? loadTrends() : null, loadSettings()]);
+  }
+
+  async function loadLabels() {
+    const data = await api("/api/activities");
+    const same = (key) => JSON.stringify(state[key]) === JSON.stringify(data[key]);
+    if (["groups", "activities", "removed", "labelRules"].every(same)) return;
+    Object.assign(state, { groups: data.groups, activities: data.activities, removed: data.removed || [], labelRules: data.labelRules || {} });
+    document.querySelectorAll("select[data-labels]").forEach((node) => node.refill());
   }
 
   // ---------- Labels: say what an app or a page was ----------
@@ -424,7 +447,7 @@
     if (undo) {
       toast("Undone");
     } else {
-      const text = label === "auto" ? "FocusGuard decides again" : name + " now counts as " + byId(label).label;
+      const text = label === "auto" ? "FocusGuard decides again" : name + " now counts as " + inline(byId(label).label);
       const kept = out.keptPages ? ". " + plural(out.keptPages, "page keeps", "pages keep") + " the label you gave " + (out.keptPages === 1 ? "it" : "them") : "";
       toast(text + kept, {
         // The label goes along in case the server was started again and no longer knows what this one changed.
@@ -460,7 +483,7 @@
         closeMenu(true);
         busy(anchor, () => teach(target, id)).then(() => focusTarget(key));
       },
-    }, color ? swatch(color) : icon("undo"), el("span", null, label), id === current ? icon("check") : null);
+    }, color ? swatch(color) : icon("undo"), el("span", { dir: "auto" }, label), id === current ? icon("check") : null);
 
     clear(menu,
       el("div", { class: "menu-head" },
@@ -470,9 +493,11 @@
         el("span", { class: "menu-label", "aria-hidden": "true" }, groupInfo(group).label),
         inGroup(group).map((a) => item(a.id, a.label, a.color))))),
       el("div", { class: "menu-foot", role: "group", "aria-label": "Other" },
-        inGroup("neutral").map((a) => item(a.id, a.label, a.color)),
-        item("neutral", groupInfo("neutral").label, groupInfo("neutral").color),
-        target.taught ? item("auto", "Let FocusGuard decide", "") : null));
+        el("div", { class: "menu-neutral" },
+          inGroup("neutral").map((a) => item(a.id, a.label, a.color)),
+          item("neutral", groupInfo("neutral").label, groupInfo("neutral").color)),
+        target.taught ? item("auto", "Let FocusGuard decide", "") : null,
+        el("button", { type: "button", role: "menuitem", class: "menu-edit", tabindex: -1, onclick: () => { closeMenu(); window.location.hash = "settings/labels"; } }, "Edit labels")));
     menu.setAttribute("aria-label", target.scope === "app" ? "What is " + target.name : "What was this page");
     menu.hidden = false;
     anchor.setAttribute("aria-expanded", "true");
@@ -493,12 +518,13 @@
       evt.preventDefault();
       items[(go + items.length) % items.length].focus();
     } else if (evt.key === "ArrowRight" || evt.key === "ArrowLeft") {
-      const columns = [...$("menu").querySelectorAll(".menu-groups > div")].map((c) => [...c.querySelectorAll("button")]);
-      const from = columns.findIndex((c) => c.includes(document.activeElement));
-      if (from < 0) return;
+      // The nearest one in the other column, whatever part of the menu it is in.
+      const here = document.activeElement.getBoundingClientRect();
+      const [to] = items.map((node) => ({ node, box: node.getBoundingClientRect() }))
+        .filter(({ box }) => (evt.key === "ArrowRight" ? box.left >= here.right : box.right <= here.left))
+        .sort((a, b) => Math.abs(a.box.top - here.top) - Math.abs(b.box.top - here.top));
       evt.preventDefault();
-      const to = columns[1 - from];
-      to[Math.min(columns[from].indexOf(document.activeElement), to.length - 1)]?.focus();
+      to?.node.focus();
     } else if (evt.key === "Escape" || evt.key === "Tab") {
       evt.preventDefault();
       closeMenu(true);
@@ -510,7 +536,7 @@
     today: "The bars show when you focused and when you chilled. If the label beside an app is wrong, press it and pick another.",
     trends: "How your week or month went. There is nothing to do here.",
     teach: "Answer as many or as few as you like. Each answer makes later guesses better.",
-    settings: "Only for when something bothers you. Sessions, Sounds and Limits are the ones worth knowing.",
+    settings: "Only for when something bothers you. Sessions, Sounds, Labels and Limits are the ones worth knowing.",
   };
 
   function closeGuide() {
@@ -550,14 +576,14 @@
   // The label of an app or page. Press it to change it.
   function labelPill(target) {
     const info = labelInfo(target.group, target.activity);
-    const text = info.label;
+    const text = inline(info.label);
     const mixed = target.mixed && !target.unsorted;
     const pill = el("button", {
       type: "button", class: "pill" + (target.unsorted ? " unsorted" : ""), "aria-haspopup": "menu", "aria-expanded": "false",
       data: { key: targetKey(target) }, title: target.unsorted ? "Press to say what this is" : (mixed ? "Mostly " : "") + text + (target.taught ? ". You chose this. Press to change it" : ". Press to change it"),
       "aria-label": (target.scope === "app" ? target.name : target.title) + ": " + (target.unsorted ? "not sorted yet" : (mixed ? "mostly " : "") + text) + ". Change",
       onclick: () => openMenu(pill, target),
-    }, target.unsorted ? null : mixed ? swatchStack(target.mixed) : swatch(info.color), el("span", null, target.unsorted ? "What is this?" : text), icon("down", 14));
+    }, target.unsorted ? null : mixed ? swatchStack(target.mixed) : swatch(info.color), el("span", { dir: "auto" }, target.unsorted ? "What is this?" : info.label), icon("down", 14));
     return pill;
   }
 
@@ -567,7 +593,7 @@
     const chip = (id, label, color) => {
       const node = el("button", {
         type: "button", class: "choice" + (id === guess ? " guess" : ""), onclick: () => busy(node, () => onpick(id)),
-      }, swatch(color), label, id === guess ? [" ", el("small", null, "my guess")] : null);
+      }, swatch(color), el("span", { dir: "auto" }, label), id === guess ? [" ", el("small", null, "my guess")] : null);
       return node;
     };
     const of = (group) => [
@@ -611,7 +637,7 @@
       partsBar(groups.flatMap((g) => g.all), whole, { tips: true }),
       el("div", { class: "split" }, groups.map((g) => el("div", { class: "split-group" },
         el("div", { class: "split-head" }, el("h3", null, g.label), el("span", { class: "num" }, duration(g.total))),
-        el("ul", null, g.named.map((p) => el("li", null, swatch(p.color), el("span", null, p.label), el("span", { class: "num" }, duration(p.seconds))))),
+        el("ul", null, g.named.map((p) => el("li", null, swatch(p.color), el("span", { dir: "auto" }, p.label), el("span", { class: "num" }, duration(p.seconds))))),
         (notes[g.id] || []).filter(Boolean).map((note) => el("p", { class: "quiet" }, note))))),
       categories.length ? disclosure("Show by category", el("ul", { class: "plain-list" }, categories.map((c) => el("li", null,
         swatch(groupInfo(c.group).color), el("span", { class: "grow" }, categoryName(c.name)),
@@ -950,7 +976,7 @@
 
   function dayTip(d) {
     const line = (group, sec) => groupInfo(group).label + " " + duration(sec) + (inGroup(group).some((a) => d.activities?.[a.id] > 0)
-      ? " (" + inGroup(group).filter((a) => d.activities?.[a.id] > 0).map((a) => a.label + " " + duration(d.activities[a.id])).join(", ") + ")" : "");
+      ? " (" + inGroup(group).filter((a) => d.activities?.[a.id] > 0).map((a) => inline(a.label) + " " + duration(d.activities[a.id])).join(", ") + ")" : "");
     return [line("work", d.workSec), line("play", d.playSec), groupInfo("neutral").label + " " + duration(d.neutralSec)];
   }
 
@@ -1113,7 +1139,7 @@
         el("h2", { dir: "auto", title: item.title }, title),
         el("p", { class: "quiet" }, (title === item.name ? "" : item.name + ", ") + duration(item.seconds) + " this week")),
       choices(onpick, guess, true),
-      guess ? el("p", { class: "quiet" }, "My guess is " + byId(guess).label + ", " + Math.round(item.confidence * 100) + "% sure"
+      guess ? el("p", { class: "quiet" }, "My guess is " + inline(byId(guess).label) + ", " + Math.round(item.confidence * 100) + "% sure"
         + (because ? " because of: " + because : "") + ".") : null,
       el("div", { class: "review-foot" },
         all ? el("label", { class: "switch-line", for: all.id }, all, el("span", null, "Use my answer for all of " + item.name)) : el("span"),
@@ -1179,7 +1205,7 @@
     const ml = state.review.ml || {};
     const check = ml.selfCheck || {};
     const chips = (tokens, none) => (tokens?.length ? el("ul", { class: "chips" }, tokens.map((t) => el("li", { class: "chip", dir: "auto" }, t.token || t))) : el("p", { class: "quiet" }, none));
-    const counts = state.activities.filter((a) => ml.activityCounts?.[a.id] > 0).map((a) => a.label + " " + ml.activityCounts[a.id]).join(", ");
+    const counts = state.activities.filter((a) => ml.activityCounts?.[a.id] > 0).map((a) => inline(a.label) + " " + ml.activityCounts[a.id]).join(", ");
     const app = el("input", { type: "text", class: "input", id: "try-app", list: "app-list", placeholder: "Any app", autocomplete: "off" });
     const title = el("input", { type: "text", class: "input", id: "try-title", placeholder: "Linear algebra, lecture 4", autocomplete: "off" });
     const result = el("div", { class: "try-result", role: "status" });
@@ -1223,7 +1249,7 @@
       privacy: "Private windows are not counted.", default: "Nothing matched, so it waits for you in Teach.",
     }[d.source] || "";
     return [
-      el("p", null, swatch(info.color), el("strong", null, info.label), " ", el("span", { class: "quiet" }, categoryName(d.category))),
+      el("p", null, swatch(info.color), el("strong", { dir: "auto" }, info.label), " ", el("span", { class: "quiet" }, categoryName(d.category))),
       el("p", { class: "quiet" }, why,
         sure && d.source !== "ml" && d.source !== "taught" ? " The guess was " + sure : "",
         d.activity && d.activityUnsure ? " It is not sure which kind of " + groupInfo(d.group).label.toLowerCase() + " this is." : ""),
@@ -1343,6 +1369,7 @@
   const SECTIONS = [
     ["sessions", "Sessions and reminders", sessionsSettings],
     ["sounds", "Sounds", soundSettings],
+    ["labels", "Labels", labelSettings],
     ["limits", "Limits", limitSettings],
     ["bank", "Chill bank", bankSettings],
     ["tracking", "Tracking", trackingSettings],
@@ -1362,8 +1389,22 @@
       el("header", { class: "view-head" }, el("div", null, el("h1", null, "Settings"), el("p", { class: "lead" }, "Changes save as you make them."))),
       el("div", { class: "settings" },
         el("nav", { class: "side", "aria-label": "Settings sections" }, SECTIONS.map(([id, name]) => el("a", { href: "#settings/" + id, data: { section: id } }, name))),
-        el("div", { class: "sections" }, SECTIONS.map(([id, name, build]) => el("section", { class: "group", id: "set-" + id, tabindex: -1, "aria-label": name }, el("h2", null, name), build())))));
-    watchSections();
+        el("div", null, SECTIONS.map(([id, name, build]) => el("section", { class: "group", id: "set-" + id, tabindex: -1, "aria-label": name }, el("h2", null, name), build())))));
+    showSection();
+  }
+
+  // One section is on the page at a time. The others are only hidden, so a form left open keeps what is typed in it.
+  function showSection() {
+    for (const [id] of SECTIONS) if ($("set-" + id)) $("set-" + id).hidden = id !== state.section;
+    for (const link of document.querySelectorAll(".side a")) {
+      if (link.dataset.section !== state.section) {
+        link.removeAttribute("aria-current");
+        continue;
+      }
+      link.setAttribute("aria-current", "true");
+      const side = link.parentNode; // One row that scrolls sideways in a narrow window.
+      side.scrollLeft = link.offsetLeft - (side.clientWidth - link.offsetWidth) / 2;
+    }
   }
 
   function sessionsSettings() {
@@ -1483,6 +1524,183 @@
     return area;
   }
 
+  // ---------- Labels ----------
+  function labelSettings() {
+    const groups = el("div", { class: "label-groups" });
+    const gone = el("div");
+    let open = null; // The one form that is open: which one, and its node with whatever is typed in it.
+    let drawn = "";
+
+    const find = (key) => [...groups.querySelectorAll("[data-focus]"), ...gone.querySelectorAll("[data-focus]")].find((n) => n.dataset.focus === key);
+    const draw = (...keys) => {
+      const active = document.activeElement;
+      const had = groups.contains(active) || gone.contains(active);
+      if (had && !keys.length) keys = [active.dataset.focus];
+      clear(groups, ["work", "play", "neutral"].map(groupBlock));
+      const list = gone.querySelector("details")?.open;
+      clear(gone, state.removed.length ? disclosure("Removed", el("ul", { class: "plain-list" }, state.removed.map(goneRow))) : null);
+      if (list && state.removed.length) gone.querySelector("details").open = true;
+      const next = had && active.isConnected ? active : keys.map(find).find(Boolean);
+      if (next) next.focus({ preventScroll: true });
+      else if (keys.length && !$("set-labels").hidden) $("set-labels").focus({ preventScroll: true });
+    };
+    syncers.push(() => {
+      const now = JSON.stringify([state.groups, state.activities, state.removed, state.labelRules]);
+      if (now === drawn) return; // Nothing new, so nothing moves under the pointer or the keyboard.
+      drawn = now;
+      if (open?.id && !activityInfo(open.id)) open = null;
+      draw();
+    });
+
+    const start = (kind, id, node) => {
+      open = { kind, id, node };
+      draw();
+      node.querySelector("input, select").focus();
+      node.scrollIntoView({ block: "nearest" });
+    };
+    const stop = (...keys) => { open = null; draw(...keys); };
+
+    // Saves one change, then shows it everywhere. Undo is another one.
+    const save = async (edit) => {
+      const res = await api("/api/config", { edit: { list: "activities", ...edit } });
+      await loadLabels();
+      state.config = res.config;
+      return res;
+    };
+    const everywhere = () => {
+      syncSettings();
+      return Promise.all([loadDay(), loadReview(), state.trends ? loadTrends() : null, loadSettings()]);
+    };
+    const undo = (edit) => async () => {
+      try {
+        await save(edit);
+        everywhere();
+        toast("Undone");
+        if (document.activeElement === document.body) (find("rename " + edit.key) || $("main")).focus({ preventScroll: true });
+      } catch (err) {
+        toast(err.message, { error: true });
+      }
+    };
+
+    // Every form here: what it asks, one button that does it, and what the server said if it could not.
+    const form = (label, fields, action, kind, back, work) => {
+      const error = el("p", { class: "error", role: "alert", hidden: true });
+      const go = button(action, null, { kind, type: "submit" });
+      return el("form", {
+        class: "label-form", novalidate: true, "aria-label": label,
+        onkeydown: (evt) => { if (evt.key === "Escape") { evt.stopPropagation(); stop(back); } },
+        onsubmit: (evt) => {
+          evt.preventDefault();
+          busy(go, async () => {
+            error.hidden = true;
+            try {
+              await work();
+              everywhere();
+            } catch (err) {
+              error.textContent = err.message;
+              error.hidden = false;
+            }
+          });
+        },
+      }, fields, error, el("div", { class: "form-foot" }, go, button("Cancel", () => stop(back))));
+    };
+
+    const nameInput = (value, label) => el("input", { type: "text", class: "input", value, dir: "auto", autocomplete: "off", spellcheck: "false", "aria-label": label });
+    const nameIn = (input, mayBeEmpty) => {
+      const name = input.value.trim();
+      const most = state.labelRules.maxName || 18;
+      const wrong = !name && !mayBeEmpty ? "Type a name." : [...name].length > most ? "Use at most " + most + " letters." : "";
+      if (!wrong) return name;
+      input.focus();
+      throw new Error(wrong);
+    };
+
+    const addForm = (group) => {
+      const input = nameInput("", "Name of the new label");
+      return form("New label in " + group.label, input, "Add", "primary", "add " + group.id, async () => {
+        const name = nameIn(input);
+        await save({ op: "add", item: { label: name, group: group.id } });
+        stop("add " + group.id);
+        toast("Added " + inline(name));
+      });
+    };
+
+    const renameForm = (a) => {
+      const input = nameInput(a.label, "New name for " + a.label);
+      const first = a.builtin && a.renamed;
+      return form("Rename " + a.label, [input, first ? el("p", { class: "quiet" }, "Leave it empty to get the original name back.") : null], "Save", "primary", "rename " + a.id, async () => {
+        const name = nameIn(input, first);
+        if (name !== a.label) {
+          await save({ op: "rename", key: a.id, label: name });
+          toast("Renamed to " + inline(activityInfo(a.id)?.label || name), { undo: undo({ op: "rename", key: a.id, label: a.builtin && !a.renamed ? "" : a.label }) });
+        }
+        stop("rename " + a.id);
+      });
+    };
+
+    const removeForm = (a) => {
+      const others = () => inGroup(a.group).filter((o) => o.id !== a.id);
+      const nowhere = groupInfo("neutral").label;
+      const options = () => [...(a.group === "neutral" ? [["", nowhere]] : []), ...others().map((o) => [o.id, o.label])];
+      // The last label a group came with is its most general one.
+      const into = labelSelect(options, a.group === "neutral" ? "" : (others().filter((o) => o.builtin).pop() || others()[0])?.id);
+      const warning = el("p", { hidden: true });
+      const warn = () => {
+        const closing = (state.config?.limits || []).filter((r) => r.enabled !== false && r.matchType === "group" && into.value && groupId(r.pattern) === into.value && closesWindows(r, state.config));
+        warning.hidden = !closing.length;
+        warning.textContent = "This time will also count toward " + closing.map((r) => "“" + inline(r.name || "a limit") + "”").join(" and ") + ", which can close windows.";
+      };
+      into.addEventListener("change", warn);
+      warn();
+      return form("Remove " + a.label, [field("Count its time as", into), warning], "Remove", "danger", "remove " + a.id, async () => {
+        await save({ op: "remove", key: a.id, into: into.value || null });
+        stop("add " + a.group);
+        toast("Removed " + inline(a.label), { undo: undo({ op: "restore", key: a.id }) });
+      });
+    };
+
+    const iconButton = (name, title, key, onclick) => el("button", { type: "button", class: "btn icon", title, "aria-label": title, data: { focus: key }, onclick }, icon(name));
+
+    const labelRow = (a, i, all) => {
+      const form = open?.id === a.id ? open : null;
+      if (form?.kind === "rename") return el("li", null, form.node); // The field stands where the name was.
+      return el("li", null, el("div", { class: "label-line" }, swatch(a.color), el("span", { class: "grow", dir: "auto" }, a.label), form ? null : [
+        iconButton("pencil", "Rename " + inline(a.label), "rename " + a.id, () => start("rename", a.id, renameForm(a))),
+        a.group !== "neutral" && all.length === 1 ? null : iconButton("close", "Remove " + inline(a.label), "remove " + a.id, () => start("remove", a.id, removeForm(a))),
+      ]), form?.node);
+    };
+
+    const groupBlock = (id) => {
+      const group = groupInfo(id);
+      const labels = inGroup(id);
+      const most = state.labelRules.maxPerGroup || 6;
+      return el("section", { "aria-label": group.label }, el("h3", null, group.label),
+        labels.length ? el("ul", null, labels.map(labelRow)) : null,
+        labels.length === 1 && id !== "neutral" ? el("p", { class: "quiet" }, group.label + " always keeps one label.") : null,
+        open?.kind === "add " + id ? open.node
+          : labels.length >= most ? el("p", { class: "quiet" }, "At most " + most + " labels here.")
+            : button([icon("plus"), "Add a label"], () => start("add " + id, "", addForm(group)), { kind: "bare", data: { focus: "add " + id }, "aria-label": "Add a label to " + group.label }));
+    };
+
+    const goneRow = (a) => {
+      const back = button("Put back", () => busy(back, async () => {
+        try {
+          await save({ op: "restore", key: a.id });
+          everywhere();
+          (find("rename " + a.id) || $("set-labels")).focus({ preventScroll: true });
+          toast(inline(a.label) + " is back");
+        } catch (err) {
+          toast(err.message, { error: true });
+        }
+      }), { data: { focus: "restore " + a.id }, "aria-label": "Put back " + a.label });
+      const now = byId(countedAs(a.id));
+      return el("li", null, swatch(groupInfo(a.group).color), el("span", { class: "grow" }, el("span", { dir: "auto" }, a.label), " ",
+        el("span", { class: "quiet" }, now.id === "neutral" ? "now not counted" : ["now counts as ", inline(now.label)])), back);
+    };
+
+    return [el("p", { class: "quiet section-note" }, "The names for what you do. Change them as you like, your past time is kept."), groups, gone];
+  }
+
   // ---------- Limits ----------
   const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1527,9 +1745,10 @@
     return schedule.start && schedule.end ? when + " from " + schedule.start + " to " + schedule.end : when;
   }
 
+  const closesWindows = (rule, cfg) => rule.mode !== "remind" && rule.action === "close" && cfg.enforcementMode !== "remind";
+
   function ruleSentence(rule, cfg) {
-    const closes = rule.mode !== "remind" && rule.action === "close";
-    const end = closes ? (cfg.enforcementMode === "remind" ? "you get a reminder" : "the window closes") : "you get a reminder";
+    const end = closesWindows(rule, cfg) ? "the window closes" : "you get a reminder";
     const when = scheduleText(rule.schedule);
     const words = rule.mode === "block"
       ? "Not allowed" + (when ? " " + when : " at any time") + ": " + end + "."
@@ -1571,7 +1790,7 @@
           }
         });
         return el("li", { class: "rule" + (on.checked ? "" : " off") }, on,
-          el("div", { class: "grow" }, el("strong", { dir: "auto" }, name), el("p", null, el("span", { class: "rule-what" }, ruleTarget(rule).text), " ", ruleSentence(rule, cfg))),
+          el("div", { class: "grow" }, el("strong", { dir: "auto" }, name), el("p", null, el("span", { class: "rule-what", dir: "auto" }, ruleTarget(rule).text), " ", ruleSentence(rule, cfg))),
           button("Edit", () => { editing = key; openForm = null; draw(state.config); list.querySelector(".editing select")?.focus(); }, { data: { edit: key }, "aria-label": "Edit " + name }));
       }));
       if (!rules.length) list.appendChild(el("li", { class: "quiet" }, "No limits yet."));
@@ -1593,6 +1812,19 @@
       ...inGroup(g).map((a) => [a.id, a.label])],
   }));
 
+  // A list of labels that keeps up when they change, even in a form that is open.
+  function labelSelect(options, value) {
+    const node = select(options(), value, { "data-labels": true });
+    node.refill = () => {
+      const was = node.value;
+      node.replaceChildren(...select(options()).childNodes);
+      node.value = was;
+      if (node.selectedIndex < 0) node.value = countedAs(was);
+      if (node.selectedIndex < 0) node.selectedIndex = 0;
+    };
+    return node;
+  }
+
   // "8:00" works in the file, but a time field only takes "08:00".
   const timeValue = (text) => (/^\d:\d\d$/.test(text || "") ? "0" + text : text || "");
 
@@ -1603,8 +1835,8 @@
     const closes = rule ? rule.mode !== "remind" && rule.action === "close" : false;
     const groupValue = (id) => ({ work: "focus", play: "chill" })[id] || id;
 
-    const kind = select([["group", "A group or activity"], ["app", "An app"], ["category", "A category"], ["title", "Words in the title"], ["pattern", "A pattern (advanced)"]], start.kind);
-    const group = select(countsAs("rule"), start.kind === "group" ? groupValue(start.value) : undefined);
+    const kind = select([["group", "A group or label"], ["app", "An app"], ["category", "A category"], ["title", "Words in the title"], ["pattern", "A pattern (advanced)"]], start.kind);
+    const group = labelSelect(() => countsAs("rule"), start.kind === "group" ? groupValue(start.value) : undefined);
     const apps = state.apps.map((a) => [a.app, a.name]);
     if (start.kind === "app" && !apps.some(([a]) => a === start.value)) apps.unshift([start.value, start.value]);
     const app = select(apps, start.kind === "app" ? start.value : undefined);
@@ -1800,7 +2032,7 @@
         const line = (label, text) => (text ? el("p", { class: "pattern" }, label + " ", el("code", { title: text }, text)) : null);
         return el("li", { class: "rule" }, swatch(labelInfo(groupId(c.group) || "neutral", c.activity && groupId(c.activity)).color),
           el("div", { class: "grow" }, el("strong", { dir: "auto" }, categoryName(c.name)),
-            el("p", null, groupInfo(groupId(c.group)).label + (c.activity ? ", " + byId(groupId(c.activity)).label : "") + ". Priority " + (c.priority ?? 0) + (c.ambiguous ? ". Only a hint" : "")),
+            el("p", null, groupInfo(groupId(c.group)).label + (c.activity ? ", " + inline(byId(groupId(c.activity)).label) : "") + ". Priority " + (c.priority ?? 0) + (c.ambiguous ? ". Only a hint" : "")),
             line("App", c.appRegex), line("Title", c.titleRegex)),
           button("Edit", () => { editing = key; openForm = null; draw(state.config); list.querySelector(".editing input")?.focus(); }, { data: { edit: key }, "aria-label": "Edit " + categoryName(c.name) }));
       }));
@@ -1815,7 +2047,7 @@
 
   function categoryForm(cat, done) {
     const name = el("input", { type: "text", class: "input", value: cat?.name || "", placeholder: "Focus > Design", autocomplete: "off", maxlength: 80 });
-    const as = select(countsAs("category"), cat ? (cat.activity && groupId(cat.activity)) || groupId(cat.group) || "neutral" : "work");
+    const as = labelSelect(() => countsAs("category"), cat ? (cat.activity && groupId(cat.activity)) || groupId(cat.group) || "neutral" : "work");
     const priority = stepper({ min: 0, max: 999, step: 5, label: "Priority" });
     priority.input.value = String(cat?.priority ?? 85);
     const appRe = el("input", { type: "text", class: "input code", value: cat?.appRegex || "", placeholder: "(?i)^(figma|blender)$", autocomplete: "off", spellcheck: "false" });
@@ -1898,32 +2130,9 @@
       copy,
       wipe("Delete today", "Earlier days and your labels stay.", "today", "Delete", "Delete today?", "Today is deleted"),
       wipe("Delete all history", "Every day and session. Your labels stay.", "history", "Delete", "Delete every day?", "All history is deleted"),
-      wipe("Forget my labels", "Guessing starts again from the built-in words. Your history stays.", "model", "Forget", "Forget every label?", "Your labels are forgotten"),
-      wipe("Delete everything", "All history and all labels. Settings stay.", "all", "Delete", "Delete it all?", "Everything is deleted"),
+      wipe("Forget my answers", "Guessing starts again from the built-in words. Your history stays.", "model", "Forget", "Forget every answer?", "Your answers are forgotten"),
+      wipe("Delete everything", "All history and all your answers. Settings stay.", "all", "Delete", "Delete it all?", "Everything is deleted"),
     ];
-  }
-
-  // Marks the section being read in the side list.
-  function watchSections() {
-    const links = [...document.querySelectorAll(".side a")];
-    const mark = () => {
-      if (state.view !== "settings") return;
-      const line = window.innerHeight * 0.3;
-      const atEnd = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4;
-      const all = [...document.querySelectorAll(".group")];
-      const now = atEnd ? all[all.length - 1] : all.filter((s) => s.getBoundingClientRect().top <= line).pop() || all[0];
-      for (const a of links) {
-        const on = "set-" + a.dataset.section === now.id;
-        if (on && a.getAttribute("aria-current") !== "true") {
-          const side = a.parentNode;
-          if (side.scrollWidth > side.clientWidth) side.scrollLeft = a.offsetLeft - side.offsetLeft - 24;
-        }
-        a.setAttribute("aria-current", String(on));
-      }
-    };
-    window.addEventListener("scroll", mark, { passive: true });
-    window.addEventListener("hashchange", mark);
-    mark();
   }
 
   // ---------- Moving around ----------
@@ -1946,11 +2155,21 @@
         loadTrends();
       }
     }
-    const target = view === "settings" && section ? $("set-" + section) : null;
-    if (target) {
-      target.scrollIntoView();
-      target.focus({ preventScroll: true });
-    }
+    if (view === "settings") openSection(section, first);
+  }
+
+  // "#settings" alone means the section used last, and the address then says which one that is.
+  function openSection(id, first) {
+    const known = SECTIONS.some(([name]) => name === id);
+    const section = known ? id : state.section || SECTIONS[0][0];
+    const address = "#settings/" + section;
+    if (!known) window.history.replaceState(null, "", address);
+    document.querySelector(".tab[data-view=settings]").setAttribute("href", address);
+    if (section !== state.section) window.scrollTo(0, 0);
+    state.section = section;
+    showSection();
+    // The tab at the top keeps the keyboard. A link in the page hands it to what it opened.
+    if (!first && !document.activeElement?.closest(".tabs")) $("set-" + section)?.focus({ preventScroll: true });
   }
 
   function wire() {
@@ -1964,10 +2183,12 @@
     document.addEventListener("keydown", (evt) => {
       if (evt.key === "Escape") closeGuide();
     });
-    $("guide").addEventListener("focusout", (evt) => {
-      const to = evt.relatedTarget; // Nothing, when another window is in front.
-      if (to && to !== $("btn-guide") && !$("guide").contains(to)) closeGuide();
-    });
+    for (const node of [$("guide"), $("btn-guide")]) {
+      node.addEventListener("focusout", (evt) => {
+        const to = evt.relatedTarget; // Nothing, when another window is in front.
+        if (to && to !== $("btn-guide") && !$("guide").contains(to)) closeGuide();
+      });
+    }
     document.addEventListener("pointerdown", (evt) => {
       if (!$("menu").contains(evt.target) && !menuAnchor?.contains(evt.target)) closeMenu();
       if (!$("guide").contains(evt.target) && !$("btn-guide").contains(evt.target)) closeGuide();
@@ -1994,12 +2215,8 @@
     beat();
     window.setInterval(beat, 15000);
     for (const view of VIEWS) append($("view-" + view), loading());
-    await Promise.all([
-      loadTheme().catch(() => {}),
-      api("/api/activities").then((data) => { state.groups = data.groups; state.activities = data.activities; }).catch(() => {}),
-    ]);
+    await loadTheme().catch(() => {});
     await refresh();
-    route();
   }
 
   document.addEventListener("DOMContentLoaded", init);
