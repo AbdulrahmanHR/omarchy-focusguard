@@ -38,6 +38,8 @@ from focusguard_core import (  # noqa: E402
     activity_in_name,
     LimitEvaluator,
     PlayBank,
+    clean_limit_repeat,
+    clean_warnings,
     ensure_config,
     is_in_schedule,
     is_private_window,
@@ -46,6 +48,7 @@ from focusguard_core import (  # noqa: E402
     normalize_group,
     redact_title_if_private,
     rule_matches,
+    save_config,
 )
 from focusguard_ml import PersonalClassifier, extract_features  # noqa: E402
 
@@ -1821,7 +1824,122 @@ class TestDaemonLearning(unittest.TestCase):
             self.show("mpv", "Film")
             for second in range(0, 1800, 20):
                 self.assertEqual(at(second), 0)
-            self.assertEqual(note.call_count, 3, "one minute left, reached, and once more after a quarter of an hour")
+            self.assertEqual(note.call_count, 4, "one minute left, reached at one minute, and again at 11 and 21 minutes")
+
+    VIDEO = {"id": "v", "name": "Video", "matchType": "app", "pattern": "^mpv$", "dailyMinutes": 1, "action": "notify"}
+
+    def restarted(self, now: float) -> None:
+        """Stop, and start again at this time with nothing but what was stored."""
+        self.daemon.coach.save(self.mod.time.time())
+        for kept in (self.daemon.last_notify_at, self.daemon.least_left, self.daemon.close_from, self.daemon.limit_left):
+            kept.clear()
+        self.daemon.coach = Coach(self.daemon.store.conn, self.daemon.config["coach"], now)
+        self.daemon._restore_timers(now)
+
+    def test_how_often_a_used_up_limit_reminds_is_a_setting(self) -> None:
+        for every, times in ((5, 6), (10, 3), (30, 1), (0, 1)):
+            for limit in (self.VIDEO, {**self.VIDEO, "mode": "block"}):
+                with self.subTest(every=every, mode=limit.get("mode")):
+                    self.daemon.last_notify_at.clear()
+                    self.daemon.store.conn.execute("DELETE FROM spans")
+                    with self.limits_at(limit, limitRepeatMinutes=every, warningsMinutes=[]) as (at, note):
+                        self.show("mpv", "Film")
+                        for second in range(60, 60 + 1800, 20):
+                            self.assertEqual(at(second), 0)
+                        self.assertEqual(note.call_count, times)
+
+    def test_once_a_day_holds_over_restarts_and_ends_at_midnight(self) -> None:
+        with self.limits_at({**self.VIDEO, "mode": "block"}, limitRepeatMinutes=0) as (at, note):
+            self.show("mpv", "Film")
+            at(0)
+            self.assertEqual(note.call_count, 1)
+            for second in (30, 2000, 9 * 3600, 10 * 3600):  # a quick restart, and long ones
+                at(second - 10)
+                self.restarted(self.mod.time.time() + 10)
+                at(second)
+            self.assertEqual(note.call_count, 1)
+            midnight = self.mod.local_day_bounds(self.mod.time.time())[1] - self.mod.time.time() + 10 * 3600
+            at(midnight + 1)
+            at(midnight + 60)
+            self.restarted(self.mod.time.time() + 3000)
+            at(midnight + 3060)
+            self.assertEqual(note.call_count, 2, "the next day it says so once more")
+
+    def test_a_long_pause_keeps_only_that_a_limit_was_used_up(self) -> None:
+        now = time.time()
+        self.daemon.last_notify_at.update({"v|exceeded": now - 1000, "g|exceeded-closing": now - 1000, "g|warn-300": now - 1000})
+        self.daemon.close_from["g"] = (now - 1000, now - 700)
+        self.restarted(now + 1000)
+        self.assertEqual((list(self.daemon.last_notify_at), self.daemon.close_from), (["v|exceeded"], {}))
+
+    def test_closing_does_not_follow_the_reminder_setting(self) -> None:
+        def story(every):
+            self.daemon.last_notify_at.clear()
+            self.daemon.last_close_at.clear()
+            self.daemon.store.conn.execute("DELETE FROM spans")
+            with self.limits_at({"id": "g", "name": "Games", "matchType": "app", "pattern": "^zxqv$", "dailyMinutes": 60},
+                                limitRepeatMinutes=every) as (at, note):
+                self.daemon.close_from.clear()
+                self.daemon.limit_left.clear()
+                self.show("zxqv", "Zxqv")
+                closed = [at(second) for second in range(1, 900, 10)]
+                return closed, [c[0][1] for c in note.call_args_list]
+
+        closed, said = story(10)
+        self.assertEqual(closed.index(1), 30, "five minutes after it was told")
+        self.assertIn("closes in 5 min", said[0])
+        for every in (0, 5, 60):
+            self.assertEqual(story(every), (closed, said), every)
+
+    def test_changing_the_warning_times_does_not_pile_up_warnings(self) -> None:
+        with self.limits_at({"id": "g", "name": "Games", "matchType": "app", "pattern": "^steam$", "dailyMinutes": 10}) as (at, note):
+            self.daemon.store.conn.execute("DELETE FROM spans")
+            self.show("steam", "Steam")
+            at(0)
+
+            def choose(second, *times):
+                save_config({**self.daemon.config, "warningsMinutes": list(times)}, self.daemon.config_path)
+                self.assertEqual(at(second, {"cmd": "reload"}), 0)
+                return note.call_count
+
+            told = [choose(120 + i, *times) for i, times in enumerate(([30, 1], [15, 1], [10, 1], [15, 1], [15, 3], [5, 3]))]
+            self.assertEqual(told, [1] * 6, "eight minutes left is said once")
+            at(301)
+            self.assertEqual(note.call_count, 2, "a time that is still to come is not lost")
+            choose(302, 5, 1)
+            at(541)
+            self.assertEqual([c[0][1] for c in note.call_args_list], [f"Games: {n}m remaining" for n in (8, 5, 1)])
+            self.assertEqual((at(599), at(601)), (0, 1))
+
+    def test_broken_times_in_the_file_fall_back(self) -> None:
+        nan, inf = float("nan"), float("inf")
+        for raw, want in (
+            (None, [5, 1]), ("5", [5, 1]), (["x"], [5, 1]), ([nan], [5, 1]), ([inf], [5, 1]), ([10**400], [5, 1]), ([True], [5, 1]),
+            ([1, "x", 7, 7, 2.5], [7, 2.5, 1]), ([], []), ([0], []), ([-3], []),
+        ):
+            self.assertEqual(clean_warnings(raw), want, raw)
+        for raw in (None, "5", [], True, nan, inf, -inf, -5, 0.5, 1441, 10**400):
+            self.assertEqual(clean_limit_repeat(raw), 10, raw)
+        self.assertEqual([clean_limit_repeat(n) for n in (0, 1, 7.5, 1440)], [0, 1, 7, 1440])
+
+        with self.limits_at(self.VIDEO) as (at, note):
+            self.show("mpv", "Film")
+            for bad in ("x", [None], nan, inf, 10**400, {}):
+                save_config({**self.daemon.config, "limitRepeatMinutes": bad, "warningsMinutes": bad, "coach": {"driftMinutes": bad, "driftAgainMinutes": bad}},
+                            self.daemon.config_path)
+                at(100, {"cmd": "reload"})
+                self.assertEqual(self.daemon.config["limitRepeatMinutes"], 10)
+            self.assertEqual(note.call_count, 1)
+
+    def test_an_old_config_gets_the_default_times(self) -> None:
+        cfg = dict(self.daemon.config)
+        del cfg["limitRepeatMinutes"]
+        cfg["coach"] = {"nudgeMinutes": 45}
+        save_config(cfg, self.daemon.config_path)
+        self.daemon._handle_command({"cmd": "reload"})
+        self.assertEqual(self.daemon.config["limitRepeatMinutes"], 10)
+        coach = self.daemon.coach.settings
+        self.assertEqual([coach[k] for k in ("nudgeMinutes", "driftEnabled", "driftMinutes", "driftAgainMinutes")], [45, True, 2, 10])
 
     def test_a_limit_that_warned_closes_on_time(self) -> None:
         noon = dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
@@ -2191,6 +2309,41 @@ class TestCoach(unittest.TestCase):
             kinds += self.spend(5 / 60)
         self.assertLessEqual(kinds.count("drift"), 2)
 
+    def test_drift_times_are_settings_and_apply_at_once(self) -> None:
+        self.coach.settings = clean_settings({"focusMinutes": 240, "driftMinutes": 5, "driftAgainMinutes": 30})
+        self.coach.start(self.now)
+        self.assertEqual(self.spend(4.9, "play"), [])
+        self.assertEqual(self.spend(0.2, "play"), ["drift"])
+        self.assertEqual(self.spend(30, "play"), [], "once for each drift")
+        self.spend(2)
+        self.assertEqual(self.spend(6, "play"), ["drift"])
+        self.spend(2)
+        self.assertEqual(self.spend(21, "play"), [], "too soon after the last one")
+        self.coach.settings["driftAgainMinutes"] = 5
+        self.assertEqual(self.spend(0.1, "play"), ["drift"])
+
+    def test_no_drift_reminder_when_it_is_off(self) -> None:
+        self.coach.settings = clean_settings({"focusMinutes": 25, "driftEnabled": False})
+        self.coach.start(self.now)
+        self.coach.observe(self.now, "play", False)
+        self.assertIsNone(self.coach.next_wakeup(self.now))
+        self.assertEqual(self.spend(20, "play"), [])
+        self.assertEqual(self.store.query_coach(1, self.now)["sessions"]["driftSec"], 1200)
+        self.coach.away_since(self.now, self.now - 300)
+        self.assertEqual(round(self.coach.drift_sec), 900, "nobody was there")
+        self.assertEqual(self.spend(25), ["break"])
+
+    def test_the_wait_for_the_next_drift_reminder_outlives_a_long_pause(self) -> None:
+        self.coach.settings = clean_settings({"driftAgainMinutes": 60})
+        self.coach.start(self.now)
+        self.assertEqual(self.spend(3, "play"), ["drift"])
+        self.coach.stop(self.now)
+        self.now += 1800
+        self.coach = Coach(self.store.conn, self.coach.settings, self.now)
+        self.coach.start(self.now)
+        self.assertEqual(self.spend(20, "play"), [])
+        self.assertEqual(self.spend(10, "play"), ["drift"])
+
     def test_not_now_and_stop_keep_the_sitting_time(self) -> None:
         self.assertEqual(self.spend(31, "neutral"), ["nudge"])
         self.coach.dismiss(self.now)
@@ -2232,6 +2385,11 @@ class TestCoach(unittest.TestCase):
         got = clean_settings({"focusMinutes": 9999, "breakMinutes": "x", "nudgeEnabled": "yes", "standMinutes": True})
         self.assertEqual((got["focusMinutes"], got["breakMinutes"], got["nudgeEnabled"], got["standMinutes"]), (240, 10, True, 60))
         self.assertEqual(clean_settings(None)["nudgeMinutes"], 30)
+        for bad in ("x", None, True, [], float("nan"), float("inf")):
+            got = clean_settings({"driftEnabled": "no", "driftMinutes": bad, "driftAgainMinutes": bad})
+            self.assertEqual((got["driftEnabled"], got["driftMinutes"], got["driftAgainMinutes"]), (True, 2, 10), bad)
+        got = clean_settings({"driftMinutes": 0, "driftAgainMinutes": 10**400})
+        self.assertEqual((got["driftMinutes"], got["driftAgainMinutes"]), (1, 60))
 
 
 class TestAnalyticsAndRelabel(unittest.TestCase):

@@ -63,7 +63,8 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
 6. **The model decides, but never closes a window alone:** `Classifier.decide()` is the only place that ranks label, keyword, app rule, model, and title rule. A category ending in ` > AI Learned` with source `ml` is limited to reminders. So is a limit on an activity the model guessed, or on a game only the system recognised.
 7. **An update never spends today's limits:** time from before an update that changed how windows are decided stays as it was counted. Use `ActivityStore.rescore_from()`, not midnight, when deciding today's windows again.
 8. **Removing a label never rewrites history, and never surprises:** a label that a limit or a category the user wrote names cannot be removed; an `app-label:` category keeps its raw id and resolves like history. Any change of labels makes closing limits warn again, over a restart too, and a block warns first about windows the change brought into it (`_warn_again_after_labels()`). A user label's id matches a limit only where the pattern spells it out.
-9. **Subprocess safety:** Pass argv lists (`shell=False` default) to `subprocess`—never shell interpolation.
+9. **Notification settings only move notifications:** `warningsMinutes`, `limitRepeatMinutes`, and the reminders in `coach` never close a window or change the wait before one closes. The notice that a window is about to close has its own fixed times. Clean `warningsMinutes` where it is used (`clean_warnings()`), so what the user wrote in the file stays.
+10. **Subprocess safety:** Pass argv lists (`shell=False` default) to `subprocess`—never shell interpolation.
 
 ## Versioning & Release Workflow
 

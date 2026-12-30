@@ -273,6 +273,29 @@ def clean_afk_timeout(raw: Any) -> int:
     return int(max(10, min(3600, raw)))
 
 
+DEFAULT_WARNINGS_MINUTES = (5, 1)
+DEFAULT_LIMIT_REPEAT_MINUTES = 10  # 0: once a day
+
+
+def clean_warnings(raw: Any) -> List[float]:
+    """Minutes before a limit runs out at which it warns, longest first.
+
+    Not done in ensure_config(), so what the user wrote in the file stays there.
+    """
+    if not isinstance(raw, (list, tuple)):
+        return list(DEFAULT_WARNINGS_MINUTES)
+    numbers = [m for m in raw if isinstance(m, (int, float)) and not isinstance(m, bool) and m <= 1440]
+    good = sorted({float(m) for m in numbers if m > 0}, reverse=True)
+    return good if good or len(numbers) == len(raw) else list(DEFAULT_WARNINGS_MINUTES)
+
+
+def clean_limit_repeat(raw: Any) -> int:
+    """Minutes until a used-up limit that only reminds does so again; 0 is once a day."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not (raw == 0 or 1 <= raw <= 1440):
+        return DEFAULT_LIMIT_REPEAT_MINUTES
+    return int(raw)
+
+
 def ensure_config(
     config_path: Optional[Path] = None,
     default_config_path: Optional[Path] = None,
@@ -337,6 +360,7 @@ def ensure_config(
         merged["privacy"] = priv_cfg
     merged["presence"] = clean_presence(merged.get("presence"))
     merged["afkTimeoutSeconds"] = clean_afk_timeout(merged.get("afkTimeoutSeconds"))
+    merged["limitRepeatMinutes"] = clean_limit_repeat(merged.get("limitRepeatMinutes"))
     use_labels(merged)
     return merged
 

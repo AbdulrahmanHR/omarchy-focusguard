@@ -5,6 +5,15 @@ All notable changes to FocusGuard (`abdo.focusguard`) will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.1] - 2026-12-30
+
+### Added
+- **Notifications:** a page in Settings to choose when each one comes: the two warnings before a limit runs out, how often a used-up limit reminds you again (or only once a day), and the reminders to do something useful, to get up, and to come back when you drift in a session. The last one can now be switched off too.
+
+### Changed
+- A used-up limit that only reminds repeats every 10 minutes instead of every 15.
+- *Sessions and reminders* in Settings is now *Focus sessions*, with only the two lengths. The reminders moved to *Notifications*.
+
 ## [1.8.0] - 2026-12-30
 
 ### Added

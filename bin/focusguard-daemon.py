@@ -38,6 +38,7 @@ from focusguard_core import (  # noqa: E402
     Classifier,
     LimitEvaluator,
     PlayBank,
+    clean_warnings,
     config_lock,
     ensure_config,
     group_rule_matches,
@@ -67,8 +68,10 @@ from focusguard_presence import AWAY, Gamepads, Presence, gather  # noqa: E402
 STATUS_REFRESH_SECONDS = 60.0
 # How long a window stays open when its limit is reached without a warning before.
 CLOSE_GRACE_SECONDS = 300.0
-# How long before the same warning, or the same reminder, may be sent again.
+# How long before the same warning may be sent again.
 REPEAT_SECONDS = 900.0
+# How long a reminder of a used-up limit is remembered over a restart: a day, even one with an extra hour.
+REMINDED_SECONDS = 90000.0
 # This much time earned or given back is worth a new warning.
 REARM_SECONDS = 120.0
 LIMIT_JUMP_SECONDS = 5.0  # a change that takes more than this from a limit is a surprise
@@ -606,7 +609,12 @@ class FocusGuardDaemon:
     def _restore_timers(self, now: float) -> None:
         extra = self.coach.extra if isinstance(self.coach.extra, dict) else {}
         try:
-            self.last_notify_at.update({str(k): float(v) for k, v in extra.get("notified", {}).items() if now - float(v) < 3600.0})
+            # After a long pause everything starts afresh, except that a limit that said it is used up has said so.
+            for notified, kept in ((extra.get("notified", {}), 3600.0), ((self.coach.old_extra or {}).get("notified", {}), 0.0)):
+                self.last_notify_at.update({
+                    str(k): float(v) for k, v in notified.items()
+                    if now - float(v) < (REMINDED_SECONDS if str(k).endswith(("|exceeded", "|blocked")) else kept)
+                })
             self.snoozed_until.update({str(k): float(v) for k, v in extra.get("snoozed", {}).items() if float(v) > now})
             self.least_left.update({str(k): float(v) for k, v in extra.get("leastLeft", {}).items()})
             self.close_from.update({str(k): (float(told), float(at)) for k, (told, at) in extra.get("closeFrom", {}).items()})
@@ -646,6 +654,16 @@ class FocusGuardDaemon:
     def _forget_warnings(self, rule_key: str) -> None:
         for note in [n for n in self.last_notify_at if n.startswith(f"{rule_key}|warn-")]:
             del self.last_notify_at[note]
+
+    def _keep_warnings_told(self, now: float) -> None:
+        """After the warning times changed: a limit that warned a moment ago does not warn again for a time already passed."""
+        steps = sorted(m * 60.0 for m in clean_warnings(self.config.get("warningsMinutes")))
+        for note, sent in list(self.last_notify_at.items()):
+            rule_key, warned, _ = note.rpartition("|warn-")
+            passed = [step for step in steps if step >= self.least_left.get(rule_key, float("inf"))]
+            if warned and passed and now - sent < CLOSE_GRACE_SECONDS:
+                told = f"{rule_key}|warn-{passed[0]:g}"
+                self.last_notify_at[told] = max(sent, self.last_notify_at.get(told, 0.0))
 
     def _warn_afresh(self, rule: Dict[str, Any], limit_key: str) -> None:
         """If labels changed since the user last heard of this timer, start its warning and its five minutes over."""
@@ -861,6 +879,7 @@ class FocusGuardDaemon:
 
         _, pb = self._today_summary_with_live(now)
         now_dt = _dt.datetime.fromtimestamp(now)
+        warnings = clean_warnings(self.config.get("warningsMinutes"))
         known_used: Dict[int, float] = {}
 
         def used(rule: Dict[str, Any]) -> float:
@@ -881,7 +900,7 @@ class FocusGuardDaemon:
             play_bank_remaining_sec=pb["remaining_sec"],
             enforcement_mode=str(self.config.get("enforcementMode", "enforce")),
             snoozed_until_map=self.snoozed_until,
-            warnings_minutes=self.config.get("warningsMinutes", [5, 1]),
+            warnings_minutes=warnings,
             play_bank_enabled=bool(pb["enabled"]),
             may_close=self._may_close,
         )
@@ -933,7 +952,7 @@ class FocusGuardDaemon:
             if status == "warn":
                 # One warning for each time in the settings, not one a minute. Earning
                 # a little back does not start them over.
-                steps = sorted(float(m) * 60.0 for m in self.config.get("warningsMinutes") or [5, 1] if float(m) > 0)
+                steps = sorted(m * 60.0 for m in warnings)
                 passed = [step for step in steps if step >= decision["remaining_sec"]]
                 reached = passed[0] if passed else steps[-1]
                 buckets = [f"warn-{step:g}" for step in steps if step <= reached]
@@ -941,12 +960,16 @@ class FocusGuardDaemon:
                 urgency = "normal"
             else:
                 buckets = [f"{status}-closing" if closes_in > 0 else status]
-                cooldown = CLOSE_GRACE_SECONDS if closes_in > 0 else 60.0 if decision["should_close"] else REPEAT_SECONDS
+                cooldown = CLOSE_GRACE_SECONDS if closes_in > 0 else 60.0
+                if not decision["should_close"]:
+                    cooldown = self.config["limitRepeatMinutes"] * 60.0
                 urgency = "critical"
 
             note_id = self._rule_key(matched)
             last_sent = max(self.last_notify_at.get(f"{note_id}|{bucket}", 0.0) for bucket in buckets)
-            if now - last_sent >= cooldown:
+            # Without a time to repeat after, a reminder comes once a day.
+            due = now - last_sent >= cooldown if cooldown else last_sent < local_day_bounds(now)[0]
+            if due:
                 self.last_notify_at[f"{note_id}|{buckets[-1]}"] = now
                 _send_notification(
                     f"FocusGuard: {rule_name}",
@@ -1396,6 +1419,8 @@ class FocusGuardDaemon:
             self.history_version = -1
             self._warn_again_after_labels(before.get("activities"))
             self._keep_timers()
+        if before.get("warningsMinutes") != self.config.get("warningsMinutes"):
+            self._keep_warnings_told(time.time())
 
     def _config_readable(self) -> bool:
         try:

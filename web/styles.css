@@ -410,6 +410,7 @@ button.app-open:hover .icon-chevron { color: var(--fg); }
 .side a:hover { color: var(--fg); background: var(--surface); }
 .side a[aria-current=true] { color: var(--fg); background: var(--chosen); }
 .group > h2 { font-size: 20px; padding-bottom: 8px; border-bottom: 1px solid var(--edge); }
+.group > h3 { padding-top: 24px; font-size: 17px; }
 @media (min-width: 960px) {
   .settings { grid-template-columns: 190px minmax(0, 720px); gap: 56px; }
   .side { flex-direction: column; align-self: start; top: 86px; margin: 0; padding: 0; border: 0; overflow: visible; }

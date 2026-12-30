@@ -536,7 +536,7 @@
     today: "The bars show when you focused and when you chilled. If the label beside an app is wrong, press it and pick another.",
     trends: "How your week or month went. There is nothing to do here.",
     teach: "Answer as many or as few as you like. Each answer makes later guesses better.",
-    settings: "Only for when something bothers you. Sessions, Sounds, Labels and Limits are the ones worth knowing.",
+    settings: "Only for when something bothers you. Notifications, Sounds, Labels and Limits are the ones worth knowing.",
   };
 
   function closeGuide() {
@@ -1367,7 +1367,8 @@
   }
 
   const SECTIONS = [
-    ["sessions", "Sessions and reminders", sessionsSettings],
+    ["sessions", "Focus sessions", sessionsSettings],
+    ["notifications", "Notifications", notificationSettings],
     ["sounds", "Sounds", soundSettings],
     ["labels", "Labels", labelSettings],
     ["limits", "Limits", limitSettings],
@@ -1408,14 +1409,76 @@
   }
 
   function sessionsSettings() {
-    const off = (key) => (cfg) => cfg.coach?.[key] === false;
     return [
       numberRow("coach.focusMinutes", "Focus for", "Pauses while you chill or are away.", 50, { min: 5, max: 240, step: 5, unit: "min" }),
       numberRow("coach.breakMinutes", "Then rest for", "", 10, { min: 1, max: 60, step: 5, unit: "min" }),
+    ];
+  }
+
+  // The times a limit warns at, longest first, read like the daemon reads them.
+  function warningTimes(cfg) {
+    const raw = cfg.warningsMinutes;
+    if (!Array.isArray(raw)) return [5, 1];
+    const numbers = raw.filter((m) => typeof m === "number" && m <= 1440);
+    const good = [...new Set(numbers.filter((m) => m > 0))].sort((a, b) => b - a);
+    return good.length || numbers.length === raw.length ? good : [5, 1];
+  }
+
+  // Two rows, one setting: the second warning is always closer to the end than the first.
+  function warningRows() {
+    const times = [30, 15, 10, 5, 3, 2, 1];
+    const text = (m) => plural(m, "minute");
+    const make = (label, hint) => {
+      const id = "set-" + ++settingId;
+      const input = select([], undefined, { id });
+      return [input, row(label, hint, input, id)];
+    };
+    const [first, firstRow] = make("First warning before a limit runs out", " ");
+    const [second, secondRow] = make("Second warning", "");
+    const more = firstRow.querySelector(".quiet");
+    let dropped = 0; // The second warning that had to go when the first became the shortest there is.
+    const fill = (input, options, value) => {
+      const all = [...new Set([...options, value])].sort((a, b) => (b || -1) - (a || -1));
+      clear(input, all.map((m) => el("option", { value: m }, m ? text(m) : input === first ? "None" : "Off")));
+      input.value = String(value);
+    };
+    const save = (node) => node.save(() => saveConfig(change("warningsMinutes", [Number(first.value), Number(second.value)].filter(Boolean))));
+    first.addEventListener("change", () => {
+      const top = Number(first.value);
+      const was = Number(second.value) || dropped;
+      const next = was < top ? was : top > 1 ? 1 : 0;
+      dropped = next ? 0 : was;
+      fill(second, [...times.filter((m) => m < top), 0], next);
+      save(firstRow);
+    });
+    second.addEventListener("change", () => save(secondRow));
+    syncers.push((cfg) => {
+      const [top = 0, next = 0, ...rest] = warningTimes(cfg);
+      if (next || top !== 1) dropped = 0;
+      fill(first, times, top);
+      fill(second, [...times.filter((m) => m < top), 0], next);
+      second.disabled = top <= 1 && !next;
+      more.hidden = !rest.length;
+      more.textContent = "Your config file also has " + rest.join(" and ") + " min. A change here removes " + (rest.length > 1 ? "those." : "that.");
+    });
+    return [firstRow, under(secondRow)];
+  }
+
+  function notificationSettings() {
+    const off = (key) => (cfg) => cfg.coach?.[key] === false;
+    return [
+      el("h3", null, "Limits"),
+      ...warningRows(),
+      selectRow("limitRepeatMinutes", "When a limit is used up, remind me", "Only for limits that do not close the window.", 10, [5, 10, 15, 30, 60, 0],
+        (m) => (m === 60 ? "Every hour" : m ? "Every " + m + " minutes" : "Once a day")),
+      el("h3", null, "Focus reminders"),
       switchRow("coach.nudgeEnabled", "Remind me to do something useful", "", true),
       under(numberRow("coach.nudgeMinutes", "After this long without focus", "", 30, { min: 5, max: 240, step: 5, unit: "min" }, off("nudgeEnabled"))),
       switchRow("coach.standEnabled", "Remind me to get up", "", true),
       under(numberRow("coach.standMinutes", "After this long without a pause", "", 60, { min: 15, max: 240, step: 5, unit: "min" }, off("standEnabled"))),
+      switchRow("coach.driftEnabled", "Remind me when I drift in a session", "", true),
+      under(numberRow("coach.driftMinutes", "After this much chill", "", 2, { min: 1, max: 30, unit: "min" }, off("driftEnabled"))),
+      under(numberRow("coach.driftAgainMinutes", "At most once every", "", 10, { min: 5, max: 60, step: 5, unit: "min" }, off("driftEnabled"))),
     ];
   }
 

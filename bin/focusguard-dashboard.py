@@ -856,6 +856,8 @@ COACH_MINUTE_RANGES: Dict[str, Tuple[int, int]] = {
     "breakMinutes": (1, 60),
     "nudgeMinutes": (5, 240),
     "standMinutes": (15, 240),
+    "driftMinutes": (1, 30),
+    "driftAgainMinutes": (5, 60),
     "soundVolume": (5, 100),
 }
 
@@ -869,7 +871,7 @@ def _validate_coach_config(coach: Any) -> Optional[str]:
         val = coach[key]
         if isinstance(val, bool) or not isinstance(val, int) or not (low <= val <= high):
             return f"Config 'coach.{key}' must be a whole number between {low} and {high}."
-    for key in ("nudgeEnabled", "standEnabled", "soundEnabled"):
+    for key in ("nudgeEnabled", "standEnabled", "driftEnabled", "soundEnabled"):
         if key in coach and not isinstance(coach[key], bool):
             return f"Config 'coach.{key}' must be a boolean."
     if not isinstance(coach.get("soundProfile", ""), str):
@@ -928,6 +930,8 @@ def _validate_new_values(data: Dict[str, Any]) -> Optional[str]:
     warnings = data.get("warningsMinutes", [])
     if not isinstance(warnings, list) or len(warnings) > 10 or not all(number(m, 0, 1440) for m in warnings):
         return "Config 'warningsMinutes' must be a list of up to 10 numbers between 0 and 1440."
+    if not whole(data.get("limitRepeatMinutes", 0), 0, 1440):
+        return "Config 'limitRepeatMinutes' must be a whole number between 0 and 1440."
     if not number(data.get("snoozeMinutes", 5), 1, 1440):
         return "Config 'snoozeMinutes' must be a number between 1 and 1440."
     if data.get("enforcementMode", "remind") not in VALID_ENFORCEMENT_MODES:

@@ -18,17 +18,21 @@ DEFAULTS: Dict[str, Any] = {
     "nudgeMinutes": 30,
     "standEnabled": True,
     "standMinutes": 60,
+    "driftEnabled": True,
+    "driftMinutes": 2,  # leisure inside a session before a reminder
+    "driftAgainMinutes": 10,  # at most one drift reminder in this long
     "soundEnabled": True,
     "soundVolume": 60,  # for outputs without their own in soundVolumes
     "soundVolumes": {},  # output id -> {"name", "volume"}
     "soundProfile": "gentle",
 }
-LIMITS = {"focusMinutes": (5, 240), "breakMinutes": (1, 60), "nudgeMinutes": (5, 240), "standMinutes": (15, 240), "soundVolume": (5, 100)}
+LIMITS = {
+    "focusMinutes": (5, 240), "breakMinutes": (1, 60), "nudgeMinutes": (5, 240), "standMinutes": (15, 240),
+    "driftMinutes": (1, 30), "driftAgainMinutes": (5, 60), "soundVolume": (5, 100),
+}
 KINDS = ("nudge", "stand", "drift", "break", "resume")
 
-DRIFT_SEC = 120.0  # leisure inside a session before a reminder
 BACK_SEC = 60.0  # time off leisure that ends a drift
-DRIFT_AGAIN_SEC = 600.0  # at most one drift reminder in this long
 SLEEP_SEC = 60.0  # a gap between the clocks this long is the computer sleeping
 HOLD_SEC = 60.0  # how often to look again while reminders cannot be seen
 FOCUS_RUN_SEC = 120.0  # focus that counts as "did something useful"
@@ -85,7 +89,7 @@ def clean_settings(raw: Any) -> Dict[str, Any]:
                 out[key] = value if isinstance(value, bool) else default
             elif isinstance(default, str):
                 out[key] = value if isinstance(value, str) and 0 < len(value) <= 64 else default
-            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            elif isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < float("inf"):
                 low, high = LIMITS[key]
                 out[key] = int(max(low, min(high, value)))
     return out
@@ -110,6 +114,7 @@ class Coach:
         self.hold_until = 0.0
         # Other timers the tracker wants kept across a restart.
         self.extra: Dict[str, Any] = {}
+        self.old_extra: Any = None  # the same, from a run that ended too long ago to go on with
         self.pending: List[Dict[str, Any]] = []
         self._group, self._afk = "neutral", False
         self._last_now: Optional[float] = None
@@ -332,9 +337,10 @@ class Coach:
         return out
 
     def _drift_left(self, now: float) -> Optional[float]:
-        if self.drift_told or any(p["kind"] == "drift" for p in self.pending):
+        if not self.settings["driftEnabled"] or self.drift_told or any(p["kind"] == "drift" for p in self.pending):
             return None
-        return max(0.0, DRIFT_SEC - self.drift_run, self.last_drift + DRIFT_AGAIN_SEC - now)
+        again = self.last_drift + self.settings["driftAgainMinutes"] * 60.0 - now
+        return max(0.0, self.settings["driftMinutes"] * 60.0 - self.drift_run, again)
 
     def _nudge_left(self) -> Optional[float]:
         if not self.settings["nudgeEnabled"]:
@@ -491,7 +497,12 @@ class Coach:
         except (TypeError, ValueError):
             return
         gap = now - float(row[0] or 0.0) if row else 0.0
-        if not isinstance(state, dict) or "phase" not in state or not 0.0 <= gap <= RESUME_GAP_SEC:
+        if not isinstance(state, dict) or "phase" not in state or gap < 0.0:
+            return
+        if gap > RESUME_GAP_SEC:
+            self.old_extra = state.get("extra")
+            last = state.get("last_drift")  # The wait for the next one may be longer than this.
+            self.last_drift = float(last) if isinstance(last, (int, float)) and last <= now else 0.0
             return
         for key in self._KEPT:
             if key in state:

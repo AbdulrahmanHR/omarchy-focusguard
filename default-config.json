@@ -17,6 +17,7 @@
     "fixedDailyPlayMinutes": 60
   },
   "warningsMinutes": [5, 1],
+  "limitRepeatMinutes": 10,
   "snoozeMinutes": 5,
   "coach": {
     "focusMinutes": 50,
@@ -25,6 +26,9 @@
     "nudgeMinutes": 30,
     "standEnabled": true,
     "standMinutes": 60,
+    "driftEnabled": true,
+    "driftMinutes": 2,
+    "driftAgainMinutes": 10,
     "soundEnabled": true,
     "soundVolume": 60,
     "soundVolumes": {},

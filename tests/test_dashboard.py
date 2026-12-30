@@ -645,6 +645,27 @@ class TestServer(TempDirCase):
             self.assertEqual(self.request("POST", "/api/config", {**cfg, **bad})[0], 400, bad)
         self.assertEqual(self.config(), cfg)
 
+    def test_notification_settings(self) -> None:
+        def save(**changes):
+            return self.request("POST", "/api/config", {"changes": changes})[0]
+
+        self.assertEqual(save(limitRepeatMinutes=0, warningsMinutes=[15, 3]), 200)
+        self.assertEqual(save(coach={"driftEnabled": False, "driftMinutes": 30, "driftAgainMinutes": 5}), 200)
+        cfg = self.config()
+        self.assertEqual((cfg["limitRepeatMinutes"], cfg["warningsMinutes"], cfg["coach"]["driftEnabled"], cfg["coach"]["driftMinutes"]),
+                         (0, [15, 3], False, 30))
+        self.assertEqual(cfg["coach"]["nudgeMinutes"], 30, "the rest stays")
+        nan, inf = float("nan"), float("inf")
+        for bad in (*({"limitRepeatMinutes": v} for v in (-1, 1441, 2.5, "10", True, None, nan, inf, [])),
+                    *({"coach": {"driftMinutes": v}} for v in (0, 31, 2.5, "2", True, None, nan, inf)),
+                    *({"coach": {"driftAgainMinutes": v}} for v in (4, 61, True, None)), {"coach": {"driftEnabled": 1}}):
+            self.assertEqual(save(**bad), 400, bad)
+        self.assertEqual(self.config(), cfg)
+        # Written by hand: extra times stay until a warning is changed, and a broken repeat does not stop other saves.
+        save_config({**cfg, "warningsMinutes": [20, 7, 2.5], "limitRepeatMinutes": "x"}, self.cfg_path)
+        self.assertEqual(save(minDwellSeconds=2), 200)
+        self.assertEqual((self.config()["warningsMinutes"], self.config()["limitRepeatMinutes"]), ([20, 7, 2.5], 10))
+
     def test_clear_command_forgets_whole_apps_too(self) -> None:
         loader = importlib.machinery.SourceFileLoader("focusguard_cli_for_dashboard", str(BIN_DIR / "focusguard"))
         spec = importlib.util.spec_from_loader(loader.name, loader)

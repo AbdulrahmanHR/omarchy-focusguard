@@ -56,6 +56,8 @@ User configuration lives at `~/.config/focusguard/config.json` (auto-created fro
   },
   "minDwellSeconds": 3,
   "enforcementMode": "enforce",
+  "warningsMinutes": [5, 1],
+  "limitRepeatMinutes": 10,
   "privacy": {
     "redactPrivateWindows": true
   },
@@ -69,7 +71,10 @@ User configuration lives at `~/.config/focusguard/config.json` (auto-created fro
     "nudgeEnabled": true,
     "nudgeMinutes": 30,
     "standEnabled": true,
-    "standMinutes": 60
+    "standMinutes": 60,
+    "driftEnabled": true,
+    "driftMinutes": 2,
+    "driftAgainMinutes": 10
   },
   "ml": {
     "enabled": true,
@@ -111,6 +116,11 @@ User configuration lives at `~/.config/focusguard/config.json` (auto-created fro
 
 - **`privacy.redactPrivateWindows` (default `true`):** When enabled, private/incognito browser windows are logged as `Private Window` and their page titles are never stored in history or used to train the Personal ML classifier. Toggleable in **Dashboard > Settings > Tracking**.
 - **`presence`:** `detectWatching` counts a playing video or a call as being here. `maxWatchMinutes`: with no input for this long you count as away even if a video is playing; `0` means no maximum. `afkTimeoutSeconds` is how long without input before FocusGuard looks.
+- **`warningsMinutes`:** how many minutes before a limit runs out you are warned. The Dashboard sets two; in the file you can have up to ten.
+- **`limitRepeatMinutes`:** how often a used-up limit that only reminds does so again, up to `1440`; `0` means once a day. Limits that close a window are not affected.
+- **`coach`:** `driftMinutes` (1 to 30) is how much chill in a session brings the drift reminder, and `driftAgainMinutes` (5 to 60) the least time between two of them.
+
+All times for notifications are in **Dashboard > Settings > Notifications**.
 
 ### Studying in Brave / YouTube
 
@@ -181,9 +191,9 @@ Your changes are in `"activities"` in `config.json`. To limit a label of your ow
 
 Pick a focus length and a break length in the popup and press **Start**. The countdown runs while you focus and pauses while you are on chill or away, so 50 minutes means 50 minutes of focus. Then FocusGuard tells you to get up, times the break, and calls you back.
 
-Outside a session it speaks up in two cases: 30 minutes at the PC without focus, and 60 minutes at the PC without a pause. Change the times or switch either off in **Dashboard > Settings**. Watching a film counts as sitting; the reminder to get up waits until fullscreen ends.
+Outside a session it speaks up in two cases: 30 minutes at the PC without focus, and 60 minutes at the PC without a pause. In a session it reminds you once each time you drift to chill for 2 minutes, at most every 10 minutes. Change the times or switch any of them off in **Dashboard > Settings > Notifications**. Watching a film counts as sitting; the reminder to get up waits until fullscreen ends.
 
-Each reminder has its own gentle sound. Volume, on/off, and a button to hear each one are in the same place, and Do Not Disturb keeps them quiet. Each sound output (speakers, headphones, Bluetooth) remembers its own volume: set it once while that output is in use.
+Each reminder has its own gentle sound. Volume, on/off, and a button to hear each one are in **Dashboard > Settings > Sounds**, and Do Not Disturb keeps them quiet. Each sound output (speakers, headphones, Bluetooth) remembers its own volume: set it once while that output is in use.
 
 Four sound profiles are built in: *Gentle*, *Airplane*, *Military*, and *Nature documentary*. For your own, put sound files named `break`, `resume`, `nudge`, `stand`, `drift`, `warn`, and `limit` (`.wav`, `.ogg`, or `.flac`) in `~/.config/focusguard/sounds/<name>/`; any that are missing use the gentle one.
 
@@ -212,7 +222,7 @@ Click **Dashboard** in the FocusGuard bar popup (or run `omarchy-shell focusguar
 - **Today:** the day in one line, what the time went to, and every app and page. Press a label to correct it on the spot, with Undo.
 - **Trends:** 7 or 30 days: focus and chill per day, your best focus hours, what pulls you out of focus, sessions, and reminders.
 - **Teach:** one question at a time about windows FocusGuard is unsure of, words that always mean focus, and what it has learned.
-- **Settings:** sessions and reminders, sounds, limits, the chill bank, tracking and away detection, guessing (with the matching rules), and your data (export and delete). Changes save by themselves.
+- **Settings:** focus sessions, notifications, sounds, labels, limits, the chill bank, tracking and away detection, guessing (with the matching rules), and your data (export and delete). Changes save by themselves.
 
 A label for a whole app is stricter than a guess: if you label a game Gaming, the Gaming Limit may close it.
 
