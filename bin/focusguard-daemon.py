@@ -69,6 +69,8 @@ STATUS_REFRESH_SECONDS = 60.0
 CLOSE_GRACE_SECONDS = 300.0
 # How long before the same warning, or the same reminder, may be sent again.
 REPEAT_SECONDS = 900.0
+# This much time earned or given back is worth a new warning.
+REARM_SECONDS = 120.0
 LIMIT_JUMP_SECONDS = 5.0  # a change that takes more than this from a limit is a surprise
 NOT_TOLD = -1.0  # in place of when the user heard about a limit: something changed since
 AWAY_STORE_SECONDS = 300.0
@@ -324,6 +326,7 @@ class FocusGuardDaemon:
         self.history_version = self.store.conn.execute("PRAGMA data_version").fetchone()[0]
         self.last_notify_at: Dict[str, float] = {}
         self.last_close_at: Dict[str, float] = {}
+        self.least_left: Dict[str, float] = {}
         self.last_alert: Dict[str, Any] = {
             "level": "none",
             "ruleId": "",
@@ -913,6 +916,14 @@ class FocusGuardDaemon:
             "ruleName": rule_name,
             "remainingSec": rem,
         }
+
+        if matched and status in ("ok", "warn", "exceeded") and self.snoozed_until.get(rule_id, 0.0) <= now:
+            left = float(decision["remaining_sec"] or 0.0)
+            if left > self.least_left.get(rule_id, left) + REARM_SECONDS:
+                for note in [n for n in self.last_notify_at if n.startswith(f"{rule_id}|warn-")]:
+                    del self.last_notify_at[note]
+                self.least_left[rule_id] = left
+            self.least_left[rule_id] = min(left, self.least_left.get(rule_id, left))
 
         if decision["should_notify"] and matched:
             if status == "warn":

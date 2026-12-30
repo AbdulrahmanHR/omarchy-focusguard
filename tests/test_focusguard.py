@@ -1780,15 +1780,15 @@ class TestDaemonLearning(unittest.TestCase):
             at(550)
             self.assertEqual(note.call_count, 2)
             limit = self.daemon.config["limits"][0]
-            for second, more in ((555, 2), (560, 7), (561, 2)):  # as the Chill Bank moves
+            for second, more in ((555, 1), (560, 1.5), (561, 1)):  # as the Chill Bank moves
                 limit["dailyMinutes"] = 10 + more
                 at(second)
             self.assertEqual(note.call_count, 2)
-            limit["dailyMinutes"] = 10 + 33
-            at(1500)
-            limit["dailyMinutes"] = 1500 / 60 + 4
-            at(1501)  # much later, with four minutes again
-            self.assertEqual(note.call_count, 3)
+            limit["dailyMinutes"] = 14  # four minutes given back: worth saying when they run out
+            self.assertEqual(at(600), 0)
+            self.assertEqual(at(790), 0)
+            self.assertEqual([c[0][1] for c in note.call_args_list[2:]], ["Games: 4m remaining", "Games: 1m remaining"])
+            self.assertEqual(at(841), 1)
 
     def test_a_reminder_is_not_repeated_every_minute(self) -> None:
         with self.limits_at({"id": "v", "name": "Video", "matchType": "app", "pattern": "^mpv$", "dailyMinutes": 1, "action": "notify"}) as (at, note):
