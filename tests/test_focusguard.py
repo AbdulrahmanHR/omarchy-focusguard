@@ -41,11 +41,13 @@ from focusguard_core import (  # noqa: E402
     clean_limit_repeat,
     clean_warnings,
     ensure_config,
+    good_limits,
     is_in_schedule,
     is_private_window,
     load_default_config,
     normalize_activity,
     normalize_group,
+    objects_in,
     redact_title_if_private,
     rule_matches,
     save_config,
@@ -1094,6 +1096,48 @@ class TestDaemonLearning(unittest.TestCase):
             self.assertLess(self.daemon.coach.since_focus, 1)
             self.daemon._disconnect_hyprland()
 
+    def test_the_switch_saved_to_the_file_does_what_the_popups_does(self) -> None:
+        # The popup sends "power"; the Dashboard saves "enabled" and the service then sends "reload".
+        def switched(way: str) -> tuple:
+            self.daemon.selector.close()
+            self.daemon.store.close()
+            folder = Path(self.tmp.name) / way
+            self.daemon = self.mod.FocusGuardDaemon(config_path=folder / "config.json", db_path=folder / "a.db")
+            limit = {"id": "g", "name": "Games", "matchType": "app", "pattern": "zxqv", "dailyMinutes": 70}
+            with self.limits_at(limit) as (at, _note), mock.patch.object(
+                self.mod, "_query_active_window", return_value=("zxqv", "Zxqv", "aa", None)
+            ), mock.patch.object(self.mod, "_send_reminder"), mock.patch.object(self.daemon, "_connect_hyprland"):
+                noon = self.mod.time.time()
+                rows = lambda sql: [tuple(row) for row in self.daemon.store.conn.execute(sql)]  # noqa: E731
+
+                def switch(second: int, on: bool) -> tuple:
+                    if way == "power":
+                        at(second, {"cmd": "power", "on": on})
+                    else:
+                        focusguard_core.save_config({**self.daemon.config, "enabled": on}, self.daemon.config_path)
+                        at(second, {"cmd": "reload"})
+                    state = self.sent[-1]
+                    return (
+                        state["enabled"], state["active"]["app"], state["coach"]["phase"], state["today"],
+                        rows("SELECT start_ts, end_ts, app FROM spans"),
+                        rows("SELECT end_ts, focus_sec FROM coach_sessions"),
+                        {key: (value[0], value[1]["day"][0]) for key, value in self.daemon.limit_left.items()},
+                        dict(self.daemon.close_from),
+                    )
+
+                focusguard_core.save_config(self.daemon.config, self.daemon.config_path)  # "power" reads it again.
+                self.show("zxqv", "Zxqv")
+                at(0, {"cmd": "session", "action": "start"})
+                at(0)
+                off, on = switch(400, False), switch(500, True)
+                self.assertEqual(off[:3], (False, "", "idle"))
+                self.assertEqual(off[5], [(noon + 400, 400.0)], "the session ends with its time counted")
+                self.assertEqual(off[6]["g"], (noon + 400, 201.0), "the limit counts up to the switch")
+                self.assertEqual(off[4][-1], (noon, noon + 400, "zxqv"))
+                return off, on
+
+        self.assertEqual(switched("reload"), switched("power"))
+
     def test_card_shown_again_is_heard_once(self) -> None:
         def due(**extra: object) -> None:
             reminder = {"kind": "break", "minutes": 5, "session": 1, **extra}
@@ -1174,8 +1218,12 @@ class TestDaemonLearning(unittest.TestCase):
             note.assert_called_once()
             close.assert_not_called()
             # A limit of the user's on this very app is not hidden by that one.
+            # The window was open before it, so it closes after five minutes.
             self.daemon.config["limits"].append({**self.daemon.config["limits"][0], "id": "a", "matchType": "app", "pattern": "^zxqv"})
             self.daemon._evaluate_limits()
+            close.assert_not_called()
+            self.assertIn("closes in 5 min", note.call_args[0][1])
+            self.daemon._evaluate_limits(time.time() + 301)
             close.assert_called_once()
             # Saying it is a game keeps it under the limit for games.
             self.daemon._handle_command({"cmd": "override", "group": "playing"})
@@ -1385,7 +1433,7 @@ class TestDaemonLearning(unittest.TestCase):
 
     def test_earning_a_little_does_not_buy_five_minutes(self) -> None:
         with self.limits_at({"id": "g", "name": "Games", "dailyMinutes": 0, "usePlayBank": True},
-                            warningsMinutes=[], playBank=self.BANK) as (at, _note):
+                            warningsMinutes=[], playBank=self.BANK) as (at, note):
             self.show("steam", "Steam")
             at(0, self.PLAYING)
             self.assertEqual(at(70), 0)
@@ -1394,7 +1442,13 @@ class TestDaemonLearning(unittest.TestCase):
             self.daemon.store.record_span(self.mod.time.time() - 7200, self.mod.time.time() - 5000, "code", "x", "Focus > Coding", "work", False)
             at(372)
             self.assertEqual(self.daemon.last_alert["level"], "none")
-            self.assertEqual(at(1200), 2)
+            # Twelve minutes were earned, so when they are used up that is said again.
+            self.assertEqual(at(1200), 1)
+            self.assertIn("closes in 5 min", note.call_args[0][1])
+            self.assertEqual(at(1501), 2)
+            # What was used meanwhile is still owed.
+            self.daemon.store.record_span(self.mod.time.time() - 9000, self.mod.time.time() - 8900, "code", "x", "Focus > Coding", "work", False)
+            self.assertEqual(at(1510), 3)
 
     def test_a_limit_switched_off_and_on_warns_again(self) -> None:
         with self.limits_at({"id": "a", "name": "A", "matchType": "app", "pattern": "^zxqv$"}) as (at, _note), mock.patch.object(
@@ -1616,6 +1670,7 @@ class TestDaemonLearning(unittest.TestCase):
                     mock.patch.object(self.mod, "_query_active_window", return_value=("zxqv", "Zxqv", "aa", None)), \
                     mock.patch.object(self.daemon, "_connect_hyprland"):
                 self.daemon.last_close_at.clear()
+                self.daemon.brought_by.clear()
                 noon = self.mod.time.time()
                 self.show("zxqv", "Zxqv")
                 at(0, {"cmd": "override", "group": "watching"})
@@ -2858,11 +2913,11 @@ class TestPrivateWindowRedaction(unittest.TestCase):
             daemon.selector.close()
             daemon.store.close()
 
-    def test_bad_config_lists_fall_back_to_defaults(self) -> None:
+    def test_bad_config_lists_count_as_empty_and_stay_as_written(self) -> None:
         self.cfg_path.write_text(json.dumps({"categories": 5, "limits": None}), encoding="utf-8")
         cfg = ensure_config(self.cfg_path, PLUGIN_DIR / "default-config.json")
-        self.assertEqual(cfg["categories"], self.cfg["categories"])
-        self.assertIsInstance(cfg["limits"], list)
+        self.assertEqual((cfg["categories"], cfg["limits"]), (5, None))
+        self.assertEqual((objects_in(cfg["categories"]), good_limits(cfg)), ([], []))
 
     def test_query_insights_excludes_private_window_from_review_queue(self) -> None:
         store = ActivityStore(self.db_path)

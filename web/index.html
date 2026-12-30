@@ -27,6 +27,7 @@
       <button type="button" class="btn icon" id="btn-refresh" aria-label="Refresh" title="Refresh">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3"></path><path d="M20 4v7h-7"></path></svg>
       </button>
+      <input type="checkbox" role="switch" class="switch" id="power" aria-label="FocusGuard" disabled>
     </div>
   </header>
 
@@ -34,6 +35,8 @@
     <span>FocusGuard stopped answering, so what you see may be old. Open the Dashboard again from the bar.</span>
     <button type="button" class="btn" id="btn-retry">Try again</button>
   </div>
+
+  <p id="off-line" class="off-line" hidden>FocusGuard is off. Nothing is counted.</p>
 
   <main id="main" tabindex="-1">
     <noscript>The Dashboard needs JavaScript. Nothing leaves this computer.</noscript>

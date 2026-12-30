@@ -5,6 +5,19 @@ All notable changes to FocusGuard (`abdo.focusguard`) will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.2] - 2026-12-31
+
+### Added
+- An on/off switch in the top bar of the Dashboard, the same as the one in the popup.
+
+### Fixed
+- **A limit that closed a window could close the next one too,** whatever it was. Only the window the limit is about is closed now.
+- **No window closes without a word.** A limit now always says so and leaves five minutes to save: also after a little time earned back, after midnight, after an app or focus session ends, with `"warningsMinutes": []`, when another limit's reminder covers the same window, and when the only warning came seconds before the end.
+- A block leaves five minutes for windows that were already open when it began. Opening a blocked window still closes it at once.
+- The five minutes come once. Renaming a limit, switching it off and on, or labelling something else no longer starts them again.
+- Entries in `limits` or `categories` in `config.json` that are not objects are skipped, and stay in the file as you wrote them. A limit with a mistake in its minutes no longer counts as zero minutes.
+- Dashboard: the keyboard stays where it was after Undo, the top bar fits narrow windows, and the Guide is right about browser pages and about answers when guessing is off.
+
 ## [1.8.1] - 2026-12-30
 
 ### Added
