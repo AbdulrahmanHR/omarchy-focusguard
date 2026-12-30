@@ -515,6 +515,16 @@ label.row-label { cursor: pointer; }
   .brand { display: none; }
   .tab { padding: 0 6px; }
 }
+/* The tabs and both buttons need all of a narrow window. */
+@media (max-width: 413px) {
+  .topbar-in { padding-inline: 10px; gap: 2px; }
+  .tabs { gap: 0; }
+  .tab, #btn-guide { padding: 0 4px; }
+}
+@media (max-width: 374px) {
+  .topbar-in { padding-inline: 8px; }
+  .tab, #btn-guide { font-size: 13px; }
+}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
