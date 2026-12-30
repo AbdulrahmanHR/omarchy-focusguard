@@ -505,6 +505,8 @@ def rule_matches(
 TITLE_RULE_STRENGTH = 2.0
 AMBIGUOUS_RULE_STRENGTH = 0.6
 AI_CATEGORY_SUFFIX = " > AI Learned"
+# A category with this in front of its id is one app the user labelled as a whole.
+APP_LABEL_ID = "app-label:"
 
 
 def ai_category_for_group(group: str) -> str:
@@ -565,6 +567,8 @@ class Classifier:
         )
         # Category -> its activity, and whether the category names it itself.
         self._category_activity: Dict[str, Tuple[Optional[str], bool]] = {}
+        # Whole apps the user labelled in the Dashboard: app -> (category, group, activity).
+        self._app_labels: Dict[str, Tuple[str, str, Optional[str]]] = {}
         self._rules: List[
             Tuple[str, str, Optional[re.Pattern[str]], Optional[re.Pattern[str]], bool, bool]
         ] = []
@@ -573,6 +577,8 @@ class Classifier:
             group = normalize_group(cat.get("group")) or "neutral"
             guess = activity_in_name(name, (a for a, parent in ACTIVITIES.items() if parent == group))
             named = normalize_activity(cat.get("activity"))
+            if str(cat.get("id") or "").startswith(APP_LABEL_ID):
+                self._app_labels[str(cat["id"]).removeprefix(APP_LABEL_ID)] = (name, group, named)
             self._category_activity[name] = (named or guess, named is not None)
             app_re = _compile_regex(cat.get("appRegex"))
             title_re = _compile_regex(cat.get("titleRegex"))
@@ -596,6 +602,15 @@ class Classifier:
         group may be clear, but not which of its activities this is. Neutral
         time needs no activity, so there it is None instead of a weak guess.
         """
+        label = self._app_labels.get((app or "").strip().lower()) if override_group is None else None
+        use_model = ml_model is not None and not (isinstance(ml_config, dict) and ml_config.get("enabled") is False)
+        if label is not None and title != PRIVATE_WINDOW_TITLE and not (use_model and ml_model.has_user_label(app, title)):
+            # The user said what this app is, so neither a word nor a guess changes it.
+            category, group, activity = label
+            return {
+                "category": category, "group": group, "source": "rule", "mlGroup": None, "confidence": 0.0, "because": [],
+                "unsure": False, "activity": activity, "activityUnsure": False, "activityGuessed": False,
+            }
         out = self._decide_group(app, title, override_group, ml_model, ml_config)
         group = out["group"]
         # activityGuessed: only the model says so, which is too little to close a window.
