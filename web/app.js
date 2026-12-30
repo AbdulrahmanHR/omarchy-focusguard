@@ -1599,6 +1599,7 @@
             } catch (err) {
               error.textContent = err.message;
               error.hidden = false;
+              go.form?.scrollIntoView({ block: "nearest" });
             }
           });
         },

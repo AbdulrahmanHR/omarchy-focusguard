@@ -450,7 +450,7 @@ label.row-label { cursor: pointer; }
 .label-line .btn + .btn { margin-left: -8px; }
 .label-groups section > .btn { margin: 2px 0 0 -4px; padding: 0 8px 0 0; }
 .label-groups section > .quiet { padding-top: 8px; }
-.label-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin: 4px 0 10px; padding: 14px; background: var(--surface); border-radius: 12px; }
+.label-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin: 4px 0 10px; padding: 14px; background: var(--surface); border-radius: 12px; scroll-margin-bottom: 84px; } /* Clear of a message at the bottom. */
 .label-form .input { background-color: var(--bg); }
 
 .rule { display: flex; align-items: flex-start; gap: 14px; padding: 12px 0; border-bottom: 1px solid var(--line); }
