@@ -83,7 +83,7 @@ class Desk:
         self._patches = [mock.patch.object(self.mod, name, side_effect=stub) for name, stub in stubs.items()]
         self._patches.append(mock.patch.object(self.mod.subprocess, "Popen", side_effect=AssertionError("nothing may be started")))
         self._patches.append(mock.patch.object(self.mod.time, "time", lambda: self.now))
-        self._patches.append(mock.patch.object(self.mod.FocusGuardDaemon, "_connect_hyprland", lambda _self: None))
+        self._patches.append(mock.patch.object(self.mod.FocusGuardDaemon, "_connect_hyprland", lambda daemon: self._connect(daemon)))
         for patch in self._patches:
             patch.start()
         self._begin()
@@ -104,6 +104,11 @@ class Desk:
         self.daemon._coach_tick(self.now, self.mono)
         self._wake = self.daemon._evaluate_limits(self.now)
         self._after()
+
+    def _connect(self, daemon: Any) -> None:
+        """Once connected, the daemon asks which windows are open, and hears of every one that is opened later."""
+        if hasattr(daemon, "_note_open_windows"):
+            daemon._note_open_windows([f"0x{w['address']}" for w in self.windows])
 
     def _end(self) -> None:
         self.daemon.selector.close()
@@ -191,10 +196,8 @@ class Desk:
         name = name or app
         window = next((w for w in self.windows if w["name"] == name), None)
         if window is None:
-            self._made += 1
-            window = {"name": name, "app": app, "title": title or app.capitalize(), "address": f"{self._made:x}a"}
-        else:
-            self.windows.remove(window)
+            window = self._open(app, title, name)
+        self.windows.remove(window)
         self.windows.append(window)
         self._tell_front()
         if title and title != window["title"]:
@@ -202,6 +205,23 @@ class Desk:
             self.daemon._handle_hypr_line(f"windowtitlev2>>{window['address']},{title}", self.now)
         self.tick()
         return self.wait(seconds)
+
+    def _open(self, app: str, title: str = "", name: str = "") -> Dict[str, str]:
+        self._made += 1
+        window = {"name": name or app, "app": app, "title": title or app.capitalize(), "address": f"{self._made:x}a"}
+        self.windows.insert(0, window)
+        if hasattr(self, "daemon") and self.daemon._running:
+            self.daemon._handle_hypr_line(f"openwindow>>{window['address']},1,{app},{window['title']}", self.now)
+        return window
+
+    def behind(self, app: str, title: str, name: str = "") -> "Desk":
+        """A window that is not in front, new or not, has this title from now on."""
+        window = next((w for w in self.windows if w["name"] == (name or app)), None) or self._open(app, title, name)
+        assert window is not self.front or len(self.windows) == 1, "that one is in front"
+        window["title"] = title
+        self.daemon._handle_hypr_line(f"windowtitlev2>>{window['address']},{title}", self.now)
+        self.tick()
+        return self
 
     def wait(self, seconds: float) -> "Desk":
         """Let time go by, waking the daemon when it asked to be."""

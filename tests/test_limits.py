@@ -11,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from desk import Desk, focusguard_core  # noqa: E402
+from desk import Desk, focusguard_core, load_daemon  # noqa: E402
 
 GAMES = {"id": "g", "name": "Games", "pattern": "^steam$", "dailyMinutes": 10}
 GAMING = {"id": "g", "name": "Games", "matchType": "category", "pattern": "^Chill > Gaming$", "dailyMinutes": 10}
@@ -517,6 +517,159 @@ class TestBlocksThatBegin(LimitCase):
                 desk.use("steam", seconds=5)
                 self.begins(desk, began + 3 * behind)
 
+    # Ways for a block to cover the browser from now on: the limits at first, and what is done while it is behind.
+    NEW = {**GAMES, "id": "new", "name": "Games", "enabled": True, "matchType": "app", "pattern": "^brave$", "mode": "block",
+           "schedule": None, "action": "close"}
+    CHILL = {**NEW, "matchType": "group", "pattern": "play"}
+    WAYS = {
+        "added": (GAMES, lambda desk: desk.edit(lambda cfg: cfg["limits"].append({**TestBlocksThatBegin.NEW}))),
+        "added for a word": (GAMES, lambda desk: desk.edit(
+            lambda cfg: cfg["limits"].append({**TestBlocksThatBegin.NEW, "matchType": "title", "pattern": "notes"}))),
+        "another pattern": ({**NEW, "pattern": "^other$"}, lambda desk: desk.edit(lambda cfg: cfg["limits"][0].update(pattern="^brave$"))),
+        "another pattern, no id": ({**NEW, "id": "", "pattern": "^other$"}, lambda desk: desk.edit(lambda cfg: cfg["limits"][0].update(pattern="^brave$"))),
+        "taken out and put back": (NEW, lambda desk: (
+            desk.edit(lambda cfg: cfg.update(limits=[])).use("brave", "First", 5).use("code", seconds=5),
+            desk.edit(lambda cfg: cfg.update(limits=[{**TestBlocksThatBegin.NEW}])))),
+        "switched on": ({**NEW, "enabled": False}, lambda desk: desk.do("toggle_rule", ruleId="new")),
+        "a timer before": ({**NEW, "mode": "timer", "dailyMinutes": 600}, lambda desk: desk.do("set_rule_mode", ruleId="new", mode="block")),
+        "by the clock": ({**NEW, "schedule": {"start": "18:03", "end": "23:00"}}, lambda desk: desk.wait(200)),
+        "the app labelled": (CHILL, lambda desk: desk.edit(lambda cfg: cfg["categories"].append(
+            {"id": "app-label:brave", "app": "brave", "name": "Chill > Brave", "group": "play", "appRegex": "^brave$", "priority": 1000}))),
+        "the app for a while": (CHILL, lambda desk: desk.do("app_override", app="brave", group="play", minutes=60)),
+    }
+
+    def test_behind_another_window_with_another_title_by_now(self) -> None:
+        """A page goes on by itself: a video ends, and the next one starts."""
+        for name, (limit, begin) in self.WAYS.items():
+            for restart in (False, True):
+                with self.subTest(name, restart=restart), Desk(limit) as desk:
+                    if name != "taken out and put back":
+                        desk.use("brave", "First notes", 20)
+                    desk.use("code", seconds=20)
+                    begin(desk)
+                    desk.behind("brave", "Second notes")
+                    if restart:
+                        desk.restart()
+                    back = desk.at
+                    desk.use("brave", seconds=5)
+                    self.assertEqual(desk.closed(), [])
+                    self.assertIn("closes in 5 min", desk.said(since=back)[0].text)
+                    desk.wait(290)
+                    self.assertEqual(desk.closed(), [])
+                    desk.wait(20)
+                    self.assertEqual(len(desk.closed()), 1)
+
+    def test_a_window_that_was_never_in_front(self) -> None:
+        for name, (limit, begin) in self.WAYS.items():
+            if name == "taken out and put back":
+                continue
+            for since in ("opened behind", "open before the daemon"):
+                with self.subTest(name, since=since), Desk(limit) as desk:
+                    desk.use("code", seconds=5)
+                    if since == "opened behind":
+                        desk.behind("brave", "First notes")
+                    else:
+                        desk.windows.insert(0, {"name": "brave", "app": "brave", "title": "First notes", "address": "ffa"})
+                        desk.restart()
+                    begin(desk)
+                    back = desk.at
+                    desk.use("brave", seconds=5)
+                    self.assertEqual(desk.closed(), [])
+                    self.assertIn("closes in 5 min", desk.said(since=back)[0].text)
+
+    def test_a_window_from_before_the_daemon_gets_the_five_minutes_once(self) -> None:
+        """Nobody knows whether it was open before the block began."""
+        with Desk(self.NEW) as desk:
+            desk.use("code", seconds=5)
+            desk.windows.insert(0, {"name": "brave", "app": "brave", "title": "First", "address": "ffa"})
+            desk.daemon.coach.extra = {}  # as an older version left it
+            desk.restart()
+            back = desk.at
+            desk.use("brave", seconds=100).use("code").behind("brave", "Second").restart()
+            desk.use("brave", seconds=190)
+            self.assertIn("closes in 5 min", desk.said(since=back)[0].text)
+            self.assertEqual(desk.closed(), [])
+            desk.wait(20)
+            self.assertEqual(len(desk.closed()), 1)
+
+    def test_no_title_buys_time_from_a_block_that_was_there(self) -> None:
+        blocked = {**self.NEW, "matchType": "title", "pattern": "notes"}
+        with Desk(blocked) as desk:
+            desk.use("brave", "Papers", 20)
+            for n in range(3):  # going there in front of the user, or behind their back
+                desk.use("brave", f"Notes {n}", 5)
+                self.assertEqual(len(desk.closed()), 2 * n + 1)
+                desk.use("brave", "Papers", 20).use("code").behind("brave", f"Notes {n}, page 2").use("brave", seconds=5)
+                self.assertEqual(len(desk.closed()), 2 * n + 2)
+                desk.use("brave", "Papers", 20)
+            self.assertNotIn("closes in", " ".join(e.text for e in desk.said()))
+            desk.use("code").behind("other", "Notes").use("other", seconds=5)
+            self.assertEqual(len(desk.closed()), 7, "opened behind, with the block in force")
+
+    def test_changing_the_page_or_the_block_does_not_renew_the_wait(self) -> None:
+        """Every trick within one wait, and for half an hour after it."""
+        tricks = {
+            "titles": lambda desk, n: None,
+            "switched off and on": lambda desk, n: desk.do("toggle_rule", ruleId="new").do("toggle_rule", ruleId="new"),
+            "another pattern": lambda desk, n: desk.edit(lambda cfg: cfg["limits"][-1].update(pattern="^brave$" if n % 2 else "^(brave)$")),
+            "restart": lambda desk, n: desk.restart(),
+            "a label": lambda desk, n: desk.use("mpv", f"Film {n}", 4).do("override", group="play").use("zxqv"),
+        }
+        for kind, new in (("app", self.NEW), ("group", {**self.CHILL, "pattern": "work"})):
+            for name, trick in tricks.items():
+                if kind == "group" and name == "another pattern":
+                    continue
+                with self.subTest(name, kind=kind), Desk(GAMES) as desk:
+                    desk.use("brave", "Python Tutorial 0", 20).use("zxqv", seconds=20)
+                    desk.edit(lambda cfg: cfg["limits"].append({**new}))
+                    began, opened = desk.at, 0.0
+                    for n in range(1, 60):
+                        trick(desk, n)
+                        desk.behind("brave", f"Python Tutorial {n}")
+                        at = desk.at
+                        desk.use("brave", seconds=25)
+                        if desk.closed():
+                            opened += desk.closed()[0] - at
+                            break
+                        opened += 25
+                        desk.use("zxqv", seconds=5)
+                    self.assertTrue(desk.closed(), "it stayed open")
+                    self.assertLess(desk.closed()[0] - began, 400)
+
+    def test_opening_it_again_and_touching_the_limit_buys_nothing(self) -> None:
+        """In the seconds before a window counts as in use, or from behind another one."""
+        def twice(first, second) -> callable:
+            return lambda desk, n: (first(desk), second(desk))
+
+        def pattern(text: str) -> callable:
+            return lambda desk: desk.edit(lambda cfg: cfg["limits"][0].update(pattern=text))
+
+        page = "Zxqv blorp {} - YouTube"
+        for limit in (self.NEW, self.CHILL, {**self.NEW, "mode": "timer", "dailyMinutes": 1}):
+            own = limit["pattern"]
+            tricks = {
+                "off and on": twice(lambda desk: desk.do("toggle_rule", ruleId="new"), lambda desk: desk.do("toggle_rule", ruleId="new")),
+                "main switch": twice(lambda desk: desk.do("power", on=False), lambda desk: desk.do("power", on=True)),
+                "another pattern and back": twice(pattern("^other$"), pattern(own)),
+                "taken out and put back": lambda desk, n, limit=limit: (
+                    desk.edit(lambda cfg: cfg.update(limits=[])), desk.edit(lambda cfg: cfg.update(limits=[{**limit}]))),
+                "restart": lambda desk, n: desk.restart(killed=bool(n % 2)),
+                "another window labelled": lambda desk, n: desk.use("zxqv", f"Thing {n}", 4).do("override", group="work").use("brave"),
+            }
+            for name, trick in tricks.items():
+                with self.subTest(name, mode=limit["mode"], kind=limit["matchType"]), Desk(limit) as desk:
+                    desk.use("code", seconds=5).use("brave", page.format(0), 400)
+                    self.assertTrue(desk.closed())
+                    over = 0.0
+                    for n in range(1, 9):
+                        opened = desk.at
+                        desk.use("brave", page.format(n))
+                        trick(desk, n)
+                        desk.use("code", seconds=4).behind("brave", page.format(f"{n}, part 2")).use("brave", seconds=200)
+                        over += desk.closed(since=opened)[0] - opened if desk.closed(since=opened) else 200
+                    # Once five minutes, if it had none yet, and else the seconds until each one counts.
+                    self.assertLess(over, 8 * 13 + 310)
+
     def test_a_blocked_window_still_closes_when_it_is_opened(self) -> None:
         with Desk({**self.BLOCK, "schedule": self.AFTERWARDS}) as desk:
             desk.use("code", seconds=700).use("steam", seconds=5)
@@ -571,6 +724,43 @@ class TestLimitsWithoutAnId(LimitCase):
                 self.assertEqual(len(desk.closed(since=evening_at)), 1)
 
     LIMIT = {"name": "Games", "pattern": "^steam$", "dailyMinutes": 10}
+
+
+class TestOpenWindows(unittest.TestCase):
+    def test_asking_the_desktop(self) -> None:
+        mod = load_daemon()
+        for code, out, want in ((0, '[{"address": "0xa1"}, {"address": "0xb2"}]', ["0xa1", "0xb2"]), (0, "[]", []), (0, "oops", None), (0, "[{}]", None), (1, "[]", None)):
+            done = mock.Mock(returncode=code, stdout=out)
+            with mock.patch.object(mod.shutil, "which", return_value="hyprctl"), mock.patch.object(mod.subprocess, "run", return_value=done):
+                self.assertEqual(mod._query_open_windows(), want, out)
+        with mock.patch.object(mod.shutil, "which", return_value=None):
+            self.assertIsNone(mod._query_open_windows())
+
+
+class TestWhatIsSaved(LimitCase):
+    """The saved state is kept beside the history, and does not say more than that."""
+
+    def saved(self, desk: Desk) -> str:
+        desk.daemon.coach.save(desk.now)
+        return desk.daemon.store.conn.execute("SELECT state FROM coach_state").fetchone()[0]
+
+    def test_nothing_about_titles(self) -> None:
+        states = []
+        for title in ("Zxqv blorp", "Blorp zxqv"):
+            with Desk({**GAMES, "pattern": "^brave$"}) as desk:
+                desk.use("brave", title, 20).use("code", seconds=20).use("brave", title + " 2", 20)
+                desk.daemon.store.clear_history("all")
+                states.append(self.saved(desk))
+        self.assertEqual(states[0], states[1])
+
+    def test_a_hundred_windows_take_little_room(self) -> None:
+        limits = [{**GAMES, "id": f"a-limit-with-a-long-id-{n}", "pattern": "^brave$", "dailyMinutes": 600} for n in range(6)]
+        with Desk(*limits, minDwellSeconds=0) as desk:
+            for n in range(100):
+                desk.use("brave", name=f"w{n}")
+                for page in range(3):
+                    desk.use("brave", f"Page {n} {page}", name=f"w{n}")
+            self.assertLess(len(self.saved(desk)), 12_000)
 
 
 class TestNoDodging(LimitCase):
