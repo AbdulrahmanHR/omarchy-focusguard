@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import csv
+import contextlib
 import datetime as dt
 import importlib.util
 import json
+import sqlite3
 import os
 import re
 import sys
@@ -1267,10 +1269,246 @@ class TestDaemonLearning(unittest.TestCase):
             self.assertEqual(self.daemon.last_alert["level"], "none")
             for row in before:
                 store.conn.execute("UPDATE spans SET category = ?, group_name = ? WHERE id = ?", (row[1], row[2], row[0]))
+            self.daemon.limits_moved = True  # as after a reload
             self.daemon._evaluate_limits(noon + 700)
             close.assert_called_once()
             # The next day has its own warning.
             self.assertGreater(self.daemon._may_close_from("g", noon + 90_000, 300.0), noon + 90_000)
+
+    @contextlib.contextmanager
+    def limits_at(self, *limits, **config):
+        """A clock, closing limits, and an hour of an app nobody labelled."""
+        noon = dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+        self.daemon.store.record_span(noon - 3600, noon - 1, "zxqv", "Zxqv", "Uncategorized", "neutral", False)
+        base = {"enabled": True, "matchType": "group", "pattern": "playing", "mode": "timer",
+                "dailyMinutes": 45, "usePlayBank": False, "schedule": None, "action": "close"}
+        self.daemon.config.update({"limits": [{**base, **limit} for limit in limits], **config})
+        clock = mock.Mock(return_value=noon)
+        with mock.patch.object(self.mod, "_close_window", return_value=True) as close, mock.patch.object(
+            self.mod, "_send_notification"
+        ) as note, mock.patch.object(self.mod, "_play_sound"), mock.patch.object(self.mod.time, "time", clock):
+            self.daemon.span_start_ts = noon
+
+            def at(second, command=None, look=True):
+                clock.return_value = noon + second
+                if not look:
+                    pass
+                elif command:
+                    self.daemon._handle_command(command)
+                else:
+                    self.daemon._evaluate_limits(noon + second)
+                return close.call_count
+
+            yield at, note
+
+    PLAYING, AUTO = {"cmd": "override", "group": "playing"}, {"cmd": "override", "group": "auto"}
+
+    def go(self, second_at, second, app, title) -> int:
+        """Bring another window to the front."""
+        second_at(second, look=False)
+        self.daemon._flush_span(self.mod.time.time())
+        self.show(app, title)
+        self.daemon.active_address = app
+        self.daemon._refresh_classification()
+        return second_at(second)
+
+    def test_label_undo_label_warns_again(self) -> None:
+        with self.limits_at({"id": "g", "name": "Games"}) as (at, note):
+            self.show("zxqv", "Zxqv")
+            at(0)
+            self.assertEqual(at(10, self.PLAYING), 0)
+            self.assertIn("closes in 5 min", note.call_args[0][1])
+            at(20, self.AUTO)
+            self.assertEqual(self.daemon.last_alert["level"], "none")
+            told = note.call_count
+            self.assertEqual(at(200, self.PLAYING), 0)
+            self.assertEqual(note.call_count, told + 1)
+            at(210, self.AUTO)
+            self.assertEqual(at(3600, self.PLAYING), 0)
+            self.assertEqual(at(3899), 0)
+            self.assertEqual(at(3901), 1)
+
+    def test_a_label_after_an_ordinary_warning_is_a_new_surprise(self) -> None:
+        with self.limits_at({"id": "g", "name": "Games", "dailyMinutes": 6}) as (at, _note):
+            self.show("steam", "Steam")
+            at(0, self.PLAYING)
+            at(61)  # five minutes left
+            self.assertEqual(self.daemon.last_alert["level"], "warn")
+            self.go(at, 80, "zxqv", "Zxqv")
+            at(3600)
+            self.assertEqual(at(3610, self.PLAYING), 0)
+            self.assertEqual(at(3909), 0)
+            self.assertEqual(at(3911), 1)
+
+    def test_a_label_that_leaves_seconds_still_leaves_five_minutes(self) -> None:
+        with self.limits_at({"id": "g", "name": "Games", "dailyMinutes": 3608 / 60}) as (at, note):
+            self.show("zxqv", "Zxqv")
+            at(0)
+            at(1, self.PLAYING)
+            self.assertEqual(self.daemon.last_alert["level"], "warn")
+            self.assertEqual(at(20), 0)
+            self.assertIn("closes in 5 min", note.call_args[0][1])
+            self.assertEqual(at(302), 1)
+
+    def test_a_limit_hidden_by_another_is_still_followed(self) -> None:
+        with self.limits_at({"id": "a", "name": "A"}, {"id": "b", "name": "B", "action": "notify"}) as (at, _note):
+            self.show("zxqv", "Zxqv")
+            at(0)
+            at(1, self.PLAYING)
+            self.daemon.config["limits"][0]["dailyMinutes"] = 300
+            at(100)
+            self.daemon.config["limits"][0]["dailyMinutes"] = 45
+            self.daemon.limits_moved = True  # as after a reload
+            self.assertEqual(at(2000), 0)
+            self.assertEqual(at(2301), 1)
+
+    def test_a_surprise_nobody_saw_is_told_when_the_window_is_in_front(self) -> None:
+        with self.limits_at({"id": "a", "name": "A", "matchType": "app", "pattern": "^zxqv$"}) as (at, note):
+            self.show("editor", "Notes")
+            at(0)
+            note.assert_not_called()
+            self.assertEqual(self.go(at, 3000, "zxqv", "Zxqv"), 0)
+            self.assertIn("closes in 5 min", note.call_args[0][1])
+            self.assertEqual(at(3301), 1)
+            self.go(at, 3400, "editor", "Notes")
+            self.assertEqual(self.go(at, 3500, "zxqv", "Zxqv"), 2, "used up and told: closes at once")
+
+    def test_a_limit_without_an_id_is_enforced(self) -> None:
+        with self.limits_at({"name": "A", "matchType": "app", "pattern": "^zxqv$"}) as (at, _note):
+            self.show("zxqv", "Zxqv")
+            at(0)
+            self.go(at, 200, "editor", "Notes")
+            self.assertEqual(self.go(at, 400, "zxqv", "Zxqv"), 1)
+
+    def test_earning_a_little_does_not_buy_five_minutes(self) -> None:
+        with self.limits_at({"id": "g", "name": "Games", "dailyMinutes": 0, "usePlayBank": True},
+                            warningsMinutes=[], playBank=self.BANK) as (at, _note):
+            self.show("steam", "Steam")
+            at(0, self.PLAYING)
+            self.assertEqual(at(70), 0)
+            self.assertEqual(at(371), 1)
+            self.daemon._flush_span(self.mod.time.time())
+            self.daemon.store.record_span(self.mod.time.time() - 7200, self.mod.time.time() - 5000, "code", "x", "Focus > Coding", "work", False)
+            at(372)
+            self.assertEqual(self.daemon.last_alert["level"], "none")
+            self.assertEqual(at(1200), 2)
+
+    def test_a_limit_switched_off_and_on_warns_again(self) -> None:
+        with self.limits_at({"id": "a", "name": "A", "matchType": "app", "pattern": "^zxqv$"}) as (at, _note), mock.patch.object(
+            self.mod, "ensure_config", side_effect=lambda *_a: self.daemon.config
+        ):
+            self.show("zxqv", "Zxqv")
+            at(0)
+            at(100, {"cmd": "toggle_rule", "ruleId": "a", "enabled": False})
+            self.assertEqual(at(2000, {"cmd": "toggle_rule", "ruleId": "a", "enabled": True}), 0)
+            self.assertEqual(at(2301), 1)
+
+    BANK = {"enabled": True, "mode": "ratio", "dailyBasePlayMinutes": 1, "earnMinutesPerWorkHour": 20, "dailyMaxPlayMinutes": 120}
+
+    def test_time_the_daemon_moves_itself_is_no_surprise(self) -> None:
+        with self.limits_at({"id": "g", "name": "Games", "dailyMinutes": 0, "usePlayBank": True}, playBank=self.BANK) as (at, _note):
+            self.show("steam", "Steam")
+            at(0, self.PLAYING)
+            self.assertEqual(at(70), 1)
+            store, noon = self.daemon.store, self.mod.time.time() - 70
+            store.record_span(noon - 9000, noon - 8000, "code", "x", "Focus > Coding", "work", False)
+            self.assertEqual(at(80), 1)
+            # Going away dates back: work goes, and the bank time it earned with it.
+            store.conn.execute("DELETE FROM spans WHERE app = 'code'")
+            self.assertEqual(at(410), 2)
+
+    def test_a_label_the_dashboard_wrote_is_seen_before_it_says_so(self) -> None:
+        with self.limits_at({"id": "g", "name": "Games", "dailyMinutes": 1, "matchType": "category", "pattern": "^Chill > Gaming$"}) as (at, _note):
+            self.daemon.config["categories"].append({"name": "Chill > Gaming", "group": "play", "priority": 90, "appRegex": "^steam$"})
+            self.daemon.classifier = Classifier(self.daemon.config["categories"])
+            self.show("steam", "Steam")
+            at(0)
+            self.assertEqual(at(301), 1)
+            self.go(at, 302, "editor", "Notes")
+            with contextlib.closing(sqlite3.connect(self.daemon.store.db_path)) as other:
+                other.execute("UPDATE spans SET category = 'Chill > Gaming', group_name = 'play' WHERE app = 'zxqv'")
+                other.commit()
+            at(303)
+            self.assertEqual(self.go(at, 3000, "steam", "Steam"), 1)
+            self.assertEqual(at(3301), 2)
+
+    def test_a_label_that_lets_a_limit_close_warns_first(self) -> None:
+        with self.limits_at({"id": "g", "name": "Games", "dailyMinutes": 1, "matchType": "category", "pattern": "^Chill > Gaming$"}) as (at, note), \
+                mock.patch.object(self.mod, "is_game_process", side_effect=lambda app, _pid: app == "found.exe"):
+            self.daemon.config["categories"].append({"name": "Chill > Gaming", "group": "play", "priority": 90, "appRegex": "^steam$"})
+            self.daemon.classifier = Classifier(self.daemon.config["categories"])
+            self.show("steam", "Steam")
+            at(0)
+            self.assertEqual(at(301), 1)
+            self.assertEqual(self.go(at, 302, "found.exe", "Found"), 1, "only reminded about")
+            at(400)
+            self.assertEqual(at(500, self.PLAYING), 1)
+            self.assertIn("closes in 5 min", note.call_args[0][1])
+            self.assertEqual(at(799), 1)
+            self.assertEqual(at(801), 2)
+
+    def test_a_rule_saved_by_the_dashboard_warns_first(self) -> None:
+        with self.limits_at({"id": "g", "name": "Games", "dailyMinutes": 1, "matchType": "category", "pattern": "^Chill > Gaming$"}) as (at, _note):
+            gaming = {"name": "Chill > Gaming", "group": "play", "priority": 90, "appRegex": "^steam$"}
+            self.daemon.config["categories"].append(gaming)
+            self.daemon.classifier = Classifier(self.daemon.config["categories"])
+            self.show("steam", "Steam")
+            at(0)
+            self.assertEqual(at(61), 1)
+            self.go(at, 62, "editor", "Notes")
+            saved = json.loads(json.dumps(self.daemon.config))
+            saved["categories"].append({**gaming, "appRegex": "^zxqv$"})
+            with mock.patch.object(self.mod, "ensure_config", return_value=saved), mock.patch.object(
+                self.daemon, "_config_readable", return_value=True
+            ), mock.patch.object(self.mod, "_query_active_window", return_value=("editor", "Notes", "e", None)):
+                at(100, {"cmd": "reload"})
+            self.assertEqual(self.go(at, 3000, "zxqv", "Zxqv"), 1)
+            self.assertEqual(at(3301), 2)
+            with mock.patch.object(self.mod, "ensure_config", return_value=json.loads(json.dumps(saved))):
+                at(3400, {"cmd": "reload"})
+            self.assertEqual(at(3500), 4, "saving nothing new buys nothing")
+
+    def test_a_button_on_an_empty_desktop_buys_nothing(self) -> None:
+        with self.limits_at({"id": "g", "name": "Games", "dailyMinutes": 1, "matchType": "app", "pattern": "^steam$"}) as (at, _note), \
+                mock.patch.object(self.mod, "ensure_config", side_effect=lambda *_a: self.daemon.config):
+            self.show("steam", "Steam")
+            at(0)
+            self.assertEqual(at(61), 1)
+            self.go(at, 62, "", "")
+            at(70, {"cmd": "session", "action": "stop"})
+            self.assertEqual(self.go(at, 80, "steam", "Steam"), 2)
+
+    def test_two_limits_with_one_id_both_close(self) -> None:
+        rule = {"id": "g", "name": "Games", "matchType": "app", "pattern": "^steam$"}
+        with self.limits_at({**rule, "dailyMinutes": 10}, {**rule, "dailyMinutes": 60}) as (at, note):
+            self.show("steam", "Steam")
+            for second in (0, 300, 540, 599):
+                self.assertEqual(at(second), 0)
+            self.assertEqual(at(601), 1)
+            self.assertLess(note.call_count, 4)
+
+    def test_a_limit_with_a_mistake_in_it_stops_nothing(self) -> None:
+        bad = {"matchType": "app", "pattern": "^other$"}
+        with self.limits_at(
+            {**bad, "id": "a", "schedule": "evenings"}, {**bad, "id": "b", "dailyMinutes": "lots"},
+            {**bad, "id": "c", "schedule": {"days": ["Mon"], "start": 9, "end": 17}},
+            {"id": "g", "name": "Games", "matchType": "app", "pattern": "^steam$", "dailyMinutes": 10},
+        ) as (at, _note):
+            self.show("steam", "Steam")
+            for second in (0, 300, 540):
+                at(second)
+            self.assertEqual(at(601), 1)
+
+    def test_a_label_under_a_used_up_limit_warns_first(self) -> None:
+        with self.limits_at({"id": "g", "name": "Games", "dailyMinutes": 1}) as (at, _note):
+            self.show("steam", "Steam")
+            at(0, self.PLAYING)
+            at(1)
+            self.assertEqual(at(400), 1)
+            self.go(at, 401, "newapp", "Unsaved work")
+            self.assertEqual(at(402, self.PLAYING), 1)
+            self.assertEqual(at(701), 1)
+            self.assertEqual(at(703), 2)
 
     def test_a_limit_that_warned_closes_on_time(self) -> None:
         noon = dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()

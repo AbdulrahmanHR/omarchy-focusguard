@@ -20,7 +20,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -40,6 +40,7 @@ from focusguard_core import (  # noqa: E402
     PlayBank,
     config_lock,
     ensure_config,
+    is_in_schedule,
     local_day_bounds,
     ACTIVITY_SURE,
     normalize_activity,
@@ -61,6 +62,8 @@ from focusguard_presence import AWAY, Gamepads, Presence, gather  # noqa: E402
 STATUS_REFRESH_SECONDS = 60.0
 # How long a window stays open when its limit is reached without a warning before.
 CLOSE_GRACE_SECONDS = 300.0
+LIMIT_JUMP_SECONDS = 5.0  # a change that takes more than this from a limit is a surprise
+NOT_TOLD = -1.0  # in place of when the user heard about a limit: something changed since
 AWAY_STORE_SECONDS = 300.0
 # The database's user_version once history has been decided again: 4 in 1.6.0,
 # 5 for the ten activities.
@@ -306,6 +309,9 @@ class FocusGuardDaemon:
         self.snoozed_until: Dict[str, float] = {}
         # Limit -> when the user first heard of it today, and from when it may close windows.
         self.close_from: Dict[str, Tuple[float, float]] = {}
+        self.limit_left: Dict[str, Tuple[float, float, bool, bool]] = {}
+        self.limits_moved = False
+        self.history_version = self.store.conn.execute("PRAGMA data_version").fetchone()[0]
         self.last_notify_at: Dict[str, float] = {}
         self.last_close_at: Dict[str, float] = {}
         self.last_alert: Dict[str, Any] = {
@@ -549,6 +555,8 @@ class FocusGuardDaemon:
         self.last_alert = {"level": "none", "ruleId": "", "ruleName": "", "remainingSec": 0}
         self._running = self._switched_on()
         self._watched_from = now
+        # No time is counted while it is off.
+        self.limit_left.update({k: (now, v[1], False, v[3]) for k, v in self.limit_left.items()})
         if self._running:
             self._look_at_front_window()
             self.span_start_ts = now
@@ -692,6 +700,72 @@ class FocusGuardDaemon:
             return rule_matches(rule, self.active_app, self.active_title, self.active_category, self.active_group, None)
         return True
 
+    def _watch_limits(self, now: float, pb: Dict[str, Any], used: Callable[[Dict[str, Any]], float]) -> Dict[int, str]:
+        """Note the time left on every closing limit, whatever is in front, and return their names here.
+
+        When a label or a setting has just used up a limit, or let it close the
+        window in front, any earlier warning is out of date: the user has to
+        hear of it again before a window closes. So too after any label from
+        the Dashboard, which may be about a window that is not in front.
+        The daemon also moves time itself, as when it dates an absence back,
+        and that must not buy more time.
+        """
+        # Changes when the Dashboard or the command line wrote to the history.
+        version = self.store.conn.execute("PRAGMA data_version").fetchone()[0]
+        relabelled = version != self.history_version
+        moved = self.limits_moved or relabelled
+        self.limits_moved, self.history_version = False, version
+        keys: Dict[int, str] = {}
+        enforce = self.config.get("enforcementMode", "enforce") == "enforce"
+        for rule in self.config.get("limits", []) if enforce else []:
+            try:
+                if not rule.get("enabled", False) or rule.get("mode") != "timer" or rule.get("action") != "close":
+                    continue
+                if not is_in_schedule(rule.get("schedule"), _dt.datetime.fromtimestamp(now)):
+                    continue
+                daily = float(rule.get("dailyMinutes", 0) or 0) * 60.0
+                uses_bank = bool(rule.get("usePlayBank", False)) and bool(pb["enabled"])
+                # Below zero on purpose: more time moved into a used-up limit is news too.
+                left = daily - used(rule) if daily > 0 or not uses_bank else float("inf")
+            except (AttributeError, TypeError, ValueError):
+                continue  # Written by hand with a mistake in it.
+            if uses_bank:
+                left = min(left, pb["earned_sec"] - pb["used_sec"])
+            matches = rule_matches(
+                rule, self.active_app, self.active_title, self.active_category, self.active_group, self.active_activity
+            )
+            closable = matches and self._may_close(rule)
+            name = str(rule.get("id") or rule.get("name") or rule.get("pattern") or "limit")
+            key, copies = name, 1
+            while key in keys.values():
+                copies += 1
+                key = f"{name}#{copies}"
+            keys[id(rule)] = key
+
+            before = self.limit_left.get(key)
+            if before is None:
+                surprise = moved and not local_day_bounds(now)[0] <= self.close_from.get(key, (0.0, 0.0))[0] <= now
+            else:
+                then, had, ran, could_close = before
+                spent = max(0.0, now - then) if ran else 0.0
+                surprise = relabelled or moved and (
+                    had - left > spent + LIMIT_JUMP_SECONDS or (closable and not could_close)
+                )
+            if surprise and left < CLOSE_GRACE_SECONDS:
+                self.close_from[key] = (NOT_TOLD, 0.0)
+                self.last_notify_at.pop(f"{rule.get('id', '')}|exceeded-closing", None)
+            self.limit_left[key] = (now, left, matches or (uses_bank and self.active_group == "play"), closable)
+        for known in (self.limit_left, self.close_from):
+            for key in [k for k in known if k not in keys.values()]:
+                del known[key]  # Off, or only reminding: if it closes again later, that is news.
+        return keys
+
+    def _watch_limits_now(self, now: float) -> None:
+        """Note the time left before a command moves any of it."""
+        if self._running and not self.is_afk:
+            _, pb = self._today_summary_with_live(now)
+            self._watch_limits(now, pb, lambda r: self._rule_used_with_live(r, now))
+
     def _may_close_from(self, rule_id: str, now: float, wait: float) -> float:
         """When this limit may start closing windows today; wait seconds from now if the user first hears of it now.
 
@@ -701,6 +775,8 @@ class FocusGuardDaemon:
         """
         told, close_from = self.close_from.get(rule_id, (0.0, 0.0))
         if not local_day_bounds(now)[0] <= told <= now:
+            if told == NOT_TOLD:
+                wait = CLOSE_GRACE_SECONDS
             told, close_from = now, now + wait
             self.close_from[rule_id] = (told, close_from)
         return close_from
@@ -714,11 +790,20 @@ class FocusGuardDaemon:
         app_ovr_wakeup = self._next_app_override_wakeup(now)
 
         if self.is_afk or (not self.active_app and not self.active_title):
+            self._watch_limits_now(now)
             self.last_alert = {"level": "none", "ruleId": "", "ruleName": "", "remainingSec": 0}
             return app_ovr_wakeup
 
         _, pb = self._today_summary_with_live(now)
         now_dt = _dt.datetime.fromtimestamp(now)
+        known_used: Dict[int, float] = {}
+
+        def used(rule: Dict[str, Any]) -> float:
+            if id(rule) not in known_used:
+                known_used[id(rule)] = self._rule_used_with_live(rule, now)
+            return known_used[id(rule)]
+
+        limit_keys = self._watch_limits(now, pb, used)
         decision = LimitEvaluator.evaluate(
             rules=self.config.get("limits", []),
             app=self.active_app,
@@ -727,7 +812,7 @@ class FocusGuardDaemon:
             group_name=self.active_group,
             activity=self.active_activity,
             now_dt=now_dt,
-            rule_used_sec=lambda r: self._rule_used_with_live(r, now),
+            rule_used_sec=used,
             play_bank_remaining_sec=pb["remaining_sec"],
             enforcement_mode=str(self.config.get("enforcementMode", "enforce")),
             snoozed_until_map=self.snoozed_until,
@@ -739,6 +824,7 @@ class FocusGuardDaemon:
         matched = decision.get("matched_rule")
         rule_id = str(matched.get("id", "")) if matched else ""
         rule_name = str(matched.get("name", "")) if matched else ""
+        limit_key = limit_keys.get(id(matched), rule_id)
         status = decision["status"]
         rem = int(round(decision["remaining_sec"])) if decision["remaining_sec"] is not None else 0
 
@@ -746,11 +832,9 @@ class FocusGuardDaemon:
         if status == "warn":
             closes = matched.get("mode") == "timer" and matched.get("action") == "close"
             if closes and self.config.get("enforcementMode", "enforce") == "enforce" and self._may_close(matched):
-                self._may_close_from(rule_id, now, min(CLOSE_GRACE_SECONDS, decision["remaining_sec"]))
-        elif status == "ok" and self.snoozed_until.get(rule_id, 0.0) <= now:
-            self.close_from.pop(rule_id, None)  # Time to spare again, so the end will be news again.
+                self._may_close_from(limit_key, now, min(CLOSE_GRACE_SECONDS, decision["remaining_sec"]))
         elif status == "exceeded" and decision["should_close"]:
-            closes_in = max(0.0, self._may_close_from(rule_id, now, CLOSE_GRACE_SECONDS) - now)
+            closes_in = max(0.0, self._may_close_from(limit_key, now, CLOSE_GRACE_SECONDS) - now)
             if closes_in > 0:
                 rem = int(round(closes_in))
                 decision["next_wakeup_sec"] = min(closes_in, decision["next_wakeup_sec"] or closes_in)
@@ -1199,17 +1283,31 @@ class FocusGuardDaemon:
 
     # Commands that may save the config.
     _SAVING = frozenset({"session", "set_enforcement", "toggle_rule", "set_rule_mode", "add_rule", "delete_rule", "power"})
+    # Commands that may move time into a limit, or change the limit.
+    _MOVES_TIME = _SAVING | {"override", "set_override", "app_override", "reload"}
 
     def _handle_command(self, msg: Dict[str, Any]) -> None:
-        if str(msg.get("cmd") or "").strip() not in self._SAVING:
+        cmd = str(msg.get("cmd") or "").strip()
+        if cmd in self._MOVES_TIME:
+            if cmd != "reload":  # there the Dashboard has already moved it
+                self._watch_limits_now(time.time())
+            self.limits_moved = True
+        if cmd not in self._SAVING:
             self._run_command(msg)
             return
         with config_lock(self.config_path):
             # Start from what is saved now, so an edit the Dashboard just made
             # survives. A file that cannot be read keeps the settings in use.
             if self._config_readable():
-                self.config = ensure_config(self.config_path)
+                self._load_config()
             self._run_command(msg)
+
+    def _load_config(self) -> None:
+        """Take over what the Dashboard saved. New rules count like labels: closing limits warn again."""
+        before = self.config
+        self.config = ensure_config(self.config_path)
+        if any(before.get(k) != self.config.get(k) for k in ("categories", "studyKeywords", "limits", "playBank", "ml")):
+            self.history_version = -1
 
     def _config_readable(self) -> bool:
         try:
@@ -1493,7 +1591,7 @@ class FocusGuardDaemon:
                 _emit({"event": "error", "message": "config.json has a mistake in it; keeping the settings in use"})
                 return
             self._flush_span(now)
-            self.config = ensure_config(self.config_path)
+            self._load_config()
             self.coach.settings = clean_settings(self.config.get("coach"))
             self.ml_model.load_from_db()
             self.classifier = Classifier(
