@@ -24,6 +24,9 @@ from focusguard_core import (  # noqa: E402
     PlayBank,
     ensure_config,
     ACTIVITIES,
+    ACTIVITY_ALIASES,
+    ACTIVITY_LABELS,
+    LEGACY_ACTIVITIES,
     PRIVATE_WINDOW_TITLE,
     normalize_activity,
     local_day_bounds,
@@ -34,7 +37,9 @@ from focusguard_ml import PersonalClassifier  # noqa: E402
 
 
 # What the user can type for a group or activity.
-LABELS = [*ACTIVITIES, "focus", "chill", "neutral", "leisure", "productivity", "work", "play"]
+LABELS = [
+    *ACTIVITIES, *ACTIVITY_ALIASES, "focus", "chill", "neutral", *LEGACY_ACTIVITIES, "leisure", "productivity", "work", "play"
+]
 
 
 def _display_group(group: str) -> str:
@@ -97,7 +102,6 @@ def cmd_stats(args: argparse.Namespace) -> int:
     print(f"FocusGuard Stats ({args.range})")
     print(f"  Focus:        {_fmt_duration(summary['workSec'])}")
     print(f"  Chill:        {_fmt_duration(summary['playSec'])}")
-    print("  " + "  ".join(f"{name.capitalize()} {_fmt_duration(sec)}" for name, sec in summary["activities"].items()))
     print(f"  Neutral:      {_fmt_duration(summary['neutralSec'])}")
     print(f"  AFK:          {_fmt_duration(summary['afkSec'])}")
     if pb["enabled"]:
@@ -105,6 +109,11 @@ def cmd_stats(args: argparse.Namespace) -> int:
             f"  Chill Bank (today): {_fmt_duration(int(round(pb['remaining_sec'])))} left "
             f"/ {_fmt_duration(int(round(pb['earned_sec'])))} earned"
         )
+    if any(summary["activities"].values()):
+        print("\nActivities:")
+        for name, sec in summary["activities"].items():
+            if sec:
+                print(f"  {ACTIVITY_LABELS[name]:<12}  [{_display_group(ACTIVITIES[name]):<7}] {_fmt_duration(sec)}")
     if categories:
         print("\nTop Categories:")
         for c in categories[:8]:
@@ -172,7 +181,7 @@ def cmd_test_match(args: argparse.Namespace) -> int:
     print(f"category: {cat}")
     print(f"group:    {_display_group(grp)}")
     if d["activity"]:
-        print(f"activity: {d['activity'].capitalize()}{' (unsure)' if d['activityUnsure'] else ''}")
+        print(f"activity: {ACTIVITY_LABELS[d['activity']]}{' (unsure)' if d['activityUnsure'] else ''}")
     print(f"decided:  {d['source']}{' (unsure)' if d['unsure'] else ''}")
     if d["mlGroup"]:
         words = f", from: {', '.join(d['because'])}" if d["because"] else ""
