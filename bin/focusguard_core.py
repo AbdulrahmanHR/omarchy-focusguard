@@ -16,6 +16,7 @@ import csv
 import datetime as _dt
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -23,6 +24,7 @@ import socket
 import sqlite3
 import stat
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple, Union
@@ -247,8 +249,15 @@ def clean_presence(raw: Any) -> Dict[str, Any]:
             out["detectWatching"] = raw["detectWatching"]
         minutes = raw.get("maxWatchMinutes")
         if isinstance(minutes, (int, float)) and not isinstance(minutes, bool) and minutes == minutes:
-            out["maxWatchMinutes"] = int(max(0, min(1440, minutes)))
+            out["maxWatchMinutes"] = math.ceil(max(0, min(1440, minutes)))  # part of a minute must not become 0
     return out
+
+
+def clean_afk_timeout(raw: Any) -> int:
+    """Seconds without input before looking whether the user left; 180 if it is not a number."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw != raw:
+        return 180
+    return int(max(10, min(3600, raw)))
 
 
 def ensure_config(
@@ -275,8 +284,16 @@ def ensure_config(
     renamed = rename_legacy_categories(user_cfg)
     if update_legacy_activities(user_cfg) or renamed:
         try:
-            save_config(user_cfg, cfg_path)
-        except OSError:
+            with config_lock(cfg_path):
+                # Someone may have saved a change since it was read above.
+                with cfg_path.open("r", encoding="utf-8") as fh:
+                    latest = json.load(fh)
+                if isinstance(latest, dict):
+                    user_cfg = latest
+                    renamed = rename_legacy_categories(user_cfg)
+                    if update_legacy_activities(user_cfg) or renamed:
+                        save_config(user_cfg, cfg_path)
+        except (OSError, ValueError):
             pass  # Read-only config: the new names still apply in memory.
 
     merged = dict(defaults)
@@ -306,22 +323,34 @@ def ensure_config(
             priv_cfg.update(user_cfg["privacy"])
         merged["privacy"] = priv_cfg
     merged["presence"] = clean_presence(merged.get("presence"))
+    merged["afkTimeoutSeconds"] = clean_afk_timeout(merged.get("afkTimeoutSeconds"))
     return merged
+
+
+_locks_held = threading.local()
 
 
 @contextlib.contextmanager
 def config_lock(config_path: Optional[Path] = None) -> Iterator[None]:
     """Hold off other FocusGuard processes and threads while a config is loaded, changed, and saved.
 
-    Locks the config directory, so no lock file is left behind. Not reentrant.
+    Locks the config directory, so no lock file is left behind. A thread that
+    already holds it may take it again.
     """
     cfg_path = Path(config_path) if config_path else CONFIG_PATH
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(cfg_path.parent, os.O_RDONLY)
+    folder = cfg_path.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    held = _locks_held.__dict__.setdefault("folders", set())
+    if folder in held:
+        yield
+        return
+    fd = os.open(folder, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        held.add(folder)
         yield
     finally:
+        held.discard(folder)
         os.close(fd)
 
 
@@ -1751,6 +1780,24 @@ class ActivityStore:
         self._conn.commit()
         return changed
 
+    def note_update(self, now_ts: float) -> None:
+        """Remember when an update changed how windows are decided."""
+        self._conn.execute("CREATE TABLE IF NOT EXISTS notes (name TEXT PRIMARY KEY, value REAL)")
+        self._conn.execute("INSERT OR REPLACE INTO notes (name, value) VALUES ('updated_ts', ?)", (float(now_ts),))
+        self._conn.commit()
+
+    def rescore_from(self, now_ts: float) -> float:
+        """Where deciding today's windows again begins: midnight, or a later update.
+
+        Time from before an update stays as it was counted, or the next label
+        would use up today's limits all at once, and a limit may close windows.
+        """
+        day_start, _ = local_day_bounds(now_ts)
+        if not self._conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notes'").fetchone():
+            return day_start
+        row = self._conn.execute("SELECT value FROM notes WHERE name = 'updated_ts'").fetchone()
+        return max(day_start, float(row[0])) if row and row[0] <= now_ts else day_start
+
     def fill_activities(self, classifier: "Classifier", ml_model: Any, ml_config: Optional[Dict[str, Any]]) -> None:
         """Give a current activity to spans without one, or with one from when there were four.
 
@@ -1783,7 +1830,7 @@ class ActivityStore:
         """Whether something, such as an older FocusGuard still open, stored a name no longer used."""
         marks = ",".join("?" * len(LEGACY_ACTIVITIES))
         return self._conn.execute(
-            f"SELECT 1 FROM spans WHERE activity IN ({marks}) LIMIT 1", tuple(LEGACY_ACTIVITIES)
+            f"SELECT 1 FROM spans WHERE is_afk = 0 AND activity IN ({marks}) LIMIT 1", tuple(LEGACY_ACTIVITIES)
         ).fetchone() is not None
 
     def relabel_events(self, app: str, title: str, new_group: str, category: Optional[str] = None,

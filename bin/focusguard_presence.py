@@ -432,9 +432,10 @@ def gather(evidence: bool = True) -> Dict[str, Any]:
     bus = {
         str(e["name"]): e.get("pid") for e in (got.get("bus") if isinstance(got.get("bus"), list) else [])
         if isinstance(e, dict) and str(e.get("name")).startswith("org.mpris.MediaPlayer2.")
+        and e.get("pid")  # Without one it is only installed, and asking would start it.
     }
     ask = ["/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "GetAll", "s", "org.mpris.MediaPlayer2.Player"]
-    replies = _ask({n: ["busctl", "--user", "--json=short", "--timeout=1", "call", n, *ask] for n in list(bus)[:16]}, deadline)
+    replies = _ask({n: ["busctl", "--user", "--json=short", "--timeout=1", "--auto-start=no", "call", n, *ask] for n in list(bus)[:16]}, deadline)
     seen["players"] = [_player(name, bus[name], reply) for name, reply in replies.items()]
     seen["parents"] = _parents(
         [p["pid"] for p in seen["players"]] + [_stream(s)[0] for s in seen["playback"] + seen["capture"]]

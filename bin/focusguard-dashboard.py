@@ -1377,8 +1377,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     decision = clf.decide(app, title, ml_model=ml, ml_config=cfg.get("ml"))
                     kept = decision["category"] if decision["source"] == "taught" else None
                     relabeled += sum(store.relabel_events(app, t, label, kept, decision["activity"]) for t in same)
-                day_start, _ = local_day_bounds(now_dt.timestamp())
-                relabeled += store.rescore_uncertain(clf, ml, cfg.get("ml"), day_start)
+                relabeled += store.rescore_uncertain(clf, ml, cfg.get("ml"), store.rescore_from(now_dt.timestamp()))
             stats = ml.stats()
 
         self._send_json({"ok": True, "relabeled": relabeled, "previous": previous, "ml": stats})

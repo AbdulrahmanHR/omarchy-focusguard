@@ -23,6 +23,7 @@ if str(BIN_DIR) not in sys.path:
 import focusguard_apps  # noqa: E402
 import focusguard_sound  # noqa: E402
 from focusguard_coach import Coach, clean_settings  # noqa: E402
+import focusguard_core  # noqa: E402
 from focusguard_core import (  # noqa: E402
     PRIVATE_WINDOW_TITLE,
     ACTIVITIES,
@@ -477,6 +478,35 @@ class TestConfigBootstrap(unittest.TestCase):
 
 
 class TestLegacyCategoryRename(unittest.TestCase):
+    def test_an_update_keeps_a_change_saved_meanwhile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"schemaVersion": 1, "snoozeMinutes": 5}))
+            real = focusguard_core.config_lock
+
+            def after_someone_else(where):
+                path.write_text(json.dumps({"schemaVersion": 1, "snoozeMinutes": 9}))
+                return real(where)
+
+            with mock.patch.object(focusguard_core, "config_lock", after_someone_else):
+                self.assertEqual(ensure_config(path)["snoozeMinutes"], 9)
+            self.assertEqual(json.loads(path.read_text())["snoozeMinutes"], 9)
+
+    def test_an_update_works_while_the_same_thread_holds_the_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"schemaVersion": 1}))
+            with focusguard_core.config_lock(path):
+                self.assertGreater(ensure_config(path)["schemaVersion"], 1)
+
+    def test_odd_away_settings_are_corrected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            for raw, want in ((None, 180), ("soon", 180), (True, 180), (0, 10), (240, 240), (float("inf"), 3600)):
+                path.write_text(json.dumps({"schemaVersion": 1, "afkTimeoutSeconds": raw, "presence": {"maxWatchMinutes": 0.5}}))
+                config = ensure_config(path)
+                self.assertEqual((config["afkTimeoutSeconds"], config["presence"]["maxWatchMinutes"]), (want, 1))
+
     def test_config_rules_and_history_are_renamed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.json"
@@ -1295,6 +1325,21 @@ class TestDaemonLearning(unittest.TestCase):
         self.assertFalse(store.has_legacy_activities())
         self.assertEqual(model.stats()["activityCounts"]["watching"], 1)
 
+    def test_a_label_leaves_time_from_before_an_update_alone(self) -> None:
+        store, now = self.daemon.store, time.time()
+        day_start = dt.datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        self.assertEqual(store.rescore_from(now), day_start)
+        store.note_update(day_start + 60)
+        self.assertEqual(store.rescore_from(day_start + 120), day_start + 60)
+
+        span = lambda start, end: store.conn.execute(  # noqa: E731
+            "INSERT INTO spans (start_ts, end_ts, app, title, category, group_name, is_afk) "
+            "VALUES (?, ?, 'steam', 'Steam', 'Uncategorized', 'neutral', 0)", (start, end))
+        span(day_start + 10, day_start + 50)
+        span(day_start + 70, day_start + 80)
+        self.daemon._rescore_today(day_start + 120)
+        self.assertEqual([r[0] for r in store.conn.execute("SELECT group_name FROM spans ORDER BY start_ts")], ["neutral", "play"])
+
     def test_app_limit_still_closes_a_page_the_model_decided(self) -> None:
         self.daemon.config["limits"] = [
             {"id": "x", "name": "Brave", "enabled": True, "matchType": "app", "pattern": "^brave-browser$",
@@ -1752,19 +1797,33 @@ class TestDaemonDwellDebounce(unittest.TestCase):
                     self.assertEqual(self.daemon.active_app, "code")
                     self.assertEqual(self.daemon.active_address, "bb")
 
-    def test_afk_discards_pending_window(self) -> None:
+    def test_a_window_opened_just_before_leaving_is_not_forgotten(self) -> None:
         base = 1_700_000_000.0
-        self.daemon.active_app = "code"
-        self.daemon.active_title = "main.py"
+        self.daemon.active_app, self.daemon.active_title = "code", "main.py"
         self.daemon.span_start_ts = base
         self.daemon._refresh_classification(base)
-
-        with mock.patch.object(self.daemon_mod, "_emit"):
+        with mock.patch.object(self.daemon_mod, "_emit"), \
+                mock.patch.object(self.daemon_mod, "_close_window") as close, \
+                mock.patch.object(self.daemon_mod, "_send_notification") as notify:
             self.daemon._handle_hypr_line("activewindow>>steam,Steam", now_ts=base + 5.0)
-            self.assertIsNotNone(self.daemon.pending_window)
             self.daemon._handle_command({"cmd": "afk", "afk": True})
-            self.assertIsNone(self.daemon.pending_window)
             self.assertTrue(self.daemon.is_afk)
+            self.assertTrue(self.daemon._commit_pending_window(base + 9.0))
+            self.assertEqual(self.daemon.active_app, "steam")
+            self.daemon._evaluate_limits(base + 9.0)
+            close.assert_not_called()
+            notify.assert_not_called()
+
+    def test_losing_the_focus_to_the_lock_screen_keeps_the_window(self) -> None:
+        base = 1_700_000_000.0
+        self.daemon.active_app, self.daemon.active_title = "code", "main.py"
+        self.daemon.span_start_ts = base
+        self.daemon._refresh_classification(base)
+        with mock.patch.object(self.daemon_mod, "_emit"):
+            self.daemon._handle_hypr_line("activewindow>>,", now_ts=base + 5.0)
+            self.daemon._handle_command({"cmd": "afk", "afk": True})
+        self.assertIsNone(self.daemon.pending_window)
+        self.assertEqual(self.daemon.active_app, "code")
 
     def test_status_refreshes_only_while_time_is_counting(self) -> None:
         self.daemon.is_afk = False

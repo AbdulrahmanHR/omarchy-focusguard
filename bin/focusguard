@@ -270,8 +270,7 @@ def cmd_ml_teach(args: argparse.Namespace) -> int:
         decision = clf.decide(args.app, args.title, ml_model=model, ml_config=ml_cfg)
         kept = decision["category"] if decision["source"] == "taught" else None
         updated = store.relabel_events(args.app, args.title, norm_group, kept, decision["activity"])
-        day_start, _ = local_day_bounds(now_dt.timestamp())
-        updated += store.rescore_uncertain(clf, model, ml_cfg, day_start)
+        updated += store.rescore_uncertain(clf, model, ml_cfg, store.rescore_from(now_dt.timestamp()))
         total = model.stats()["totalExamples"]
 
     print(

@@ -458,6 +458,7 @@ class FocusGuardDaemon:
             today, _ = local_day_bounds()
             self.store.rescore_uncertain(self.classifier, self.ml_model, self.config.get("ml"), 0.0, until_ts=today)
         self.store.fill_activities(self.classifier, self.ml_model, self.config.get("ml"))
+        self.store.note_update(time.time())
         conn.execute(f"PRAGMA user_version = {HISTORY_VERSION}")
         conn.commit()
 
@@ -501,13 +502,14 @@ class FocusGuardDaemon:
             return False
         before = (self.is_afk, self.last_presence)
         self.presence.look(
-            now, self.config.get("presence") or {}, float(self.config.get("afkTimeoutSeconds") or 180),
+            now, self.config.get("presence") or {}, float(self.config["afkTimeoutSeconds"]),
             self.active_activity == "playing" and not shows_pages(self.active_app),
         )
         away = self.presence.state == AWAY
         since = min(now, max(self.presence.since, self._watched_from))
         if away and (not self.is_afk or since < self._away_from):
-            self.pending_window = None
+            if self.pending_window is not None and not self.pending_window["app"]:
+                self.pending_window = None  # Locking took the focus; the window is still the same.
             self._coach_tick(now)
             self._flush_span(now)
             self._store_away(since, now)
@@ -599,7 +601,7 @@ class FocusGuardDaemon:
 
     def _rescore_today(self, now: float) -> None:
         """Decide again about today's windows nobody labelled."""
-        self._rescore(local_day_bounds(now)[0])
+        self._rescore(self.store.rescore_from(now))
 
     def _rescore(self, since: float, window: Optional[Tuple[str, str]] = None) -> None:
         if self._ml_enabled():
@@ -823,7 +825,7 @@ class FocusGuardDaemon:
                 "alert": self.last_alert,
                 "coach": self.coach.status(now),
                 "enabled": self._running,
-                "afkTimeoutSeconds": int(self.config.get("afkTimeoutSeconds", 180)),
+                "afkTimeoutSeconds": int(self.config["afkTimeoutSeconds"]),
                 "configPath": str(self.config_path),
             }
         )

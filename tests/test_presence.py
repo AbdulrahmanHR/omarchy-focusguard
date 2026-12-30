@@ -360,6 +360,19 @@ class TestGather(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 2.0)
         self.assertEqual((seen["playback"], seen["windows"], seen["inhibitors"]), ([], [{"pid": 0}], None))
 
+    def test_a_player_that_is_not_running_is_never_asked(self):
+        asked = []
+
+        def ask(commands, _deadline):
+            asked.append(commands)
+            return {"bus": [{"name": "org.mpris.MediaPlayer2.off", "pid": None},
+                            {"name": "org.mpris.MediaPlayer2.on", "pid": 5}]} if "bus" in commands else {}
+
+        with mock.patch.object(presence, "_ask", ask):
+            presence.gather(True)
+        self.assertEqual(list(asked[1]), ["org.mpris.MediaPlayer2.on"])
+        self.assertIn("--auto-start=no", asked[1]["org.mpris.MediaPlayer2.on"])
+
     def test_player_from_busctl(self):
         reply = {"type": "a{sv}", "data": [{
             "PlaybackStatus": {"type": "s", "data": "Playing"},
