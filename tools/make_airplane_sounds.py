@@ -46,7 +46,8 @@ ROOMS = {
 
 # tones: (start second, pitch in Hz, seconds long; None lets it ring).
 # say_at: when the voice starts, counted from the first tone.
-# repeat: a short call said several times after the line, with seconds of silence.
+# repeat: a short call said several times, with "gap" seconds of silence (below 0 they
+# overlap). It comes after the line, "before" seconds later, or "after" seconds ahead of it.
 SOUNDS = {
     # Three notes climbing: arrived.
     "break": {
@@ -82,7 +83,8 @@ SOUNDS = {
     "warn": {
         "room": "cockpit", "tones": [(0.0, 659.3, 0.11), (0.19, 659.3, 0.11)],
         "say_at": 0.52, "voice": "bm_george", "speed": 1.05,
-        "line": "Low fuel! Low fuel! Prepare to land.",
+        "line": "Prepare to land.",
+        "repeat": {"line": "Low fuel!", "speed": 1.5, "times": 2, "gap": -0.06, "after": 0.14},
     },
     # Two tones taking turns, high and low.
     "limit": {
@@ -188,10 +190,12 @@ def render(spec, kokoro):
         call = speak(kokoro, again["line"], spec["voice"], again["speed"], 0.04, 0.012)
         print(f"  {again['line']} {len(call) / RATE:.2f} s each")
         call *= np.abs(voice).max() / np.abs(call).max()
-        gap = np.zeros(int(again["gap"] * RATE))
-        voice = np.concatenate(
-            [voice, np.zeros(int(again["before"] * RATE)), *[part for _ in range(again["times"]) for part in (call, gap)]]
-        )
+        step = len(call) + int(again["gap"] * RATE)
+        calls = np.zeros(step * (again["times"] - 1) + len(call) + max(0, int(again["gap"] * RATE)))
+        for i in range(again["times"]):
+            calls[i * step : i * step + len(call)] += call
+        pause = np.zeros(int(again.get("after", again.get("before")) * RATE))
+        voice = np.concatenate([calls, pause, voice] if "after" in again else [voice, pause, calls])
     voice = compress(band(voice, *room["band"]))
     voice = np.tanh(room["drive"] * voice / np.abs(voice).max()) / np.tanh(room["drive"])
     voice = band(voice, *room["band"])
