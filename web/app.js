@@ -591,7 +591,7 @@
     // Undo sits at the bottom, so the keyboard may have come a long way from the row.
     if (!undone || node === $("main") || !node.matches(":focus-visible")) return;
     const box = node.getBoundingClientRect();
-    if (box.top < 76 || box.bottom > window.innerHeight - 84) node.scrollIntoView({ block: "center" });
+    if (box.top < document.querySelector(".topbar").offsetHeight || box.bottom > window.innerHeight - 84) node.scrollIntoView({ block: "center" });
   }
 
   // The label of an app or page. Press it to change it.
@@ -796,7 +796,7 @@
         el("h1", null, summary.workSec >= 60 ? [duration(summary.workSec), " of focus"] : summary.activeSec ? "No focus time yet" : "Nothing tracked yet"),
         el("p", { class: "lead" }, summary.activeSec
           ? [duration(summary.playSec), " of chill", isToday && earns ? [", ", bank.remainingSec > 0 ? duration(bank.remainingSec) + " left to spend" : "none left to spend"] : null, "."]
-          : isToday ? "Use the computer as usual and your day shows up here." : "FocusGuard did not see any activity on this day.")),
+          : isToday ? el("span", { class: "while-on" }, "Use the computer as usual and your day shows up here.") : "FocusGuard did not see any activity on this day.")),
       el("div", { class: "stepper-day", role: "group", "aria-label": "Day" },
         el("button", {
           type: "button", class: "btn icon", "aria-label": "Day before", data: { focus: "day-before" },
@@ -807,13 +807,11 @@
           type: "button", class: "btn icon", "aria-label": "Day after", data: { focus: "day-after" }, disabled: isToday, onclick: () => openDay(shiftDate(state.date, 1)),
         }, icon("chevron"))));
 
-    const off = state.config?.enabled === false && isToday
-      ? el("p", { class: "note" }, "FocusGuard is off, so nothing is being tracked. Turn it on from its icon in the bar.") : null;
     if (!summary.activeSec && !summary.afkSec) {
-      show("today", head, off);
+      show("today", head);
       return;
     }
-    show("today", head, off, isToday ? nextStep(data) : null,
+    show("today", head, isToday ? nextStep(data) : null,
       dayRibbon(data, isToday),
       el("div", { class: "columns" },
         splitSection("Where the time went", data, {
@@ -966,7 +964,7 @@
         el("h1", null, summary.workSec >= 60 ? duration(summary.workSec) + " of focus" : summary.activeSec ? "No focus time yet" : "Nothing tracked yet"),
         el("p", { class: "lead" }, summary.activeSec
           ? "In " + range + "." + (best && series.length > 1 ? " Best day: " + dayName(best.date) + ", " + duration(best.workSec) + "." : "")
-          : "Use the computer as usual. Your days, your best hours, and what distracts you show up here.")),
+          : el("span", { class: "while-on" }, "Use the computer as usual. Your days, your best hours, and what distracts you show up here."))),
       picker);
     if (!summary.activeSec) {
       show("trends", head);
@@ -1280,6 +1278,8 @@
   // ---------- Settings ----------
   async function saveConfig(body) {
     const res = await api("/api/config", body);
+    latest.config = (latest.config || 0) + 1; // An answer still on its way is from before this.
+    $("view-settings").removeAttribute("aria-busy");
     state.config = res.config;
     syncSettings();
   }
@@ -1288,8 +1288,35 @@
   const syncers = [];
   function syncSettings() {
     if (!state.config) return;
+    showPower(state.config);
     for (const sync of syncers) sync(state.config);
   }
+
+  // The words of the popup's switch, as in i18n/en.json.
+  const POWER = { turnOff: "Turn everything off", turnOn: "Turn FocusGuard on" };
+
+  // The main switch in the top bar. As for the daemon, only false is off.
+  function showPower(cfg) {
+    const node = $("power");
+    const on = cfg.enabled !== false;
+    node.checked = on;
+    node.disabled = false;
+    node.title = on ? POWER.turnOff : POWER.turnOn;
+    $("off-line").hidden = on;
+    document.body.classList.toggle("is-off", !on);
+  }
+
+  const setPower = () => busy($("power"), async () => {
+    const on = $("power").checked;
+    try {
+      await saveConfig({ changes: { enabled: on } });
+      if (!on) announce($("off-line").textContent);
+    } catch (err) {
+      showPower(state.config); // What is saved, not what was pressed.
+      toast(err.message, { error: true });
+      loadSettings();
+    }
+  });
 
   // One setting: words on the left, its control on the right, and what became of the last change.
   function row(label, hint, control, id) {
@@ -2276,6 +2303,9 @@
     });
     $("menu").addEventListener("keydown", menuKeys);
     $("btn-guide").addEventListener("click", toggleGuide);
+    // One change at a time, without taking the keyboard off the switch as disabling it would.
+    $("power").addEventListener("click", (evt) => { if (evt.currentTarget.getAttribute("aria-busy") === "true") evt.preventDefault(); });
+    $("power").addEventListener("change", setPower);
     document.addEventListener("keydown", (evt) => {
       if (evt.key === "Escape") closeGuide();
     });

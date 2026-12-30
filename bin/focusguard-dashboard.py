@@ -906,6 +906,8 @@ def _validate_new_values(data: Dict[str, Any]) -> Optional[str]:
     def whole(value: Any, low: int, high: int) -> bool:
         return isinstance(value, int) and number(value, low, high)
 
+    if not isinstance(data.get("enabled", True), bool):
+        return "Config 'enabled' must be a boolean."
     if "afkTimeoutSeconds" in data and not whole(data["afkTimeoutSeconds"], 30, 3600):
         return "Config 'afkTimeoutSeconds' must be a whole number between 30 and 3600."
     presence = data.get("presence", {})

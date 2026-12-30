@@ -314,6 +314,14 @@ class TestWebFiles(unittest.TestCase):
             line = next(line for line in app.splitlines() if row in line)
             self.assertIn("data: { app: ", line, "found again when the label's own button is gone")
 
+    def test_the_main_switch_says_what_the_popups_says(self) -> None:
+        app = (PLUGIN_DIR / "web/app.js").read_text("utf-8")
+        strings = json.loads((PLUGIN_DIR / "i18n/en.json").read_text("utf-8"))
+        for name in ("turnOff", "turnOn"):
+            self.assertIn(f'{name}: "{strings["power." + name]}"', app)
+        page = (PLUGIN_DIR / "web/index.html").read_text("utf-8")
+        self.assertIn('<input type="checkbox" role="switch" class="switch" id="power" aria-label="FocusGuard"', page)
+
 
 class TestServer(TempDirCase):
     def setUp(self) -> None:
@@ -657,6 +665,23 @@ class TestServer(TempDirCase):
             self.assertEqual(save(**bad), 400, bad)
             self.assertEqual(self.request("POST", "/api/config", {**cfg, **bad})[0], 400, bad)
         self.assertEqual(self.config(), cfg)
+
+    def test_the_main_switch_is_saved_and_takes_only_true_or_false(self) -> None:
+        def enabled():
+            return self.request("GET", "/api/config")[1]["enabled"]
+
+        self.assertIs(enabled(), True)
+        cfg = self.config()
+        del cfg["enabled"]
+        save_config(cfg, self.cfg_path)
+        self.assertIs(enabled(), True, "a missing setting means on")
+        for on in (False, True):
+            status, body = self.request("POST", "/api/config", {"changes": {"enabled": on}})
+            self.assertEqual((status, body["config"]["enabled"], self.config()["enabled"], enabled()), (200, on, on, on))
+        before = self.config()
+        for bad in ("false", "", 0, 1, None, [], {}):
+            self.assertEqual(self.request("POST", "/api/config", {"changes": {"enabled": bad}})[0], 400, bad)
+        self.assertEqual(self.config(), before)
 
     def test_notification_settings(self) -> None:
         def save(**changes):
