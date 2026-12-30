@@ -302,6 +302,7 @@ class FocusGuardDaemon:
     def __init__(self, config_path: Optional[Path] = None, db_path: Optional[Path] = None) -> None:
         self.config_path = Path(config_path) if config_path else CONFIG_PATH
         self.config = ensure_config(self.config_path)
+        self.config_broken = not self._config_readable()  # and these are not the user's settings
         self.store = ActivityStore(db_path)
         ml_cfg = self.config.get("ml") or {}
         self.ml_model = PersonalClassifier(self.store.conn)
@@ -1927,7 +1928,14 @@ class FocusGuardDaemon:
             # survives. A file that cannot be read keeps the settings in use.
             if self._config_readable():
                 self._load_config()
+            elif self.config_broken and cmd not in ("session", "power"):
+                _emit({"event": "error", "message": "config.json has a mistake in it. Until it is corrected, limits only remind."})
+                return
             self._run_command(msg)
+
+    def _save_config(self) -> None:
+        if not self.config_broken:  # else it would replace the user's settings with the defaults
+            save_config(self.config, self.config_path)
 
     def _load_config(self) -> None:
         """Take over what the Dashboard saved. New rules count like labels: closing limits warn again.
@@ -1936,7 +1944,7 @@ class FocusGuardDaemon:
         which one covers other windows, or has less time left than before.
         """
         before = self.config
-        self.config = ensure_config(self.config_path)
+        self.config, self.config_broken = ensure_config(self.config_path), False
         changed = {k for k in ("categories", "studyKeywords", "limits", "playBank", "ml", "activities") if before.get(k) != self.config.get(k)}
         if changed:
             self._follow_limits(before.get("limits"))
@@ -1980,7 +1988,7 @@ class FocusGuardDaemon:
                 self._coach_tick(now)
                 self._flush_span(now)
                 self.config["enabled"] = on
-                save_config(self.config, self.config_path)
+                self._save_config()
                 self._apply_switch(now)
             self._evaluate_limits(now)
             self._emit_status(now)
@@ -1999,7 +2007,7 @@ class FocusGuardDaemon:
             settings = clean_settings(settings)
             if settings != self.config.get("coach"):
                 self.config["coach"] = settings
-                save_config(self.config, self.config_path)
+                self._save_config()
             self.coach.settings = settings
             self._coach_tick(now)
             name, _, wanted = str(msg.get("action") or "").partition(":")
@@ -2023,7 +2031,7 @@ class FocusGuardDaemon:
                 _emit({"event": "error", "message": f"Invalid enforcement mode: {mode}"})
                 return
             self.config["enforcementMode"] = mode
-            save_config(self.config, self.config_path)
+            self._save_config()
             self._evaluate_limits(now)
             self._emit_status(now)
             return
@@ -2125,7 +2133,7 @@ class FocusGuardDaemon:
                         rule["enabled"] = bool(msg["enabled"])
                     else:
                         rule["enabled"] = not bool(rule.get("enabled", False))
-                    save_config(self.config, self.config_path)
+                    self._save_config()
                     self._evaluate_limits(now)
                     self._emit_status(now)
                     return
@@ -2141,7 +2149,7 @@ class FocusGuardDaemon:
             for rule in objects_in(self.config.get("limits")):
                 if str(rule.get("id")) == rule_id:
                     rule["mode"] = mode
-                    save_config(self.config, self.config_path)
+                    self._save_config()
                     self._evaluate_limits(now)
                     self._emit_status(now)
                     return
@@ -2187,7 +2195,7 @@ class FocusGuardDaemon:
             except ValueError as exc:
                 _emit({"event": "error", "message": str(exc)})
                 return
-            save_config(self.config, self.config_path)
+            self._save_config()
             self._evaluate_limits(now)
             self._emit_status(now)
             return
@@ -2198,7 +2206,7 @@ class FocusGuardDaemon:
                 _emit({"event": "error", "message": f"Rule not found: {rule_id}"})
                 return
             self.config["limits"] = [r for r in self.config["limits"] if not (isinstance(r, dict) and str(r.get("id")) == rule_id)]
-            save_config(self.config, self.config_path)
+            self._save_config()
             self._evaluate_limits(now)
             self._emit_status(now)
             return

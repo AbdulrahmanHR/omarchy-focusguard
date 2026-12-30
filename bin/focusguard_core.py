@@ -359,7 +359,11 @@ def ensure_config(
     config_path: Optional[Path] = None,
     default_config_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Ensure config file exists (copying default-config.json if missing) and return parsed dict."""
+    """Ensure config file exists (copying default-config.json if missing) and return parsed dict.
+
+    One that is there but cannot be read gives the defaults, with limits that
+    only remind: they are not the user's, so they must not close anything.
+    """
     cfg_path = Path(config_path) if config_path else CONFIG_PATH
     def_path = Path(default_config_path) if default_config_path else DEFAULT_CONFIG_PATH
 
@@ -371,10 +375,10 @@ def ensure_config(
     try:
         with cfg_path.open("r", encoding="utf-8") as fh:
             user_cfg = json.load(fh)
-        if not isinstance(user_cfg, dict):
-            user_cfg = {}
     except (OSError, ValueError):  # Unreadable: defaults in memory; save_config keeps the file.
-        user_cfg = {}
+        user_cfg = None
+    if not isinstance(user_cfg, dict):
+        user_cfg, defaults["enforcementMode"] = {}, "remind"
 
     renamed = rename_legacy_categories(user_cfg)
     if update_legacy_activities(user_cfg) or renamed:

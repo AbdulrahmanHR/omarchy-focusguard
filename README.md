@@ -46,7 +46,7 @@ FocusGuard is designed for laptop battery life:
 
 ## Configuration
 
-User configuration lives at `~/.config/focusguard/config.json` (auto-created from `default-config.json` on first run and hot-reloaded automatically when edited).
+User configuration lives at `~/.config/focusguard/config.json` (auto-created from `default-config.json` on first run and hot-reloaded automatically when edited). If there is a mistake in it after a restart, limits only remind until it is corrected.
 
 ```json
 {

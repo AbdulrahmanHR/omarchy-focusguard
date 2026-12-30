@@ -496,6 +496,42 @@ class TestTheSaveDialog(LimitCase):
                 self.assertGreater(len([e for e in desk.events if e.kind == "asked"]), asked)
 
 
+class TestAFileThatCannotBeRead(LimitCase):
+    def test_after_a_restart_it_only_reminds(self) -> None:
+        for text in ('{"enforcementMode": "remind",, }', "", '["a list"]', "\0"):
+            with self.subTest(text=text), Desk() as desk:
+                desk.config_path.write_text(text, encoding="utf-8")
+                desk.restart()
+                desk.use("steam", seconds=1500)
+                self.assertEqual((desk.closed(), desk.daemon.config["enforcementMode"]), ([], "remind"))
+                self.assertIn("Gaming Limit daily limit reached", [e.text for e in desk.said()])
+
+    def test_nothing_is_saved_over_it(self) -> None:
+        with Desk(GAMES) as desk:
+            good = desk.config_path.read_text(encoding="utf-8")
+            desk.config_path.write_text(good[:-1] + ",", encoding="utf-8")
+            desk.restart()
+            for command in ({"cmd": "set_enforcement", "mode": "enforce"}, {"cmd": "toggle_rule", "ruleId": "gaming-timer"},
+                            {"cmd": "add_rule", "app": "x"}, {"cmd": "delete_rule", "ruleId": "gaming-timer"},
+                            {"cmd": "session", "action": "start", "focus": 33}, {"cmd": "power", "on": False}, {"cmd": "power", "on": True}):
+                desk.do(**command)
+                self.assertEqual(desk.config_path.read_text(encoding="utf-8"), good[:-1] + ",", command)
+                self.assertEqual([p.name for p in desk.dir.glob("config.json*")], ["config.json"])
+                self.assertEqual(desk.daemon.config["enforcementMode"], "remind")
+            self.assertEqual(desk.daemon.coach.phase, "idle")
+            desk.config_path.write_text(good, encoding="utf-8")  # and once it can be read again
+            desk.do("reload").use("steam", seconds=700)
+            self.assertEqual(len(desk.closed()), 1)
+            desk.do("set_enforcement", mode="remind")
+            self.assertIn('"remind"', desk.config_path.read_text(encoding="utf-8"))
+
+    def test_no_file_is_the_first_run(self) -> None:
+        with Desk() as desk:
+            desk.config_path.unlink()
+            desk.restart()
+            self.assertEqual(desk.daemon.config["enforcementMode"], "enforce")
+
+
 class TestAppSessions(LimitCase):
     LIMITS = {
         "timer": GAMING,
