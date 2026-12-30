@@ -21,13 +21,79 @@ function unsubscribe(fn) {
   if (idx !== -1) listeners.splice(idx, 1)
 }
 
-// What the user can say they are doing, as the popup lays it out: one row per
-// group. The same ids and groups as ACTIVITIES in bin/focusguard_core.py.
+// The built-in activities, in the order the popup shows its groups. The same
+// ids and groups as ACTIVITIES in bin/focusguard_core.py. The daemon says which
+// ones the user kept, renamed, or added.
 var activityRows = [
   { group: "work", ids: ["coding", "writing", "studying", "working"] },
   { group: "play", ids: ["playing", "watching", "browsing"] },
   { group: "neutral", ids: ["messaging", "worship", "errands"] }
 ]
+
+function builtinActivities() {
+  var list = []
+  activityRows.forEach(function(row) {
+    row.ids.forEach(function(id) { list.push({ id: id, group: row.group, label: null }) })
+  })
+  return list
+}
+
+// The daemon's list without what cannot be shown; the built-in ones if nothing
+// is left. No label means the popup's own word for it.
+function cleanActivities(list) {
+  var groups = activityRows.map(function(row) { return row.group })
+  var seen = []
+  var clean = []
+  for (var i = 0; Array.isArray(list) && i < list.length; i++) {
+    var item = list[i]
+    if (!item || typeof item.id !== "string" || item.id === "" || seen.indexOf(item.id) >= 0) continue
+    if (groups.indexOf(item.group) < 0) continue
+    seen.push(item.id)
+    clean.push({ id: item.id, group: item.group, label: typeof item.label === "string" && item.label !== "" ? item.label : null })
+  }
+  return clean.length > 0 ? clean : builtinActivities()
+}
+
+// The buttons of each group, broken into lines of `cells` cells. cellsFor says
+// how many a button needs. A group without buttons is left out.
+function activityLines(activities, cells, cellsFor) {
+  return activityRows.map(function(row) {
+    var lines = []
+    var used = cells
+    activities.forEach(function(activity) {
+      if (activity.group !== row.group) return
+      var span = Math.max(1, Math.min(cells, cellsFor(activity)))
+      if (used + span > cells) {
+        lines.push([])
+        used = 0
+      }
+      lines[lines.length - 1].push({ id: activity.id, cell: used, span: span })
+      used += span
+    })
+    return { group: row.group, lines: lines }
+  }).filter(function(row) { return row.lines.length > 0 })
+}
+
+// The button nearest to this one on the line above (dy -1) or below (1), or ""
+// when there is no such line.
+function activityBeside(rows, id, dy) {
+  var lines = rows.reduce(function(all, row) { return all.concat(row.lines) }, [])
+  for (var i = 0; i < lines.length; i++) {
+    var from = lines[i].filter(function(button) { return button.id === id })[0]
+    if (!from) continue
+    var next = lines[i + dy] || []
+    var best = ""
+    var bestGap = Infinity
+    next.forEach(function(button) {
+      var gap = Math.abs((button.cell + button.span / 2) - (from.cell + from.span / 2))
+      if (gap >= bestGap) return
+      best = button.id
+      bestGap = gap
+    })
+    return best
+  }
+  return ""
+}
 
 function formatDuration(seconds) {
   var s = Number(seconds)

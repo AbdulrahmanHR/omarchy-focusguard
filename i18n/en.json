@@ -11,7 +11,7 @@
   "hero.productive": "%1% focus today",
   "bar.blocked": "BLOCK",
   "bar.tooltip.offline": "FocusGuard\nNot running",
-  "bar.tooltip.active": "FocusGuard · %1\n%2 · %3\nFocus %4 · Chill %5",
+  "bar.tooltip.active": "FocusGuard · %1\n%4 · %5\nFocus %2 · Chill %3",
   "bar.tooltip.afk": "FocusGuard · %1\nAway\nFocus %2 · Chill %3",
   "alert.limit": "Limit",
   "alert.warn": "%1 · %2 left",

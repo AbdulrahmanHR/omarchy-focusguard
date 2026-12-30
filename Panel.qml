@@ -105,6 +105,33 @@ Panel {
     return activity === "" ? strings.t("note.neutral") : ""
   }
 
+  // The user's labels, laid out as on screen: groups, their lines, and buttons.
+  readonly property var activities: fg && fg.activities ? fg.activities : Shared.builtinActivities()
+  readonly property var activityRows: nameMetrics.font
+    ? Shared.activityLines(activities, activityGrid.cells, cellsFor) : []
+
+  // Bold, as a lit button is, so lighting one never moves the others.
+  FontMetrics {
+    id: nameMetrics
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.bodySmall
+    font.bold: true
+  }
+
+  // Cells of the grid a button needs to show its name in full. The popup's own
+  // words fit in one.
+  function cellsFor(activity) {
+    if (!activity.label) return 1
+    var needed = nameMetrics.advanceWidth(activity.label) + Style.space(8)
+    return Math.ceil((needed + activityGrid.gap) / (activityGrid.cellWidth + activityGrid.gap))
+  }
+
+  function activityName(id) {
+    for (var i = 0; i < activities.length; i++)
+      if (activities[i].id === id && activities[i].label) return activities[i].label
+    return strings.t("activity." + id, id)
+  }
+
   readonly property bool hasActiveApp: live && !isAfk && activeAppName !== ""
 
   readonly property string modeBadgeText: enforcementMode === "remind"
@@ -160,13 +187,14 @@ Panel {
         .arg(playStr)
     }
     var app = Shared.neutralizeMarkup(activeAppLabel || strings.t("panel.noActiveWindow"))
-    var cat = activity !== "" ? strings.t("activity." + activity) : strings.t("note.neutral")
+    var cat = activity !== "" ? activityName(activity) : strings.t("note.neutral")
+    // The label last: arg() would fill in a "%1" that is part of it.
     return strings.t("bar.tooltip.active")
       .arg(modeBadgeText)
-      .arg(app)
-      .arg(cat)
       .arg(workStr)
       .arg(playStr)
+      .arg(app)
+      .arg(cat)
   }
 
   // Rounded up, so a 50 minute session opens on 50m and never shows 0m early.
@@ -240,8 +268,11 @@ Panel {
     var rows = [daemonReady ? ["dashboard", "power"] : ["dashboard"]]
     if (isAlerting) rows.push(["snooze"])
     if (hasActiveApp) {
-      for (var i = 0; i < Shared.activityRows.length; i++)
-        rows.push(Shared.activityRows[i].ids.map(function(id) { return "activity:" + id }))
+      activityRows.forEach(function(row) {
+        row.lines.forEach(function(line) {
+          rows.push(line.map(function(button) { return "activity:" + button.id }))
+        })
+      })
     }
     if (live) {
       rows.push(phase === "break" ? ["session", "extend"] : ["session"])
@@ -280,10 +311,10 @@ Panel {
     var next = cursorRows[Math.max(0, Math.min(cursorRows.length - 1, at + dy))]
     if (next === row) return
     // Straight up or down between activities; from elsewhere, to the lit one.
-    var fromActivity = cursorTarget.indexOf("activity:") === 0
-    var lit = next.indexOf("activity:" + activity)
-    cursorTarget = next[fromActivity && next[0].indexOf("activity:") === 0
-      ? Math.min(column, next.length - 1) : Math.max(0, lit)]
+    var beside = cursorTarget.indexOf("activity:") === 0
+      ? Shared.activityBeside(activityRows, cursorTarget.slice(9), dy) : ""
+    cursorTarget = beside !== "" ? "activity:" + beside
+      : next[Math.max(0, next.indexOf("activity:" + activity))]
   }
 
   function activateCursor() {
@@ -656,7 +687,7 @@ Panel {
 
               Label {
                 // The Watching button already says it when it is lit.
-                visible: root.isWatching && (root.activity !== "watching" || root.unsure)
+                visible: root.isWatching && (root.unsure || root.activityName(root.activity) !== text)
                 elide: Text.ElideNone
                 text: strings.t("note.watching")
                 color: root.dim
@@ -675,15 +706,16 @@ Panel {
           Column {
             id: activityGrid
             readonly property real gap: Style.space(6)
-            readonly property real cellWidth: Math.floor((width - Style.space(44) - gap * 4) / 4)
+            readonly property int cells: 4
+            readonly property real cellWidth: Math.floor((width - Style.space(44) - gap * cells) / cells)
             // The names take what the buttons leave, so both edges line up.
-            readonly property real nameWidth: width - (cellWidth + gap) * 4
+            readonly property real nameWidth: width - (cellWidth + gap) * cells
             visible: root.hasActiveApp
             width: parent.width
             spacing: gap
 
             Repeater {
-              model: Shared.activityRows
+              model: root.activityRows
 
               Row {
                 id: activityRow
@@ -702,20 +734,39 @@ Panel {
                   font.pixelSize: Style.font.caption
                 }
 
-                Repeater {
-                  model: activityRow.modelData.ids
+                // Closer than the groups, so wrapped lines read as one.
+                Column {
+                  spacing: Style.space(3)
 
-                  TextButton {
-                    required property string modelData
-                    readonly property bool isNow: root.activity === modelData && !root.unsure
-                    target: "activity:" + modelData
-                    width: activityGrid.cellWidth
-                    horizontalPadding: Style.space(2)
-                    text: strings.t("activity." + modelData)
-                    selected: isNow
-                    tooltipText: isNow && root.activeInfo.chosen === true
-                      ? strings.t("activity.undo") : strings.t("activity." + modelData + ".hint")
-                    onClicked: root.chooseActivity(modelData)
+                  Repeater {
+                    model: activityRow.modelData.lines
+
+                    Row {
+                      id: activityLine
+                      required property var modelData
+                      spacing: activityGrid.gap
+
+                      Repeater {
+                        model: activityLine.modelData
+
+                        TextButton {
+                          required property var modelData
+                          readonly property string activity: modelData.id
+                          readonly property bool isNow: root.activity === activity && !root.unsure
+                          target: "activity:" + activity
+                          width: (activityGrid.cellWidth + activityGrid.gap) * modelData.span - activityGrid.gap
+                          // One height for every script: Arabic and emoji stand differently.
+                          height: startButton.implicitHeight
+                          horizontalPadding: Style.space(2)
+                          text: root.activityName(activity)
+                          selected: isNow
+                          // The user's own have no hint: their name, in case it is cut short.
+                          tooltipText: isNow && root.activeInfo.chosen === true
+                            ? strings.t("activity.undo") : strings.t("activity." + activity + ".hint", text)
+                          onClicked: root.chooseActivity(activity)
+                        }
+                      }
+                    }
                   }
                 }
               }
