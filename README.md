@@ -160,7 +160,7 @@ focusguard clear --all       # Clear all activity history and reset AI model
 # Your activity labels
 focusguard labels                                 # List them, with the removed ones (--json for scripts)
 focusguard labels add "Thesis" --group focus      # Or chill, or neutral
-focusguard labels rename coding "Programming"     # "" gives a built-in label its own name back
+focusguard labels rename coding "Programming"     # By name or id; "" gives a built-in label its own name back
 focusguard labels remove writing --into Thesis    # Its time counts as Thesis from now on
 focusguard labels restore writing                 # Back, with its past time
 ```
@@ -173,7 +173,7 @@ FocusGuard starts with ten activity labels. Change them in the **Dashboard** or 
 - **Rename** any label. Limits and history follow.
 - **Remove** any label, as long as Focus and Chill keep one each. Nothing is deleted: you choose which label its time counts as, and putting it back brings its past time and learning back.
 
-A label that a limit, a matching rule, or a labelled app uses cannot be removed until you change that. If a removal brings time into a limit that closes windows, you are warned and get five minutes first.
+Apps you labelled with it follow along, and get it back too. A label that a limit or a matching rule uses cannot be removed until you change that. If a removal brings time into a limit that closes windows, you are warned and get five minutes first.
 
 Your changes are in `"activities"` in `config.json`. To limit a label of your own, choose it in the Dashboard, or use its id from `focusguard labels` as the pattern of a rule with `"matchType": "group"`.
 

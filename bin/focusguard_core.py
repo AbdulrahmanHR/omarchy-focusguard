@@ -405,6 +405,10 @@ def save_config(config: Dict[str, Any], config_path: Optional[Path] = None) -> N
     target = cfg_path.resolve()
     text = json.dumps(config, indent=2, ensure_ascii=False) + "\n"
     try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:  # Half an emoji, written by hand: keep it as it was.
+        text = json.dumps(config, indent=2) + "\n"
+    try:
         mode = stat.S_IMODE(target.stat().st_mode)
     except FileNotFoundError:
         mode = 0o644
@@ -555,17 +559,20 @@ def rule_matches(
 
 
 def label_users(config: Dict[str, Any], act: str) -> List[str]:
-    """The limits, category rules, and labelled apps that name this activity, as the user knows them."""
+    """The limits and category rules that name this activity, by the names the user sees.
+
+    An app labelled as a whole is no reason to keep a label: like past time, it
+    counts as the label that takes this one's place, until this one is back.
+    """
     group, users = labels().group.get(act), []
     for rule in config.get("limits") if isinstance(config.get("limits"), list) else []:
         if isinstance(rule, dict) and rule.get("matchType") == "group" and isinstance(rule.get("pattern"), str) and rule["pattern"]:
             if _group_rule_matches(rule["pattern"], group, (act,)) and not _group_rule_matches(rule["pattern"], group, ()):
-                users.append(f'the limit "{rule.get("name") or rule.get("id") or rule["pattern"]}"')
+                users.append(f'the limit "{rule["name"]}"' if rule.get("name") else "a limit without a name")
     for category in config.get("categories") if isinstance(config.get("categories"), list) else []:
-        if isinstance(category, dict) and normalize_activity(category.get("activity")) == act:
-            app = str(category.get("id") or "").startswith(APP_LABEL_ID)
-            users.append(f'the label of the app "{category.get("app") or category.get("name")}"' if app
-                         else f'the matching rule "{category.get("name")}"')
+        if isinstance(category, dict) and not str(category.get("id") or "").startswith(APP_LABEL_ID):
+            if normalize_activity(category.get("activity")) == act:
+                users.append(f'the matching rule "{category["name"]}"' if category.get("name") else "a matching rule without a name")
     return users
 
 
@@ -645,6 +652,8 @@ def edit_labels(config: Dict[str, Any], edit: Dict[str, Any]) -> Optional[str]:
         check_room(group)
         entry.pop("removed", None)
         entry.pop("into", None)
+    # Written twice by hand, the second one must not take over.
+    entries = [e for e in entries if e is old or not (isinstance(e, dict) and e.get("id") == act)]
     at = next((i for i, e in enumerate(entries) if e is old), len(entries))
     # Only what differs from the built-in labels is kept.
     entries[at:at + 1] = [] if act in ACTIVITIES and set(entry) == {"id"} else [entry]

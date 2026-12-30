@@ -10,6 +10,7 @@ for, so putting the label back brings its past time back too.
 from __future__ import annotations
 
 import re
+import threading
 import unicodedata
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -35,6 +36,8 @@ RESERVED_NAMES = frozenset(
 _USER_ID_RE = re.compile(r"my-[a-z0-9-]+")
 # Invisible characters that some scripts and emoji are written with.
 _JOINERS = "\u200c\u200d"
+# Letters and signs that look like nothing at all.
+_BLANKS = "\u115f\u1160\u2800\u3164\uffa0"
 
 
 def _is_flag_tag(char: str) -> bool:
@@ -47,7 +50,7 @@ def clean_name(raw: Any) -> str:
     kinds = [unicodedata.category(c) for c in name]
     if any(k in ("Cc", "Cs", "Zl", "Zp") or k == "Cf" and c not in _JOINERS and not _is_flag_tag(c) for c, k in zip(name, kinds)):
         raise ValueError("A label's name cannot have invisible control characters in it.")
-    if not any(k[0] in "LNPS" or k == "Co" or k == "Cn" for k in kinds):
+    if not any((k[0] in "LNPS" or k in ("Co", "Cn")) and c not in _BLANKS for c, k in zip(name, kinds)):
         raise ValueError("Give the label a name.")
     name = " ".join(name.split())
     if len(name) > MAX_NAME:
@@ -169,16 +172,20 @@ class Labels:
         ]
 
 
-_current = Labels()
+_built_in = Labels()
+_in_use = threading.local()
 
 
 def labels() -> Labels:
-    """The labels in use. Hold on to one while working, as another thread may load newer ones."""
-    return _current
+    """The labels in use, as this thread last read them.
+
+    Each request to the Dashboard runs in a thread of its own, and one that
+    began earlier must not bring an older list back for the others.
+    """
+    return getattr(_in_use, "labels", _built_in)
 
 
 def use_labels(config: Any) -> Labels:
     """Take the labels from a config. ensure_config() does this, so whoever reads the config is up to date."""
-    global _current
-    _current = Labels(config.get("activities") if isinstance(config, dict) else None)
-    return _current
+    _in_use.labels = Labels(config.get("activities") if isinstance(config, dict) else None)
+    return _in_use.labels

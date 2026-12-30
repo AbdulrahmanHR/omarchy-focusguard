@@ -981,13 +981,17 @@ def _item_key(item: Any) -> str:
     return str(item)
 
 
-def _check_category_activity(category: Dict[str, Any]) -> None:
-    """A category may name one of the activities of its own group."""
+def _check_category_activity(category: Dict[str, Any], stored: Any = None) -> None:
+    """A category may name one of the activities of its own group.
+
+    A removed one only where it already is (stored), or as the label of a whole app.
+    """
     activity = category.get("activity")
     if activity in (None, ""):
         return
     name, now = normalize_activity(activity), labels()
-    if name not in now.visible:
+    may_be_removed = activity == stored or str(category.get("id") or "").startswith(APP_LABEL_ID)
+    if name not in (now.group if may_be_removed else now.visible):
         raise ValueError(f"A category's activity must be one of: {', '.join(now.visible)}.")
     group = normalize_group(category.get("group"))
     if now.group[name] != group:
@@ -1007,7 +1011,7 @@ def _check_patterns(item: Dict[str, Any], keys: Tuple[str, ...]) -> None:
             raise ValueError(f"This pattern does not work: {item.get(key)!r} ({exc}).")
 
 
-def _check_list_item(list_name: str, item: Any) -> None:
+def _check_list_item(list_name: str, item: Any, before: Optional[Dict[str, Any]] = None) -> None:
     noun = CONFIG_LISTS[list_name]
     if list_name == "studyKeywords":
         if not isinstance(item, str) or not item.strip():
@@ -1018,7 +1022,7 @@ def _check_list_item(list_name: str, item: Any) -> None:
     if list_name == "categories":
         if normalize_group(item.get("group")) is None or normalize_activity(item.get("group")) is not None:
             raise ValueError("A category's group must be focus, chill, or neutral.")
-        _check_category_activity(item)
+        _check_category_activity(item, (before or {}).get("activity"))
         _check_patterns(item, ("appRegex", "titleRegex"))
         return
     for key, allowed in (("mode", VALID_RULE_MODES), ("action", VALID_ACTIONS), ("matchType", VALID_MATCH_TYPES)):
@@ -1106,7 +1110,7 @@ def _apply_config_edit(config: Dict[str, Any], edit: Any) -> Optional[str]:
         checked = {"id": key, **changed, **(target if {"matchType", "pattern"} & set(changed) else {})}
     else:
         checked = updated
-    _check_list_item(list_name, checked)
+    _check_list_item(list_name, checked, items[found[0]])
     if list_name == "categories":
         _store_category_activity(updated)
     items[found[0]] = updated
@@ -1202,7 +1206,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
-        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8", "replace")
         self._send_bytes(
             status,
             raw,
@@ -1736,7 +1740,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 use_labels(body)
                 for category in body["categories"] if isinstance(body.get("categories"), list) else []:
                     if isinstance(category, dict):
-                        _check_category_activity(category)
+                        _check_category_activity(category, category.get("activity"))
             err_msg = _validate_config_payload(body)
             if err_msg is not None:
                 raise ValueError(err_msg)

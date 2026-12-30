@@ -42,7 +42,7 @@ from focusguard_ml import PersonalClassifier  # noqa: E402
 def _label(text: str) -> str:
     """What the user can type for a group or activity."""
     ensure_config()  # It holds the user's own labels.
-    label = read_label(text)
+    label = labels().named(text) or read_label(text)  # What the user sees comes before any id.
     if label is None:
         names = ", ".join(labels().name(a) for a in labels().visible)
         raise argparse.ArgumentTypeError(f"unknown label: {text!r} (choose from {names}, focus, chill, neutral)")
@@ -178,11 +178,9 @@ def cmd_rules_list(_args: argparse.Namespace) -> int:
 
 
 def _find_label(text: str) -> str:
-    """The id of the label the user typed, by id or name; a removed one too, if no visible one fits."""
+    """The id of the label the user typed, by name or id; a removed one too, if no visible one fits."""
     now, wanted = labels(), text.strip()
-    if wanted.lower() in now.group and not now.is_removed(wanted.lower()):
-        return wanted.lower()
-    found = [now.named(wanted), *(r["id"] for r in now.removed() if wanted.lower() == r["id"] or name_key(wanted) == name_key(r["label"]))]
+    found = [now.named(wanted), wanted.lower() if wanted.lower() in now.visible else None, *(r["id"] for r in now.removed() if wanted.lower() == r["id"] or name_key(wanted) == name_key(r["label"]))]
     act = next((a for a in found if a), None)
     if act is None:
         raise ValueError(f'There is no label called "{text}".')

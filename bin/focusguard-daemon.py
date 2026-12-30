@@ -54,6 +54,7 @@ from focusguard_core import (  # noqa: E402
     save_config,
     shown_activity,
 )
+from focusguard_labels import Labels  # noqa: E402
 from focusguard_apps import DesktopApps, is_game_process  # noqa: E402
 from focusguard_coach import SLEEP_SEC, Coach, clean_settings  # noqa: E402
 import focusguard_sound  # noqa: E402
@@ -312,6 +313,8 @@ class FocusGuardDaemon:
         self.snoozed_until: Dict[str, float] = {}
         # Limit -> when the user first heard of it today, and from when it may close windows.
         self.close_from: Dict[str, Tuple[float, float]] = {}
+        # Block that a change of labels may have brought windows into -> from when it may close them.
+        self.block_from: Dict[str, float] = {}
         self.limit_left: Dict[str, Tuple[float, float, bool, bool]] = {}
         self.limits_moved = False
         self.history_version = self.store.conn.execute("PRAGMA data_version").fetchone()[0]
@@ -590,24 +593,46 @@ class FocusGuardDaemon:
         """Hand the coach the other running timers, which it saves with its own."""
         self.coach.extra = {
             "snoozed": self.snoozed_until, "overrides": self.app_overrides, "notified": self.last_notify_at,
-            "closeFrom": self.close_from, "labels": self.config.get("activities"),
+            "closeFrom": self.close_from, "blockFrom": self.block_from, "labels": self.config.get("activities"),
         }
 
     def _restore_timers(self, now: float) -> None:
         extra = self.coach.extra if isinstance(self.coach.extra, dict) else {}
-        if extra.get("labels") != self.config.get("activities"):
-            # Labels changed while this was not running, so earlier warnings are out of date.
-            extra = {**extra, "closeFrom": {}, "notified": {}}
         try:
             self.last_notify_at.update({str(k): float(v) for k, v in extra.get("notified", {}).items() if now - float(v) < 600.0})
             self.snoozed_until.update({str(k): float(v) for k, v in extra.get("snoozed", {}).items() if float(v) > now})
             self.close_from.update({str(k): (float(told), float(at)) for k, (told, at) in extra.get("closeFrom", {}).items()})
+            self.block_from.update({str(k): float(at) for k, at in extra.get("blockFrom", {}).items()})
             self.app_overrides.update(
                 {str(k): (str(g), float(t)) for k, (g, t) in extra.get("overrides", {}).items() if not 0.0 < float(t) <= now}
             )
         except (AttributeError, TypeError, ValueError):
             pass
+        self._warn_again_after_labels(extra.get("labels"))  # They may have changed while this was not running.
         self._keep_timers()
+
+    def _warn_again_after_labels(self, before: Any) -> None:
+        """If the labels are not what they were, no earlier warning lets a limit close a window.
+
+        Kept with the timers, so it holds until the user has heard of it, over a restart too.
+        """
+        after = self.config.get("activities")
+        if before == after:
+            return
+        for key in self.close_from:
+            self.close_from[key] = (NOT_TOLD, 0.0)
+        for key in [k for k in self.last_notify_at if k.endswith("-closing")]:
+            del self.last_notify_at[key]
+        old, new = Labels(before), Labels(after)
+        if all(old.resolve(a) == new.resolve(a) for a in old.group):
+            return  # Only added or renamed, which brings nothing into a block.
+        for rule in self.config.get("limits", []):
+            if isinstance(rule, dict) and rule.get("enabled") and rule.get("mode") == "block" and rule.get("matchType") == "group":
+                self.block_from[self._block_key(rule)] = NOT_TOLD
+
+    @staticmethod
+    def _block_key(rule: Dict[str, Any]) -> str:
+        return str(rule.get("id") or rule.get("name") or rule.get("pattern"))
 
     def _phase_changed(self, now: float) -> None:
         self._flush_span(now)
@@ -842,9 +867,15 @@ class FocusGuardDaemon:
                 self._may_close_from(limit_key, now, min(CLOSE_GRACE_SECONDS, decision["remaining_sec"]))
         elif status == "exceeded" and decision["should_close"]:
             closes_in = max(0.0, self._may_close_from(limit_key, now, CLOSE_GRACE_SECONDS) - now)
-            if closes_in > 0:
-                rem = int(round(closes_in))
-                decision["next_wakeup_sec"] = min(closes_in, decision["next_wakeup_sec"] or closes_in)
+        elif status == "blocked" and decision["should_close"]:
+            # A block closes at once, except windows a change of labels has just brought into it.
+            block = self._block_key(matched)
+            if self.block_from.get(block) == NOT_TOLD:
+                self.block_from[block] = now + CLOSE_GRACE_SECONDS
+            closes_in = max(0.0, min(CLOSE_GRACE_SECONDS, self.block_from.get(block, 0.0) - now))
+        if closes_in > 0:
+            rem = int(round(closes_in))
+            decision["next_wakeup_sec"] = min(closes_in, decision["next_wakeup_sec"] or closes_in)
 
         if status == "warn" or closes_in > 0:
             level = "warn"
@@ -876,7 +907,7 @@ class FocusGuardDaemon:
                 self.last_notify_at[notify_key] = now
                 _send_notification(
                     f"FocusGuard: {rule_name}",
-                    f"{rule_name} is used up. This window closes in {max(1, round(closes_in / 60))} min, so save your work."
+                    f"{rule_name} is {'blocked now' if status == 'blocked' else 'used up'}. This window closes in {max(1, round(closes_in / 60))} min, so save your work."
                     if closes_in > 0 else decision["reason"] or f"{rule_name} limit triggered",
                     urgency=urgency,
                 )
@@ -1318,6 +1349,7 @@ class FocusGuardDaemon:
         self.config = ensure_config(self.config_path)
         if any(before.get(k) != self.config.get(k) for k in ("categories", "studyKeywords", "limits", "playBank", "ml", "activities")):
             self.history_version = -1
+            self._warn_again_after_labels(before.get("activities"))
             self._keep_timers()
 
     def _config_readable(self) -> bool:

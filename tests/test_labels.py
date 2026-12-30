@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -91,7 +92,7 @@ class TestRules(LabelCase):
         for good in ("x", "أطروحة التخرج", "🧪", "👩‍💻 Kod", "İş yeri", "e" + "\u0301" * 1 + "tude", "a" * 18, "<b>&"):
             self.add(good)
             self.cfg.clear()
-        for bad in ("", "   ", None, 5, "a" * 19, "a\nb", "a\x00b", "a\u202eb", "a\u2066b", "a\ud800", "\u200d", "\ufeffa b", ["x"]):
+        for bad in ("", "   ", None, 5, "a" * 19, "a\nb", "a\x00b", "a\u202eb", "a\u2066b", "a\ud800", "\u200d", "\ufeffa b", ["x"], "\u3164", "\u2800 \u115f"):
             self.refused("name", "add", item={"label": bad, "group": "work"})
         for used in ("coding", "CODING", "Ｃoding", "gaming", "Focus", "chill", "neutral", "Leisure", "work", "not counted", "auto"):
             self.refused("Choose another name", "add", item={"label": used, "group": "play"})
@@ -172,13 +173,19 @@ class TestRules(LabelCase):
             {"name": "Mail", "group": "neutral", "activity": "messaging"}, None,
             {"id": "app-label:steam", "app": "Steam", "name": "Chill > Steam", "group": "play", "activity": "playing"},
         ]
-        self.refused('the limit "Fun", the label of the app "Steam"', "remove", "playing", into="browsing")
+        self.refused('is used by the limit "Fun". Change', "remove", "playing", into="browsing")
         self.refused('the limit "Both"', "remove", mine, into="working")
         self.refused('the limit "Both"', "remove", "coding", into="working")
         self.refused('the limit "Old"', "remove", "watching", into="playing")
         self.refused('the matching rule "Mail"', "remove", "messaging", into=None)
         self.change("rename", "playing", label="Games")
         self.change("remove", "studying", into="working")
+        # An app labelled as a whole does not hold its label back, and keeps the raw one.
+        del self.cfg["limits"][0]
+        self.change("remove", "playing", into="browsing")
+        self.assertEqual(self.cfg["categories"][2]["activity"], "playing")
+        self.cfg["limits"] = [{"id": "app-label:x", "matchType": "group", "pattern": "coding"}]
+        self.refused("used by a limit without a name. Change", "remove", "coding", into="working")
 
 
 class TestDamagedConfig(LabelCase):
@@ -195,6 +202,26 @@ class TestDamagedConfig(LabelCase):
         ])
         self.assertEqual(now.visible, ("coding", "writing", "studying", "working", THESIS["id"], *list(ACTIVITIES)[4:]))
         self.assertEqual(now.custom, {"writing": "Essays", THESIS["id"]: "Thesis"})
+
+    def test_an_entry_written_twice_can_still_be_restored(self) -> None:
+        gone = {"id": "errands", "removed": True, "into": None}
+        self.cfg = {"activities": [dict(gone), THESIS, dict(gone)]}
+        self.change("restore", "errands")
+        self.assertEqual((self.cfg["activities"], "errands" in labels().visible), ([THESIS], True))
+
+    def test_half_an_emoji_does_not_stop_a_save(self) -> None:
+        path = self.dir / "config.json"
+        path.write_text('{"schemaVersion": 2, "activities": [{"id": "coding", "label": "\\ud83d"}]}')
+        cfg = ensure_config(path)
+        self.assertEqual(labels().name("coding"), "Coding")
+        save_config(cfg, path)
+        self.assertEqual(json.loads(path.read_text())["activities"], [{"id": "coding", "label": "\ud83d"}])
+
+    def test_threads_do_not_change_each_others_labels(self) -> None:
+        with ThreadPoolExecutor(1) as pool:
+            use_labels({"activities": [THESIS]})
+            pool.submit(use_labels, None).result()
+        self.assertIn(THESIS["id"], labels().visible)
 
     def test_cycles_and_missing_targets_go_to_the_default(self) -> None:
         now = Labels([
@@ -449,6 +476,13 @@ class TestCommandLine(LabelCase):
             (("labels", "remove", "writing", "--into", "gaming"), "another label in Focus"),
         ):
             self.assertIn(words, self.run_cli(*args, code=1))
+        # What the user sees comes before an id: this Coding is not the renamed one.
+        self.run_cli("labels", "add", "Coding", "--group", "focus")
+        self.assertIn("Learned: [Focus]", self.run_cli("ml", "teach", "zxqv", "Quasar", "Coding"))
+        self.assertIn("activity: Coding", self.run_cli("test-match", "zxqv", "Quasar"))
+        self.assertIn("Removed Coding.", self.run_cli("labels", "remove", "coding", "--into", "Working"))
+        self.assertNotIn("removed", self.saved()[0])
+        before = self.saved()
         self.assertIn("choose from Programming, Writing", self.run_cli("ml", "teach", "a", "b", "nope", code=2))
         self.assertEqual(self.saved(), before)
         save_config({"schemaVersion": 2, "activities": "junk"}, self.dir / ".config/focusguard/config.json")

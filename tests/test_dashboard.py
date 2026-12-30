@@ -56,11 +56,15 @@ OTHERS = {
 def fake_activities(activities, names=None):
     """Swap the built-in labels, in place: every module holds the same dicts."""
     aliases = {k: v for k, v in core.GROUP_ALIASES.items() if k not in core.ACTIVITIES}
-    with mock.patch.object(focusguard_labels, "_current", core.labels()), mock.patch.dict(
-        core.ACTIVITIES, dict(activities), clear=True
-    ), mock.patch.dict(core.GROUP_ALIASES, {**aliases, **activities}, clear=True), mock.patch.dict(core.ACTIVITY_LABELS, names or {}):
-        core.use_labels(None)
-        yield
+    before = core.labels()
+    try:
+        with mock.patch.dict(core.ACTIVITIES, dict(activities), clear=True), mock.patch.dict(
+            core.GROUP_ALIASES, {**aliases, **activities}, clear=True
+        ), mock.patch.dict(core.ACTIVITY_LABELS, names or {}):
+            core.use_labels(None)
+            yield
+    finally:
+        focusguard_labels._in_use.labels = before
 
 
 class TempDirCase(unittest.TestCase):
@@ -768,7 +772,6 @@ class TestServer(TempDirCase):
         self.assertEqual(set(self.labels().values()), {("play", mine)})
         _, seen = self.request("GET", "/api/overview?range=today")
         self.assertEqual(seen["summary"]["activities"][mine], 170)
-        self.assertIn("app \"editor\"", self.label_edit("remove", key=mine, into="browsing")[1]["error"])
         self.teach(app="editor", label="auto", scope="app")
 
         rule = {"id": "c", "name": "Chess limit", "matchType": "group", "pattern": mine, "mode": "remind"}
@@ -790,6 +793,62 @@ class TestServer(TempDirCase):
         self.assertEqual(self.edit(list="limits", op="add", item=rule)[0], 400, "a limit needs a label that is there")
         self.label_edit("restore", key=mine)
         self.assertEqual(self.request("POST", "/api/ml/test", {"app": "brave-browser", "title": "Zzyzx page"})[1]["activity"], mine)
+
+    def test_an_app_keeps_its_label_while_it_is_removed(self) -> None:
+        self.addCleanup(core.use_labels, None)
+        mine = self.label_edit("add", item={"label": "Chess", "group": "play"})[1]["activity"]["id"]
+        self.record(("editor", "Zzyzx", 80), ("mailer", "Inbox", 70))
+
+        def rule(app):
+            return next((c for c in self.config()["categories"] if c.get("id") == f"app-label:{app}"), {})
+
+        def shown():
+            """The label of each app in Settings, on Today, and as decided again."""
+            apps = self.request("GET", "/api/apps")[1]["apps"]
+            today = self.request("GET", "/api/overview")[1]["apps"]
+            return [(a["label"], next(t["activity"] for t in today if t["app"] == a["app"]),
+                     self.request("POST", "/api/ml/test", {"app": a["app"], "title": "New"})[1]["activity"])
+                    for a in sorted(apps, key=lambda a: a["app"])]
+
+        self.teach(app="editor", label=mine, scope="app")
+        self.teach(app="mailer", label="messaging", scope="app")
+        before = shown()
+        self.assertEqual(before, [(mine,) * 3, ("messaging",) * 3])
+        self.assertEqual(self.label_edit("remove", key=mine, into="browsing")[0], 200)
+        self.assertEqual(self.label_edit("remove", key="messaging", into=None)[0], 200)
+        self.assertEqual((rule("editor")["activity"], rule("mailer")["activity"]), (mine, "messaging"))
+        self.assertEqual(shown(), [("browsing",) * 3, ("neutral", None, None)])
+
+        # It can still be edited, deleted and brought back, and labelled again.
+        edit = {"list": "categories", "key": "app-label:editor"}
+        stored = rule("editor")
+        self.assertEqual(self.edit(op="update", set={"priority": 900, "activity": mine}, **edit)[0], 200)
+        self.assertEqual(rule("editor"), {**stored, "priority": 900})
+        self.assertEqual(self.edit(op="delete", **edit)[0], 200)
+        self.assertEqual(self.edit(list="categories", op="add", item=stored)[0], 200)
+        self.assertEqual(rule("editor"), stored)
+        _, out = self.teach(app="editor", label="coding", scope="app")
+        self.assertEqual((out["previous"], rule("editor")["activity"]), ("browsing", "coding"))
+        self.assertEqual(self.teach(app="editor", label="browsing", scope="app", undo=out["undo"])[0], 200)
+        self.assertEqual(rule("editor"), stored, "undo brings the raw label back")
+        _, out = self.teach(app="mailer", label="auto", scope="app")
+        self.assertEqual((out["previous"], rule("mailer")), ("neutral", {}))
+        self.teach(app="mailer", label="neutral", scope="app", undo=out["undo"])
+
+        self.label_edit("restore", key=mine)
+        self.label_edit("restore", key="messaging")
+        self.assertEqual(shown(), before)
+
+    def test_a_rule_that_names_a_removed_label_by_hand_can_still_be_edited(self) -> None:
+        self.addCleanup(core.use_labels, None)
+        self.label_edit("remove", key="writing", into="coding")
+        cfg = self.config()
+        cfg["categories"].append({"name": "Hand", "group": "work", "appRegex": "x", "activity": "writing"})
+        save_config(cfg, self.cfg_path)
+        self.assertEqual(self.edit(list="categories", op="update", key="Hand", set={"appRegex": "y"})[0], 200)
+        self.assertEqual(self.config()["categories"][-1]["activity"], "writing")
+        item = {"name": "New", "group": "work", "appRegex": "x", "activity": "writing"}
+        self.assertEqual(self.edit(list="categories", op="add", item=item)[0], 400)
 
     def test_a_damaged_label_list_is_no_trouble(self) -> None:
         self.addCleanup(core.use_labels, None)
