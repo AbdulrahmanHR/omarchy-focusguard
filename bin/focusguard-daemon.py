@@ -41,6 +41,7 @@ from focusguard_core import (  # noqa: E402
     clean_warnings,
     config_lock,
     ensure_config,
+    good_limits,
     group_rule_matches,
     is_in_schedule,
     local_day_bounds,
@@ -48,6 +49,8 @@ from focusguard_core import (  # noqa: E402
     labels,
     normalize_activity,
     normalize_group,
+    objects_in,
+    own_list,
     range_bounds,
     read_label,
     opens_private_window,
@@ -643,8 +646,8 @@ class FocusGuardDaemon:
         # A label that is new since then used to count as nothing but itself.
         if all((old.resolve(a) if a in old.group else a) == new.resolve(a) for a in new.group):
             return  # Only added or renamed, which brings nothing into a limit.
-        for rule in self.config.get("limits", []):
-            if isinstance(rule, dict) and rule.get("matchType") == "group":
+        for rule in objects_in(self.config.get("limits")):
+            if rule.get("matchType") == "group":
                 self.label_from[self._rule_key(rule)] = NOT_TOLD
 
     @staticmethod
@@ -799,7 +802,7 @@ class FocusGuardDaemon:
         self.limits_moved, self.history_version = False, version
         keys: Dict[int, str] = {}
         enforce = self.config.get("enforcementMode", "enforce") == "enforce"
-        for rule in self.config.get("limits", []) if enforce else []:
+        for rule in good_limits(self.config) if enforce else []:
             try:
                 if not rule.get("enabled", False) or rule.get("mode") != "timer" or rule.get("action") != "close":
                     continue
@@ -889,7 +892,7 @@ class FocusGuardDaemon:
 
         limit_keys = self._watch_limits(now, pb, used)
         decision = LimitEvaluator.evaluate(
-            rules=self.config.get("limits", []),
+            rules=good_limits(self.config),
             app=self.active_app,
             title=self.active_title,
             category=self.active_category,
@@ -1077,11 +1080,11 @@ class FocusGuardDaemon:
         }
 
         limits_out = []
-        for rule in self.config.get("limits", []):
+        for rule in good_limits(self.config):
             rid = str(rule.get("id") or "")
             used = self.store.usage_for_rule_today(rule, now)
             mode = str(rule.get("mode") or "remind")
-            daily_min = int(rule.get("dailyMinutes", 0) or 0)
+            daily_min = int(float(rule.get("dailyMinutes", 0) or 0)) if mode != "block" else 0
             use_pb = bool(rule.get("usePlayBank", False))
             if mode == "block":
                 rem: Optional[int] = None
@@ -1589,7 +1592,7 @@ class FocusGuardDaemon:
 
         if cmd == "toggle_rule":
             rule_id = str(msg.get("ruleId") or "")
-            for rule in self.config.get("limits", []):
+            for rule in objects_in(self.config.get("limits")):
                 if str(rule.get("id")) == rule_id:
                     if "enabled" in msg:
                         rule["enabled"] = bool(msg["enabled"])
@@ -1608,7 +1611,7 @@ class FocusGuardDaemon:
             if mode not in VALID_RULE_MODES:
                 _emit({"event": "error", "message": f"Invalid rule mode: {mode}"})
                 return
-            for rule in self.config.get("limits", []):
+            for rule in objects_in(self.config.get("limits")):
                 if str(rule.get("id")) == rule_id:
                     rule["mode"] = mode
                     save_config(self.config, self.config_path)
@@ -1652,8 +1655,11 @@ class FocusGuardDaemon:
                 "schedule": rule.get("schedule"),
                 "action": str(rule.get("action") or "notify"),
             }
-            limits = self.config.setdefault("limits", [])
-            limits.append(new_rule)
+            try:
+                own_list(self.config, "limits").append(new_rule)
+            except ValueError as exc:
+                _emit({"event": "error", "message": str(exc)})
+                return
             save_config(self.config, self.config_path)
             self._evaluate_limits(now)
             self._emit_status(now)
@@ -1661,12 +1667,10 @@ class FocusGuardDaemon:
 
         if cmd == "delete_rule":
             rule_id = str(msg.get("ruleId") or "")
-            limits = self.config.get("limits", [])
-            filtered = [r for r in limits if str(r.get("id")) != rule_id]
-            if len(filtered) == len(limits):
+            if not any(str(r.get("id")) == rule_id for r in objects_in(self.config.get("limits"))):
                 _emit({"event": "error", "message": f"Rule not found: {rule_id}"})
                 return
-            self.config["limits"] = filtered
+            self.config["limits"] = [r for r in self.config["limits"] if not (isinstance(r, dict) and str(r.get("id")) == rule_id)]
             save_config(self.config, self.config_path)
             self._evaluate_limits(now)
             self._emit_status(now)

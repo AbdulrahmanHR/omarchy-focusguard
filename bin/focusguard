@@ -31,6 +31,7 @@ from focusguard_core import (  # noqa: E402
     local_day_bounds,
     name_key,
     normalize_group,
+    objects_in,
     range_bounds,
     read_label,
     save_config,
@@ -156,7 +157,7 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 def cmd_rules_list(_args: argparse.Namespace) -> int:
     cfg = ensure_config()
-    limits = cfg.get("limits", [])
+    limits = objects_in(cfg.get("limits"))
     if not limits:
         print("No limit rules configured.")
         return 0
@@ -166,13 +167,13 @@ def cmd_rules_list(_args: argparse.Namespace) -> int:
         mins = rule.get("dailyMinutes", 0)
         pb = " +ChillBank" if rule.get("usePlayBank") else ""
         sched = ""
-        if rule.get("schedule"):
+        if rule.get("schedule") and isinstance(rule["schedule"], dict):
             sc = rule["schedule"]
             sched = f" [{sc.get('start')}-{sc.get('end')} days={sc.get('days')}]"
         pattern = labels().text(str(rule.get("pattern"))) if rule.get("matchType") == "group" else rule.get("pattern")
         print(
-            f"[{state}] {rule.get('id'):<20} {rule.get('name'):<26} "
-            f"mode={mode:<6} {mins}m{pb}{sched} ({rule.get('matchType')}:{pattern})"
+            f"[{state}] {str(rule.get('id')):<20} {str(rule.get('name')):<26} "
+            f"mode={str(mode):<6} {mins}m{pb}{sched} ({rule.get('matchType')}:{pattern})"
         )
     return 0
 
@@ -367,7 +368,7 @@ def cmd_clear(args: argparse.Namespace) -> int:
         # Whole apps the user labelled are labels too, kept as app rules in the config.
         with config_lock():
             cfg = ensure_config()
-            cats = cfg.get("categories", [])
+            cats = cfg["categories"] if isinstance(cfg["categories"], list) else []
             kept = [c for c in cats if not (isinstance(c, dict) and str(c.get("id") or "").startswith(APP_LABEL_ID))]
             if len(kept) != len(cats):
                 cfg["categories"] = kept

@@ -186,7 +186,7 @@ def rename_legacy_categories(config: Dict[str, Any]) -> bool:
     # Rules follow the rename once. Afterwards the old words can only mean a
     # category the user named that way, so rules are left alone.
     migrating = changed
-    if not migrating and isinstance(categories, list):
+    if not migrating and "categories" in config:
         return False
     for rule in limits if isinstance(limits, list) else []:
         if not isinstance(rule, dict) or rule.get("matchType", "category") != "category":
@@ -296,6 +296,59 @@ def clean_limit_repeat(raw: Any) -> int:
     return int(raw)
 
 
+CHECKED_LISTS = ("categories", "limits")
+
+
+def objects_in(entries: Any) -> List[Dict[str, Any]]:
+    """The entries of "limits" or "categories" that are objects; none if it is not even a list.
+
+    Anything else was written by hand and is skipped, but it stays in the config
+    and in the file: change the list itself, never save what this returns.
+    """
+    return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+
+
+def odd_entries(config: Any, key: str) -> str:
+    """What objects_in() skips in this list, as text, to tell whether a save would lose or add any."""
+    entries = config.get(key, []) if isinstance(config, dict) else []
+    return json.dumps([e for e in entries if not isinstance(e, dict)] if isinstance(entries, list) else {"not a list": entries})
+
+
+def own_list(config: Dict[str, Any], key: str) -> List[Any]:
+    """The config's own list, to change. ValueError if the user wrote something else there, which is not ours to replace."""
+    entries = config.setdefault(key, [])
+    if not isinstance(entries, list):
+        raise ValueError(f"'{key}' in config.json is not a list, so nothing was saved. Correct it in the file first.")
+    return entries
+
+
+def _limit_works(rule: Dict[str, Any], bank_on: bool) -> bool:
+    """Whether a limit's minutes and schedule can be used. Read as zero minutes, a mistake would close windows."""
+    minutes = rule.get("dailyMinutes", 0)
+    needs_no_minutes = rule.get("mode") == "block" or minutes is None and bank_on and bool(rule.get("usePlayBank", False))
+    try:
+        if not needs_no_minutes and (isinstance(minutes, bool) or not 0 <= float(minutes) < math.inf):
+            return False
+        is_in_schedule(rule.get("schedule"), _dt.datetime.now())
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+    return isinstance(rule.get("schedule"), (dict, type(None)))
+
+
+def good_limits(config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The limits that can be applied, on or off: the config's own objects, without the ones that have a mistake in them."""
+    bank = config.get("playBank")
+    bank_on = not isinstance(bank, dict) or bool(bank.get("enabled", True))
+    return [rule for rule in objects_in(config.get("limits")) if _limit_works(rule, bank_on)]
+
+
+def category_priority(category: Dict[str, Any]) -> int:
+    try:
+        return int(category.get("priority") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def ensure_config(
     config_path: Optional[Path] = None,
     default_config_path: Optional[Path] = None,
@@ -335,9 +388,9 @@ def ensure_config(
     merged = dict(defaults)
     merged.setdefault("minDwellSeconds", 3)
     merged.update(user_cfg)
-    for key in ("categories", "limits"):
-        if not isinstance(merged.get(key), list):
-            merged[key] = defaults.get(key) or []
+    # Kept as written, so that a save puts back what the user has there. Read them with objects_in() or good_limits().
+    for key in CHECKED_LISTS:
+        merged.setdefault(key, [])
     if isinstance(defaults.get("playBank"), dict):
         pb = dict(defaults["playBank"])
         if isinstance(user_cfg.get("playBank"), dict):
@@ -507,12 +560,12 @@ def is_in_schedule(schedule: Optional[Dict[str, Any]], dt: _dt.datetime) -> bool
     return False
 
 
-def _compile_regex(pattern: Optional[str], flags: int = 0) -> Optional[re.Pattern[str]]:
-    if not pattern:
+def _compile_regex(pattern: Any, flags: int = 0) -> Optional[re.Pattern[str]]:
+    if not pattern or not isinstance(pattern, str):
         return None
     try:
         return re.compile(pattern, flags)
-    except re.error:
+    except (re.error, OverflowError, RecursionError):
         return None
 
 
@@ -589,12 +642,12 @@ def label_users(config: Dict[str, Any], act: str) -> List[str]:
     counts as the label that takes this one's place, until this one is back.
     """
     group, users = labels().group.get(act), []
-    for rule in config.get("limits") if isinstance(config.get("limits"), list) else []:
-        if isinstance(rule, dict) and rule.get("matchType") == "group" and isinstance(rule.get("pattern"), str) and rule["pattern"]:
+    for rule in objects_in(config.get("limits")):
+        if rule.get("matchType") == "group" and isinstance(rule.get("pattern"), str) and rule["pattern"]:
             if group_rule_matches(rule["pattern"], group, (act,)) and not group_rule_matches(rule["pattern"], group, ()):
                 users.append(f'the limit "{rule["name"]}"' if rule.get("name") else "a limit without a name")
-    for category in config.get("categories") if isinstance(config.get("categories"), list) else []:
-        if isinstance(category, dict) and not str(category.get("id") or "").startswith(APP_LABEL_ID):
+    for category in objects_in(config.get("categories")):
+        if not str(category.get("id") or "").startswith(APP_LABEL_ID):
             if normalize_activity(category.get("activity")) == act:
                 users.append(f'the matching rule "{category["name"]}"' if category.get("name") else "a matching rule without a name")
     return users
@@ -746,11 +799,7 @@ class Classifier:
             for kw in (study_keywords or [])
             if isinstance(kw, str) and kw.strip()
         ]
-        sorted_cats = sorted(
-            categories,
-            key=lambda c: int(c.get("priority", 0)),
-            reverse=True,
-        )
+        sorted_cats = sorted(objects_in(categories), key=category_priority, reverse=True)
         # Category -> its activity, and whether the category names it itself.
         self._category_activity: Dict[str, Tuple[Optional[str], bool]] = {}
         # Whole apps the user labelled in the Dashboard: app -> (category, group, activity).

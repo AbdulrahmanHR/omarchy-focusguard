@@ -101,6 +101,9 @@
   const plural = (n, one, many) => n + " " + (n === 1 ? one : many || one + "s");
   // A name inside a sentence, so one in Arabic does not reorder the words and numbers after it.
   const inline = (name) => "\u2068" + name + "\u2069";
+  // The limits or categories that are objects. The config file may hold anything else in between, which stays there.
+  const entries = (cfg, key) => (Array.isArray(cfg?.[key]) ? cfg[key].filter((e) => e && typeof e === "object" && !Array.isArray(e)) : []);
+  const daysOf = (schedule) => (Array.isArray(schedule?.days) ? schedule.days : [1, 2, 3, 4, 5, 6, 7]).map(Number);
 
   function clock(ts) {
     const d = new Date(ts * 1000);
@@ -1710,7 +1713,7 @@
       const into = labelSelect(options, a.group === "neutral" ? "" : (others().filter((o) => o.builtin).pop() || others()[0])?.id);
       const warning = el("p", { hidden: true });
       const warn = () => {
-        const closing = (state.config?.limits || []).filter((r) => r.enabled !== false && r.matchType === "group" && into.value && covers(r.pattern, into.value) && closesWindows(r, state.config));
+        const closing = entries(state.config, "limits").filter((r) => r.enabled !== false && r.matchType === "group" && into.value && covers(r.pattern, into.value) && closesWindows(r, state.config));
         warning.hidden = !closing.length;
         warning.textContent = "This time will also count toward " + closing.map((r) => "“" + inline(r.name || "a limit") + "”").join(" and ") + ", which can close windows.";
       };
@@ -1814,7 +1817,7 @@
 
   function scheduleText(schedule) {
     if (!schedule) return "";
-    const days = [...new Set((schedule.days || [1, 2, 3, 4, 5, 6, 7]).map(Number))].sort();
+    const days = [...new Set(daysOf(schedule))].sort();
     const key = days.join("");
     const when = key === "1234567" ? "every day" : key === "12345" ? "on weekdays" : key === "67" ? "on weekends" : "on " + days.map((d) => DAYS[d - 1]).join(", ");
     return schedule.start && schedule.end ? when + " from " + schedule.start + " to " + schedule.end : when;
@@ -1844,7 +1847,7 @@
       adding.querySelector("select").focus();
     });
     const draw = (cfg) => {
-      const rules = cfg.limits || [];
+      const rules = entries(cfg, "limits");
       clear(list, rules.map((rule) => {
         const key = rule.id || rule.name || "";
         const name = rule.name || key || "Limit";
@@ -1915,7 +1918,7 @@
     const apps = state.apps.map((a) => [a.app, a.name]);
     if (start.kind === "app" && !apps.some(([a]) => a === start.value)) apps.unshift([start.value, start.value]);
     const app = select(apps, start.kind === "app" ? start.value : undefined);
-    const names = [...new Set([...(state.config.categories || []).filter((c) => !String(c.id || "").startsWith("app-label:")).map((c) => c.name), "Uncategorized", ...(start.kind === "category" ? [start.value] : [])])];
+    const names = [...new Set([...entries(state.config, "categories").filter((c) => !String(c.id || "").startsWith("app-label:")).map((c) => c.name), "Uncategorized", ...(start.kind === "category" ? [start.value] : [])])];
     const category = select(names.map((n) => [n, categoryName(n)]), start.kind === "category" ? start.value : undefined);
     const title = el("input", { type: "text", class: "input", value: start.kind === "title" ? start.value : "", placeholder: "youtube", autocomplete: "off" });
     const patternType = select([["app", "App id"], ["title", "Window title"], ["category", "Category name"], ["group", "Group name"]], start.type || "app");
@@ -1933,7 +1936,7 @@
     const outcome = segmented("Then", [["notify", "Remind me"], ["close", "Close the window"]], closes ? "close" : "notify", (v) => outcome.set(v));
     const timed = toggle({});
     timed.checked = Boolean(rule?.schedule);
-    const chosen = new Set((rule?.schedule?.days || [1, 2, 3, 4, 5, 6, 7]).map(Number));
+    const chosen = new Set(daysOf(rule?.schedule));
     const days = el("div", { class: "days", role: "group", "aria-label": "Days" }, DAYS.map((d, i) => el("button", {
       type: "button", "aria-pressed": String(chosen.has(i + 1)), onclick: (evt) => {
         if (chosen.has(i + 1)) chosen.delete(i + 1);
@@ -2098,7 +2101,7 @@
       adding.querySelector("input").focus();
     });
     const draw = (cfg) => {
-      const items = (cfg.categories || []).filter((c) => !String(c.id || "").startsWith("app-label:")).sort((a, b) => Number(b.priority || 0) - Number(a.priority || 0));
+      const items = entries(cfg, "categories").filter((c) => !String(c.id || "").startsWith("app-label:")).sort((a, b) => Number(b.priority || 0) - Number(a.priority || 0));
       clear(list, items.map((c) => {
         const key = keyOf(c);
         if (editing === key) {

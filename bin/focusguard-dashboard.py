@@ -46,6 +46,7 @@ from focusguard_core import (  # noqa: E402
     ACTIVITIES,
     ACTIVITY_SURE,
     APP_LABEL_ID,
+    CHECKED_LISTS,
     DB_PATH,
     PRIVATE_WINDOW_TITLE,
     ActivityStore,
@@ -56,6 +57,7 @@ from focusguard_core import (  # noqa: E402
     VALID_MATCH_TYPES,
     VALID_RULE_MODES,
     activity_in_name,
+    category_priority,
     config_lock,
     edit_labels,
     ensure_config,
@@ -63,6 +65,9 @@ from focusguard_core import (  # noqa: E402
     local_day_bounds,
     normalize_activity,
     normalize_group,
+    objects_in,
+    odd_entries,
+    own_list,
     range_bounds,
     read_label,
     rule_matches,
@@ -486,7 +491,7 @@ APP_LABEL_PRIORITY = 1000  # Over every other app rule.
 def _app_rule(cfg: Dict[str, Any], app: str) -> Optional[Dict[str, Any]]:
     """The app rule that holds a whole app's label, if it has one."""
     key = APP_LABEL_ID + (app or "").strip().lower()
-    return next((c for c in cfg.get("categories", []) if isinstance(c, dict) and c.get("id") == key), None)
+    return next((c for c in objects_in(cfg.get("categories")) if c.get("id") == key), None)
 
 
 def app_label(cfg: Dict[str, Any], app: str) -> Optional[str]:
@@ -509,13 +514,13 @@ def _app_label_category(cfg: Dict[str, Any], app: str, group: str, activity: Opt
         fitting = [a for a, parent in ACTIVITIES.items() if parent == group]
         return normalize_activity(category.get("activity")) or activity_in_name(category.get("name"), fitting)
 
-    own = [c for c in cfg["categories"] if isinstance(c, dict) and c.get("name") and normalize_group(c.get("group")) == group
+    own = [c for c in objects_in(cfg["categories"]) if c.get("name") and normalize_group(c.get("group")) == group
            and not str(c.get("id") or "").startswith(APP_LABEL_ID)]
-    own.sort(key=lambda c: -int(c.get("priority") or 0))
+    own.sort(key=lambda c: -category_priority(c))
     for category in own:
         try:
             covers = bool(category.get("appRegex")) and re.search(category["appRegex"], app) is not None
-        except re.error:
+        except (re.error, TypeError, OverflowError):
             continue
         if covers and activity in (None, activity_of(category)):
             return str(category["name"])
@@ -526,7 +531,7 @@ def _app_label_category(cfg: Dict[str, Any], app: str, group: str, activity: Opt
     label = app_names().label(app)
     name = label if group == "neutral" else f"{GROUPS[group][0]} > {label}"
     # The activity belongs to the name, so no two apps may share one.
-    taken = {c.get("name") for c in cfg["categories"] if isinstance(c, dict)}
+    taken = {str(c.get("name")) for c in objects_in(cfg["categories"])}
     return f"{name} ({app})" if name in taken else name
 
 
@@ -534,9 +539,11 @@ def _set_app_label(cfg: Dict[str, Any], app: str, label: Optional[str], is_game:
     """Keep a whole app's label as an app rule, or remove it with label None."""
     app = app.strip()
     key = APP_LABEL_ID + app.lower()
-    cfg["categories"] = [c for c in cfg.get("categories", []) if not (isinstance(c, dict) and c.get("id") == key)]
+    if _app_rule(cfg, app) is not None:
+        cfg["categories"] = [c for c in cfg["categories"] if not (isinstance(c, dict) and c.get("id") == key)]
     if label is None:
         return
+    own_list(cfg, "categories")
     group = normalize_group(label) or "neutral"
     activity = normalize_activity(label)
     category: Dict[str, Any] = {
@@ -558,8 +565,9 @@ def _forget_labels(ml: Any) -> None:
     ml.reset()
     with config_lock():
         cfg = ensure_config()
-        kept = [c for c in cfg.get("categories", []) if not str(isinstance(c, dict) and c.get("id") or "").startswith(APP_LABEL_ID)]
-        if len(kept) != len(cfg.get("categories", [])):
+        categories = cfg["categories"] if isinstance(cfg["categories"], list) else []
+        kept = [c for c in categories if not str(isinstance(c, dict) and c.get("id") or "").startswith(APP_LABEL_ID)]
+        if len(kept) != len(categories):
             cfg["categories"] = kept
             save_config(cfg)
 
@@ -939,18 +947,16 @@ def _validate_new_values(data: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _validate_config_payload(data: Any) -> Optional[str]:
+def _validate_config_payload(data: Any, saved: Any = None) -> Optional[str]:
+    """Check a whole config. Odd entries in its lists must be the ones the saved config has, no more and no fewer."""
     if not isinstance(data, dict):
         return "Config payload must be a JSON object."
     sv = data.get("schemaVersion")
     if not isinstance(sv, int) or isinstance(sv, bool):
         return "Config 'schemaVersion' must be an integer."
-    cats = data.get("categories")
-    if not isinstance(cats, list) or not all(isinstance(c, dict) for c in cats):
-        return "Config 'categories' must be a list of objects."
-    limits = data.get("limits")
-    if not isinstance(limits, list) or not all(isinstance(r, dict) for r in limits):
-        return "Config 'limits' must be a list of objects."
+    for key in CHECKED_LISTS:
+        if key not in data or odd_entries(data, key) != odd_entries(saved, key):
+            return f"Config '{key}' must be a list of objects, with anything else in it left as it is in the file."
     pb = data.get("playBank")
     if not isinstance(pb, dict):
         return "Config 'playBank' must be an object."
@@ -1068,16 +1074,20 @@ def _apply_config_edit(config: Dict[str, Any], edit: Any) -> Optional[str]:
     if list_name == "activities":
         return edit_labels(config, edit)
     noun = CONFIG_LISTS[list_name]
-    items = config.get(list_name)
-    if not isinstance(items, list):
-        items = config[list_name] = []
+    if list_name in CHECKED_LISTS:
+        items = own_list(config, list_name)
+    else:
+        items = config.get(list_name)
+        if not isinstance(items, list):
+            items = config[list_name] = []
+    editable = [i for i, item in enumerate(items) if isinstance(item, dict) or list_name not in CHECKED_LISTS]
 
     if op == "add":
         item = edit.get("item")
         _check_list_item(list_name, item)
         if list_name == "studyKeywords" and any(_item_key(i).lower() == item.lower() for i in items):
             raise ValueError(f"The keyword '{item}' is already in the list.")
-        if list_name == "limits" and any(_item_key(i) == _item_key(item) for i in items):
+        if list_name == "limits" and any(_item_key(items[i]) == _item_key(item) for i in editable):
             raise ValueError(f"A rule with the id '{_item_key(item)}' already exists.")
         if list_name == "categories":
             _store_category_activity(item)
@@ -1087,7 +1097,7 @@ def _apply_config_edit(config: Dict[str, Any], edit: Any) -> Optional[str]:
     if op not in ("update", "delete"):
         raise ValueError("An edit's 'op' must be add, update, or delete.")
     key = str(edit.get("key") or "")
-    found = [i for i, item in enumerate(items) if _item_key(item) == key]
+    found = [i for i in editable if _item_key(items[i]) == key]
     if len(found) > 1:
         found = [i for i in found if items[i] == edit.get("was")][:1]
     if not found:
@@ -1440,8 +1450,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             )]
         # A labelled app stays on the list when its history is gone, or its label could not be found again.
         known = {app.strip().lower() for app in seen}
-        for category in cfg.get("categories", []):
-            key = str(category.get("id") or "") if isinstance(category, dict) else ""
+        for category in objects_in(cfg.get("categories")):
+            key = str(category.get("id") or "")
             if key.startswith(APP_LABEL_ID) and key.removeprefix(APP_LABEL_ID) not in known:
                 seen.append(str(category.get("app") or key.removeprefix(APP_LABEL_ID)))
         self._send_json({"apps": [
@@ -1576,6 +1586,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 # Labelled again since? Then that later label stays.
                 if _app_rule(cfg, app) == after:
                     key = APP_LABEL_ID + app.lower()
+                    own_list(cfg, "categories")
                     cfg["categories"] = [c for c in cfg["categories"] if not (isinstance(c, dict) and c.get("id") == key)]
                     if before is not None:
                         cfg["categories"].append(before)
@@ -1713,6 +1724,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         # page opened (the popup, another window) survives.
         new_label = None
         with config_lock():
+            in_file = ensure_config()
             if isinstance(body, dict) and ("changes" in body or "edit" in body):
                 changes = body.get("changes", {})
                 if not isinstance(changes, dict):
@@ -1745,10 +1757,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 if err_msg is not None:
                     raise ValueError(err_msg)
                 use_labels(body)
-                for category in body["categories"] if isinstance(body.get("categories"), list) else []:
-                    if isinstance(category, dict):
-                        _check_category_activity(category, category.get("activity"))
-            err_msg = _validate_config_payload(body)
+                for category in objects_in(body.get("categories")):
+                    _check_category_activity(category, category.get("activity"))
+            err_msg = _validate_config_payload(body, in_file)
             if err_msg is not None:
                 raise ValueError(err_msg)
             save_config(body)

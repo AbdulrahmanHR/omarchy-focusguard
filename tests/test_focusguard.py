@@ -41,11 +41,13 @@ from focusguard_core import (  # noqa: E402
     clean_limit_repeat,
     clean_warnings,
     ensure_config,
+    good_limits,
     is_in_schedule,
     is_private_window,
     load_default_config,
     normalize_activity,
     normalize_group,
+    objects_in,
     redact_title_if_private,
     rule_matches,
     save_config,
@@ -2858,11 +2860,11 @@ class TestPrivateWindowRedaction(unittest.TestCase):
             daemon.selector.close()
             daemon.store.close()
 
-    def test_bad_config_lists_fall_back_to_defaults(self) -> None:
+    def test_bad_config_lists_count_as_empty_and_stay_as_written(self) -> None:
         self.cfg_path.write_text(json.dumps({"categories": 5, "limits": None}), encoding="utf-8")
         cfg = ensure_config(self.cfg_path, PLUGIN_DIR / "default-config.json")
-        self.assertEqual(cfg["categories"], self.cfg["categories"])
-        self.assertIsInstance(cfg["limits"], list)
+        self.assertEqual((cfg["categories"], cfg["limits"]), (5, None))
+        self.assertEqual((objects_in(cfg["categories"]), good_limits(cfg)), ([], []))
 
     def test_query_insights_excludes_private_window_from_review_queue(self) -> None:
         store = ActivityStore(self.db_path)
