@@ -173,6 +173,21 @@ def rename_legacy_categories(config: Dict[str, Any]) -> bool:
     return changed
 
 
+PRESENCE_DEFAULTS = {"detectWatching": True, "maxWatchMinutes": 120}  # 0 minutes: no maximum
+
+
+def clean_presence(raw: Any) -> Dict[str, Any]:
+    """Return presence settings with anything missing or out of range corrected."""
+    out = dict(PRESENCE_DEFAULTS)
+    if isinstance(raw, dict):
+        if isinstance(raw.get("detectWatching"), bool):
+            out["detectWatching"] = raw["detectWatching"]
+        minutes = raw.get("maxWatchMinutes")
+        if isinstance(minutes, (int, float)) and not isinstance(minutes, bool) and minutes == minutes:
+            out["maxWatchMinutes"] = int(max(0, min(1440, minutes)))
+    return out
+
+
 def ensure_config(
     config_path: Optional[Path] = None,
     default_config_path: Optional[Path] = None,
@@ -226,6 +241,7 @@ def ensure_config(
         if isinstance(user_cfg.get("privacy"), dict):
             priv_cfg.update(user_cfg["privacy"])
         merged["privacy"] = priv_cfg
+    merged["presence"] = clean_presence(merged.get("presence"))
     return merged
 
 

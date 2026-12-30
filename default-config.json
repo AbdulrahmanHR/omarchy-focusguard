@@ -2,6 +2,10 @@
   "schemaVersion": 1,
   "enabled": true,
   "afkTimeoutSeconds": 180,
+  "presence": {
+    "detectWatching": true,
+    "maxWatchMinutes": 120
+  },
   "minDwellSeconds": 3,
   "enforcementMode": "enforce",
   "playBank": {

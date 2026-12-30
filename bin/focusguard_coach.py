@@ -115,6 +115,9 @@ class Coach:
         self._last_now: Optional[float] = None
         self._last_mono: Optional[float] = None
         self._saved_at = 0.0
+        # What was counted lately, in case it turns out nobody was there:
+        # [start, end, group, phase, session].
+        self._recent: List[List[Any]] = []
         self._load(now)
 
     # ---- what the user asks for ----
@@ -207,6 +210,34 @@ class Coach:
             self._save(now)
         return reminders
 
+    def away_since(self, now: float, since: float) -> None:
+        """Nobody has been there since then: take back what was counted, and start the pause there.
+
+        A session that reached its goal or a reminder that went out in the
+        meantime stays as it is: the user finds both on coming back.
+        """
+        lost = {"work": 0.0, "play": 0.0, "neutral": 0.0}
+        for start, end, group, phase, session in self._recent:
+            if phase == self.phase and session == self.session_id:
+                lost[group if group in lost else "neutral"] += max(0.0, end - max(start, since))
+        total = sum(lost.values())
+        if self.phase == "focus":
+            self.done_sec = max(0.0, self.done_sec - lost["work"] - lost["neutral"])
+            self.drift_sec = max(0.0, self.drift_sec - lost["play"])
+        elif self.phase == "break":
+            self.break_work_sec = max(0.0, self.break_work_sec - lost["work"])
+        else:
+            self.since_focus = max(0.0, self.since_focus - lost["play"] - lost["neutral"])
+        for p in self.pending:
+            if p["active"] > 0.0:
+                p["active"] = max(0.0, p["active"] - total)
+                p["good"] = max(0.0, p["good"] - total)
+        self._recent = [[start, min(end, since), *doing] for start, end, *doing in self._recent if start < since]
+        self.since_pause = self.focus_run = self.drift_run = 0.0
+        self.away_run = max(0.0, now - since)
+        self._afk = True
+        self._save(now)
+
     def _slept(self, seconds: float) -> None:
         """The computer was asleep, so nobody was sitting at it."""
         self.since_pause = self.focus_run = self.drift_run = 0.0
@@ -248,6 +279,11 @@ class Coach:
             return out
         self.away_run = 0.0
         self.since_pause += dt
+        doing = [self._group, self.phase, self.session_id]
+        if self._recent and self._recent[-1][2:] == doing and now - dt - self._recent[-1][1] < 1.0:
+            self._recent[-1][1] = now
+        else:
+            self._recent = self._recent[-99:] + [[now - dt, now, *doing]]
 
         if self.phase == "break":
             if focus:

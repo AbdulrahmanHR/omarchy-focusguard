@@ -53,6 +53,7 @@ from focusguard_core import (  # noqa: E402
 from focusguard_coach import SLEEP_SEC, Coach, clean_settings  # noqa: E402
 import focusguard_sound  # noqa: E402
 from focusguard_ml import PersonalClassifier, shows_pages  # noqa: E402
+from focusguard_presence import AWAY, Gamepads, Presence, gather  # noqa: E402
 
 
 # How often the totals are re-sent while focus or chill time is running.
@@ -253,6 +254,7 @@ class FocusGuardDaemon:
 
         self.running = True
         self.is_afk = False
+        self.last_presence = ("active", "input")  # as last sent: state and reason
         self.active_app = ""
         self.active_title = ""
         self.active_address = ""
@@ -293,6 +295,13 @@ class FocusGuardDaemon:
         }
 
         self.selector = selectors.DefaultSelector()
+        self.gamepads = Gamepads(
+            lambda fd: self.selector.register(fd, selectors.EVENT_READ, data="gamepad"), self.selector.unregister
+        )
+        self.presence = Presence(time.time(), lambda evidence: gather(evidence), self.gamepads)
+        # Time stored before this was judged by an earlier run and stays as it is.
+        self._watched_from = time.time()
+        self._away_from = 0.0
         self.hypr_sock: Optional[socket.socket] = None
         self.hypr_buf = b""
         self.stdin_buf = b""
@@ -424,7 +433,47 @@ class FocusGuardDaemon:
             self.span_start_ts = now
             if self.pending_window is not None:
                 self.pending_window["seenAt"] = self.pending_window["firstSeenAt"] = now
+            self.presence.look_soon(now)
         return self._coach_tick(now, mono)
+
+    def _check_presence(self, now: float) -> bool:
+        """Look for the user if it is time to, and act on what was found; true if that changed."""
+        if not self._running:
+            return False
+        before = (self.is_afk, self.last_presence)
+        self.presence.look(
+            now, self.config.get("presence") or {}, float(self.config.get("afkTimeoutSeconds") or 180),
+            self.active_activity == "playing" and not shows_pages(self.active_app),
+        )
+        away = self.presence.state == AWAY
+        since = min(now, max(self.presence.since, self._watched_from))
+        if away and (not self.is_afk or since < self._away_from):
+            self.pending_window = None
+            self._coach_tick(now)
+            self._flush_span(now)
+            self._store_away(since, now)
+            self.coach.away_since(now, since)
+            self._away_from = since
+        elif self.is_afk and not away:
+            self._flush_span(now)
+        self.is_afk = away
+        self.last_presence = (self.presence.state, self.presence.reason)
+        return (self.is_afk, self.last_presence) != before
+
+    def _store_away(self, since: float, until: float) -> None:
+        """Turn what was stored for this time into time away, so that every total follows."""
+        db = self.store.conn
+        until += 5.0  # a snapshot may have stored a moment more than this pass began with
+        db.execute(
+            "INSERT INTO spans (start_ts, end_ts, app, title, category, group_name, is_afk, override_group, activity) "
+            "SELECT ?, end_ts, app, title, category, group_name, 1, override_group, activity FROM spans "
+            "WHERE is_afk = 0 AND start_ts < ? AND end_ts > ? AND end_ts <= ? ORDER BY id",
+            (since, since, since, until),
+        )
+        db.execute("UPDATE spans SET end_ts = ? WHERE is_afk = 0 AND start_ts < ? AND end_ts > ? AND end_ts <= ?",
+                   (since, since, since, until))
+        db.execute("UPDATE spans SET is_afk = 1 WHERE is_afk = 0 AND start_ts >= ? AND end_ts <= ?", (since, until))
+        db.commit()
 
     def _switched_on(self) -> bool:
         return self.config.get("enabled", True) is not False
@@ -434,12 +483,15 @@ class FocusGuardDaemon:
         self.pending_window = None
         self.last_alert = {"level": "none", "ruleId": "", "ruleName": "", "remainingSec": 0}
         self._running = self._switched_on()
+        self._watched_from = now
         if self._running:
             self._look_at_front_window()
             self.span_start_ts = now
             self._connect_hyprland()
             return
         self.coach.switch_off(now)
+        self.gamepads.close()
+        self.is_afk, self.last_presence = False, ("active", "input")
         self._disconnect_hyprland()
         self.next_reconnect_ts = 0.0
         self.active_app = self.active_title = self.active_address = ""
@@ -696,6 +748,8 @@ class FocusGuardDaemon:
                 "today": today_payload,
                 "enforcementMode": str(self.config.get("enforcementMode", "enforce")),
                 "afk": self.is_afk,
+                "presence": self.last_presence[0],
+                "presenceReason": self.last_presence[1],
                 "alert": self.last_alert,
                 "coach": self.coach.status(now),
                 "enabled": self._running,
@@ -919,6 +973,9 @@ class FocusGuardDaemon:
         now = now_ts if now_ts is not None else time.time()
 
         if event == "activewindow":
+            if payload.strip() in ("", ",") or self.presence.locked:
+                # Locking takes the focus from every window, unlocking gives it back.
+                self.presence.lock_may_have_changed(now)
             if "," in payload:
                 app, title = payload.split(",", 1)
             else:
@@ -1064,13 +1121,14 @@ class FocusGuardDaemon:
             self._emit_status(now)
             return
 
-        if cmd == "afk":
-            new_afk = bool(msg.get("afk", msg.get("idle", False)))
-            if new_afk:
-                self.pending_window = None
-            if new_afk != self.is_afk:
-                self._flush_span(now)
-                self.is_afk = new_afk
+        if cmd in ("input", "afk"):
+            if cmd == "input":  # the keyboard and mouse went quiet, or are used again
+                last = msg.get("lastInput")
+                known = isinstance(last, (int, float)) and not isinstance(last, bool)
+                self.presence.input_changed(now, bool(msg.get("idle")), float(last) if known else None)
+            else:
+                self.presence.force(now, bool(msg.get("afk")))
+            self._check_presence(now)
             self._evaluate_limits(now)
             self._emit_status(now)
             return
@@ -1429,6 +1487,10 @@ class FocusGuardDaemon:
                     keep = max(0.0, self.span_start_ts + self._store_every() - now)
                     timeout = keep if timeout is None else min(timeout, keep)
 
+                look_wait = self.presence.next_look(now) if self._running else None
+                if look_wait is not None:
+                    timeout = look_wait if timeout is None else min(timeout, look_wait)
+
                 if self.pending_window is not None:
                     min_dwell = self._min_dwell_seconds()
                     pending_remaining = max(0.0, min_dwell - (now - float(self.pending_window["seenAt"])))
@@ -1440,7 +1502,7 @@ class FocusGuardDaemon:
 
                 events = self.selector.select(timeout=timeout)
 
-                now = time.time()
+                asked, now = now, time.time()
                 state_changed = self._woke(now, time.monotonic())
 
                 for key, _ in events:
@@ -1454,11 +1516,23 @@ class FocusGuardDaemon:
                     elif key.data == "hypr":
                         if self._read_hyprland():
                             state_changed = True
+                    elif key.data == "gamepad" and self.gamepads.touched(key.fd):
+                        self.presence.pad_used(now)
+                        state_changed = True
 
                 if not self.running:
                     break
+                if events and not state_changed and all(key.data == "gamepad" for key, _ in events):
+                    # A worn stick trembling: go on waiting, unless something is due.
+                    if next_wakeup is not None:
+                        next_wakeup = max(0.0, next_wakeup - max(0.0, now - asked))
+                    if next_wakeup != 0.0:
+                        continue
 
                 if self._commit_pending_window(now):
+                    state_changed = True
+
+                if self._check_presence(now):
                     state_changed = True
 
                 if self.hypr_sock is None and self.next_reconnect_ts > 0 and now >= self.next_reconnect_ts:
@@ -1476,6 +1550,7 @@ class FocusGuardDaemon:
                 else:
                     next_wakeup = self._evaluate_limits(now)
         finally:
+            self.gamepads.close()
             self._flush_span(time.time())
             self._coach_tick(time.time())
             self.coach.save(time.time())
