@@ -6,7 +6,7 @@ import qs.Commons as Commons
 import "Shared.js" as Shared
 
 // Always-loaded FocusGuard service: manages the event-driven Python daemon,
-// forwards Wayland IdleMonitor AFK state, watches user config edits, and
+// tells it when keyboard and mouse input stops, watches user config edits, and
 // exposes IPC commands for hotkeys and CLI queries.
 Item {
   id: root
@@ -48,7 +48,12 @@ Item {
   // The main switch. Off: nothing is tracked, limited, or reminded.
   property bool switchedOn: true
   property var coach: ({ phase: "idle", leftSec: 0, totalSec: 0, paused: "", focusMinutes: 50, breakMinutes: 10 })
+  // Who the daemon says is there: "active", "watching", or "away" (afk), and why.
   property bool afk: false
+  property string presence: "active"
+  property string presenceReason: "input"
+  // When input was last seen, in seconds; set when it stops.
+  property real lastInput: 0
   property var alert: ({
     level: "none",
     ruleId: "",
@@ -78,6 +83,24 @@ Item {
       return false
     }
   }
+
+  // The daemon decides what no input means: watching something, or away.
+  function sendInputState() {
+    var msg = { cmd: "input", idle: idleMonitor.isIdle }
+    if (idleMonitor.isIdle && root.lastInput > 0) msg.lastInput = root.lastInput
+    sendCommand(msg)
+  }
+
+  // A retimed IdleMonitor may keep reporting the old state unless it is pulsed
+  // off (Omarchy's own idle service does the same). While idle that pulse would
+  // read as the user coming back, so it waits until they have.
+  function retimeIdleMonitor() {
+    if (idleMonitor.isIdle || idleMonitor.timeout === root.afkTimeoutSeconds) return
+    idleMonitor.timeout = root.afkTimeoutSeconds
+    idleRearmTimer.restart()
+  }
+
+  onAfkTimeoutSecondsChanged: retimeIdleMonitor()
 
   // Asks for the current totals without building a full snapshot.
   function refresh() {
@@ -241,6 +264,8 @@ Item {
     if (typeof msg.afk === "boolean") {
       root.afk = msg.afk
     }
+    if (typeof msg.presenceReason === "string") root.presenceReason = msg.presenceReason
+    if (typeof msg.presence === "string") root.presence = msg.presence
     if (typeof msg.enabled === "boolean") root.switchedOn = msg.enabled
     if (msg.coach && typeof msg.coach === "object") {
       root.coach = {
@@ -280,7 +305,11 @@ Item {
     }
     if (!msg || typeof msg !== "object") return
 
-    root.daemonReady = true
+    if (!root.daemonReady) {
+      root.daemonReady = true
+      // A daemon that restarted while nobody was there has to be told.
+      if (idleMonitor.isIdle) root.sendInputState()
+    }
     root.restartAttempts = 0
 
     var kind = String(msg.type || msg.event || "")
@@ -312,12 +341,22 @@ Item {
 
   IdleMonitor {
     id: idleMonitor
-    timeout: root.afkTimeoutSeconds
-    respectInhibitors: true
+    enabled: !idleRearmTimer.running
+    timeout: 180
+    // Real input only. Whether something that keeps the screen awake means
+    // somebody is watching is for the daemon to find out.
+    respectInhibitors: false
     onIsIdleChanged: {
-      root.afk = isIdle
-      root.sendCommand({ cmd: "afk", afk: isIdle })
+      if (isIdle) root.lastInput = Date.now() / 1000 - timeout
+      root.sendInputState()
+      if (!isIdle) root.retimeIdleMonitor()
     }
+  }
+
+  Timer {
+    id: idleRearmTimer
+    interval: 150
+    repeat: false
   }
 
   Process {
@@ -366,6 +405,8 @@ Item {
         daemonReady: root.daemonReady,
         enforcementMode: root.enforcementMode,
         afk: root.afk,
+        presence: root.presence,
+        presenceReason: root.presenceReason,
         active: root.active,
         today: root.today,
         coach: root.coach,
