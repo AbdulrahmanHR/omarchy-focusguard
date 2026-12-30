@@ -1121,7 +1121,7 @@ class TestDaemonLearning(unittest.TestCase):
                         state["enabled"], state["active"]["app"], state["coach"]["phase"], state["today"],
                         rows("SELECT start_ts, end_ts, app FROM spans"),
                         rows("SELECT end_ts, focus_sec FROM coach_sessions"),
-                        {key: value[:2] for key, value in self.daemon.limit_left.items()},
+                        {key: (value[0], value[1]["day"][0]) for key, value in self.daemon.limit_left.items()},
                         dict(self.daemon.close_from),
                     )
 
@@ -1218,8 +1218,12 @@ class TestDaemonLearning(unittest.TestCase):
             note.assert_called_once()
             close.assert_not_called()
             # A limit of the user's on this very app is not hidden by that one.
+            # The window was open before it, so it closes after five minutes.
             self.daemon.config["limits"].append({**self.daemon.config["limits"][0], "id": "a", "matchType": "app", "pattern": "^zxqv"})
             self.daemon._evaluate_limits()
+            close.assert_not_called()
+            self.assertIn("closes in 5 min", note.call_args[0][1])
+            self.daemon._evaluate_limits(time.time() + 301)
             close.assert_called_once()
             # Saying it is a game keeps it under the limit for games.
             self.daemon._handle_command({"cmd": "override", "group": "playing"})
@@ -1429,7 +1433,7 @@ class TestDaemonLearning(unittest.TestCase):
 
     def test_earning_a_little_does_not_buy_five_minutes(self) -> None:
         with self.limits_at({"id": "g", "name": "Games", "dailyMinutes": 0, "usePlayBank": True},
-                            warningsMinutes=[], playBank=self.BANK) as (at, _note):
+                            warningsMinutes=[], playBank=self.BANK) as (at, note):
             self.show("steam", "Steam")
             at(0, self.PLAYING)
             self.assertEqual(at(70), 0)
@@ -1438,7 +1442,13 @@ class TestDaemonLearning(unittest.TestCase):
             self.daemon.store.record_span(self.mod.time.time() - 7200, self.mod.time.time() - 5000, "code", "x", "Focus > Coding", "work", False)
             at(372)
             self.assertEqual(self.daemon.last_alert["level"], "none")
-            self.assertEqual(at(1200), 2)
+            # Twelve minutes were earned, so when they are used up that is said again.
+            self.assertEqual(at(1200), 1)
+            self.assertIn("closes in 5 min", note.call_args[0][1])
+            self.assertEqual(at(1501), 2)
+            # What was used meanwhile is still owed.
+            self.daemon.store.record_span(self.mod.time.time() - 9000, self.mod.time.time() - 8900, "code", "x", "Focus > Coding", "work", False)
+            self.assertEqual(at(1510), 3)
 
     def test_a_limit_switched_off_and_on_warns_again(self) -> None:
         with self.limits_at({"id": "a", "name": "A", "matchType": "app", "pattern": "^zxqv$"}) as (at, _note), mock.patch.object(
@@ -1660,6 +1670,7 @@ class TestDaemonLearning(unittest.TestCase):
                     mock.patch.object(self.mod, "_query_active_window", return_value=("zxqv", "Zxqv", "aa", None)), \
                     mock.patch.object(self.daemon, "_connect_hyprland"):
                 self.daemon.last_close_at.clear()
+                self.daemon.brought_by.clear()
                 noon = self.mod.time.time()
                 self.show("zxqv", "Zxqv")
                 at(0, {"cmd": "override", "group": "watching"})

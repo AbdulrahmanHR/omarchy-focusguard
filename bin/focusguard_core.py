@@ -1094,7 +1094,11 @@ class LimitEvaluator:
     ) -> Dict[str, Any]:
         """Evaluate rules and return structured decision dict.
 
-        A rule that may not close only reminds, and does not hide one that may.
+        A rule that may not close only reminds, and does not hide one that may,
+        nor the warning of one that is about to. "matches" has the decision on
+        every rule that covers the window; "closes" says it closes the window
+        once it is used up, and "draining" that its time is getting less: the
+        chill bank fills up while a page that counts as focus is in front.
         """
         now_ts = now_dt.timestamp()
         snoozed_map = snoozed_until_map or {}
@@ -1105,6 +1109,7 @@ class LimitEvaluator:
         max_warn_sec = warn_thresholds_sec[0] if warn_thresholds_sec else 0.0
 
         best: Optional[Dict[str, Any]] = None
+        matches: List[Dict[str, Any]] = []
         min_wakeup: Optional[float] = None
 
         def _update_wakeup(candidate: Optional[float]) -> None:
@@ -1135,6 +1140,8 @@ class LimitEvaluator:
             action = str(rule.get("action") or "notify")
             snoozed_until = float(snoozed_map.get(rule_id, 0.0))
             is_snoozed = snoozed_until > now_ts
+            draining = True
+            closes = enforcement_mode == "enforce" and mode in ("timer", "block") and action == "close" and may_close(rule)
 
             if mode == "block":
                 if is_snoozed:
@@ -1150,10 +1157,9 @@ class LimitEvaluator:
                         "reason": f"{rule_name} snoozed",
                     }
                 else:
-                    should_close = (enforcement_mode == "enforce") and (action == "close") and may_close(rule)
                     cand = {
                         "status": "blocked",
-                        "should_close": should_close,
+                        "should_close": closes,
                         "should_notify": True,
                         "remaining_sec": 0.0,
                         "next_wakeup_sec": None,
@@ -1173,6 +1179,8 @@ class LimitEvaluator:
                 else:
                     remaining = max(0.0, daily_sec - used)
 
+                if use_pb and normalize_group(group_name) != "play":
+                    draining = 0 < daily_sec and daily_sec - used <= float(play_bank_remaining_sec)
                 if remaining <= 0.0:
                     if is_snoozed:
                         wakeup = snoozed_until - now_ts
@@ -1187,15 +1195,9 @@ class LimitEvaluator:
                             "reason": f"{rule_name} snoozed",
                         }
                     else:
-                        should_close = (
-                            (enforcement_mode == "enforce")
-                            and (mode == "timer")
-                            and (action == "close")
-                            and may_close(rule)
-                        )
                         cand = {
                             "status": "exceeded",
-                            "should_close": should_close,
+                            "should_close": closes,
                             "should_notify": True,
                             "remaining_sec": 0.0,
                             "next_wakeup_sec": None,
@@ -1233,21 +1235,10 @@ class LimitEvaluator:
                             "reason": f"{rule_name} within limit",
                         }
 
-            if best is None:
+            cand.update(closes=closes, draining=draining)
+            matches.append(cand)
+            if best is None or cls._rank(cand) > cls._rank(best):
                 best = cand
-            else:
-                cand_key = (
-                    1 if cand["should_close"] else 0,
-                    cls._SEVERITY[cand["status"]],
-                    -(cand["remaining_sec"] if cand["remaining_sec"] is not None else float("inf")),
-                )
-                best_key = (
-                    1 if best["should_close"] else 0,
-                    cls._SEVERITY[best["status"]],
-                    -(best["remaining_sec"] if best["remaining_sec"] is not None else float("inf")),
-                )
-                if cand_key > best_key:
-                    best = cand
 
         if best is None:
             return {
@@ -1258,10 +1249,17 @@ class LimitEvaluator:
                 "next_wakeup_sec": None,
                 "matched_rule": None,
                 "reason": "",
+                "closes": False,
+                "draining": False,
+                "matches": [],
             }
 
-        best["next_wakeup_sec"] = min_wakeup
-        return best
+        return {**best, "next_wakeup_sec": min_wakeup, "matches": matches}
+
+    @classmethod
+    def _rank(cls, cand: Dict[str, Any]) -> Tuple[bool, bool, int, float]:
+        left = cand["remaining_sec"] if cand["remaining_sec"] is not None else float("inf")
+        return cand["should_close"], cand["closes"] and cand["status"] == "warn", cls._SEVERITY[cand["status"]], -left
 
 
 def add_activity_column(conn: sqlite3.Connection, table: str) -> None:
