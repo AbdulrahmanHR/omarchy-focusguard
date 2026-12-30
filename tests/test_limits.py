@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import random
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -54,6 +57,55 @@ class TestTheRightWindow(LimitCase):
             self.assertEqual(self.closed(desk), [])
             desk.use("steam", seconds=5)
             self.assertEqual(self.closed(desk), ["steam"])
+
+
+    ORDERS = {
+        "closed first": ("closewindow>>{gone}", "activewindow>>{app},{title}", "activewindowv2>>{address}"),
+        "closed between": ("activewindow>>{app},{title}", "closewindow>>{gone}", "activewindowv2>>{address}"),
+        "closed last": ("activewindow>>{app},{title}", "activewindowv2>>{address}", "closewindow>>{gone}"),
+    }
+
+    def test_whatever_order_the_desktop_tells_it_in(self) -> None:
+        for dwell in (0, 3):
+            for order, lines in self.ORDERS.items():
+                for ticks in (True, False):  # the daemon may wake up after each line, or after all of them
+                    with self.subTest(dwell=dwell, order=order, ticks=ticks), Desk(GAMES, minDwellSeconds=dwell) as desk:
+                        desk.use("editor", "Unsaved work", 5).use("steam", seconds=610 - 15)
+                        gone = desk.windows.pop()["address"]  # it closes by itself, with seconds left
+                        for line in lines:
+                            desk.now += 0.01
+                            desk.daemon._handle_hypr_line(line.format(gone=gone, **desk.front), desk.now)
+                            if ticks:
+                                desk.tick()
+                        desk.now += 60  # and is used up, had it still been in front
+                        desk.tick()
+                        desk.wait(10)
+                        self.assertEqual(self.closed(desk), [])
+                        self.assertEqual((desk.daemon.active_app, desk.daemon.active_address), ("editor", desk.front["address"]))
+
+    def test_another_window_just_like_the_closed_one_is_still_followed(self) -> None:
+        for dwell in (0, 3):
+            for order, lines in self.ORDERS.items():
+                with self.subTest(dwell=dwell, order=order), Desk({**GAMES, "dailyMinutes": 600}, minDwellSeconds=dwell) as desk:
+                    desk.use("steam", "Level 1", 60, name="one").use("steam", "Level 1", 60, name="two")
+                    gone = desk.windows.pop()["address"]
+                    for line in lines:
+                        desk.daemon._handle_hypr_line(line.format(gone=gone, **desk.front), desk.now)
+                        desk.tick()
+                    desk.wait(300)
+                    self.assertEqual((desk.daemon.active_app, desk.daemon.active_address), ("steam", desk.front["address"]))
+                    self.assertNear(36000 - desk.left(), 420)
+
+    def test_a_process_is_not_a_window(self) -> None:
+        with Desk(GAMES) as desk:
+            desk.use("editor", "Unsaved work", 30).use("steam", seconds=590)
+            daemon = desk.daemon
+            daemon.active_address, daemon.active_pid = "", 4242
+            desk.windows.reverse()  # by now another window is in front
+            with mock.patch.object(desk.mod, "_close_window", return_value=True) as close:
+                desk.now += 100
+                daemon._evaluate_limits(desk.now)
+                close.assert_not_called()
 
 
 class TestTimeGivenBack(LimitCase):

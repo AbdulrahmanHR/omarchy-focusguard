@@ -325,6 +325,7 @@ class FocusGuardDaemon:
         self._heard: set = set()  # reminder kinds whose latest sound was played
         self.pending_window: Optional[Dict[str, Any]] = None
         self._latest_address = ""
+        self._awaits_address = False  # which window the last "activewindow" was about is still to come
 
         self.span_start_ts = time.time()
         self.snoozed_until: Dict[str, float] = {}
@@ -1177,11 +1178,12 @@ class FocusGuardDaemon:
         if decision["should_close"] and closes_in <= 0:
             last_closed = self.last_close_at.get(window, 0.0)
             if now - last_closed >= 3.0:
-                if not self.active_address and self.active_pid is None:
+                if not self.active_address:
+                    # Only if what is in front is what the limit is about. A process may have other windows.
                     app, title, address, pid = _query_active_window()
                     if (app, self._redact(app, title, address)) == (self.active_app, self.active_title):
                         self.active_address, self.active_pid = _bare_address(address), pid
-                if _close_window(self.active_address, self.active_pid):
+                if self.active_address and _close_window(self.active_address, self.active_pid):
                     self.last_close_at[window] = now
                     # Opened again on time earned since, it warns before it closes again.
                     self._forget_notes(self.limit_keys[id(matched)], "warn-")
@@ -1467,6 +1469,7 @@ class FocusGuardDaemon:
         now = now_ts if now_ts is not None else time.time()
 
         if event == "activewindow":
+            self._awaits_address = True
             if payload.strip() in ("", ",") or self.presence.locked:
                 # Locking takes the focus from every window, unlocking gives it back.
                 self.presence.lock_may_have_changed(now)
@@ -1482,7 +1485,7 @@ class FocusGuardDaemon:
             return changed and self._min_dwell_seconds() > 0.0
         elif event == "activewindowv2":
             addr = payload.strip()
-            self._latest_address = addr
+            self._latest_address, self._awaits_address = addr, False
             if self._opened_private and addr:
                 self.private_windows[_bare_address(addr)] = True
             self._opened_private = False
@@ -1555,9 +1558,18 @@ class FocusGuardDaemon:
             for windows in (self.open_until, *self.let_in.values()):
                 windows.pop(addr, None)
             if self.pending_window is not None and self.pending_window.get("address") == addr:
-                self.pending_window = None
+                if self._awaits_address:
+                    self.pending_window["address"] = None  # It was only assumed to be this one.
+                else:
+                    self.pending_window = None
             if addr == self.active_address:
                 self._flush_span(now)
+                if self._awaits_address and self.pending_window is None:
+                    # Another window with the same app and title came to the front.
+                    self.pending_window = {
+                        "firstSeenAt": now, "seenAt": now, "app": self.active_app, "title": self.active_title,
+                        "address": None, "pid": None, "addressKnown": False,
+                    }
                 # The next window is already in front, but not counted as in use
                 # yet: a limit must not take it for the one that is gone.
                 self._no_window()

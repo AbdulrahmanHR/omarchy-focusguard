@@ -58,6 +58,8 @@ class Desk:
         self.events: List[Event] = []
         self.windows: List[Dict[str, str]] = []  # the last one is in front
         self._made = 0
+        self.gone = False  # nobody is there, whether the daemon knows it yet or not
+        self.closed_address = ""  # of the last window that a limit closed
         self._closing: List[str] = []
         base = {"enabled": True, "matchType": "app", "mode": "timer", "dailyMinutes": 10, "usePlayBank": False,
                 "schedule": None, "action": "close"}
@@ -164,6 +166,7 @@ class Desk:
         if window is not None:
             self.events.append(Event(self.at, "close", str(self.daemon.last_alert["ruleName"]), window["name"]))
             self._closing.append(address)
+            self.closed_address = address
         return window is not None
 
     def _note(self, title: str, body: str, urgency: str = "normal") -> None:
@@ -223,13 +226,11 @@ class Desk:
 
     def leave(self, seconds: float) -> "Desk":
         """Nobody at the computer for this long. The desktop says so after three quiet minutes."""
-        gone = self.now
-        if seconds > 180:
-            self.wait(180)
-            self.do("input", idle=True, lastInput=gone)
-            self.wait(seconds - 180)
-        else:
-            self.wait(seconds)
+        left, self.gone = self.now, seconds > 180
+        self.wait(min(seconds, 180))
+        if self.gone:
+            self.do("input", idle=True, lastInput=left).wait(seconds - 180)
+        self.gone = False
         return self.do("input", idle=False)
 
     def sleep(self, seconds: float) -> "Desk":
