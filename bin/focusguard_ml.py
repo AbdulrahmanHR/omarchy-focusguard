@@ -25,6 +25,7 @@ from focusguard_core import (
     FORMER_WORKING,
     LEGACY_ACTIVITIES,
     add_activity_column,
+    labels,
     normalize_activity,
     normalize_group,
 )
@@ -367,7 +368,7 @@ class PersonalClassifier:
     def load_from_db(self) -> int:
         """Rebuild what was learned from the stored labels."""
         self._reset_memory()
-        self._app_hints = dict(self._conn.execute("SELECT app, activity FROM app_hints"))
+        self._app_hints = {a: act for a, act in self._conn.execute("SELECT app, activity FROM app_hints") if act in ACTIVITIES}
         for app, title, label, activity in self._conn.execute(
             "SELECT app, title, label, activity FROM ml_examples ORDER BY id"
         ):
@@ -493,9 +494,10 @@ class PersonalClassifier:
 
         With nothing to go on, Focus and Chill give their general activity and an
         even share. Neutral gives none unless it is sure: most neutral windows
-        are no activity at all.
+        are no activity at all. This is the raw id, which the user may have removed.
         """
-        names = tuple(name for name, parent in ACTIVITIES.items() if parent == group)
+        now = labels()
+        names = now.known_in.get(str(group), ())
         if not names:
             return None, 0.0
         taught = self._taught_activity.get(self._key(app, title))
@@ -504,6 +506,8 @@ class PersonalClassifier:
         best, sure = self._pick(app, title, names, hint, hint_strength)
         if group not in DEFAULT_ACTIVITY and sure < ACTIVITY_SURE:
             return None, sure
+        if best is None and len(now.visible_in[str(group)]) == 1:
+            sure = 0.9999  # There is nothing else it could be.
         return best or DEFAULT_ACTIVITY[str(group)], sure
 
     def _pick(
@@ -512,7 +516,10 @@ class PersonalClassifier:
     ) -> Tuple[Optional[str], float]:
         """The likeliest of some activities and its share of the belief, or None without evidence."""
         scores = dict.fromkeys(names, 0.0)
-        even = 1.0 / len(names)
+        # The user's own labels do not count here: having more of them must not
+        # make every guess less sure.
+        usual = sum(1 for a in names if a in ACTIVITIES) or len(names)
+        even = 1.0 / usual
         spoke = False
         for name, part in extract_features(app, title):
             user = self._user_activity.get(name, {}) if learned else {}
@@ -541,9 +548,11 @@ class PersonalClassifier:
             return None, round(even, 4)
         best = max(names, key=lambda a: scores[a])
         # Its share among all of them, so more choices make it harder to be sure.
-        # Never 1, which means the user said so.
-        total = sum(math.exp(scores[a] - scores[best]) for a in names)
-        return best, min(0.9999, round(1.0 / total, 4))
+        # Never 1, which means the user said so. Labels that now count as the same
+        # one are no rivals, and only the strongest of the usual number speak.
+        shown = labels().resolve
+        rivals = sorted((math.exp(scores[a] - scores[best]) for a in names if shown(a) != shown(best)), reverse=True)
+        return best, min(0.9999, round(1.0 / (1.0 + sum(rivals[:max(1, usual - 1)])), 4))
 
     def predict(
         self,
@@ -598,11 +607,12 @@ class PersonalClassifier:
             scored.sort(key=lambda item: (-item[0], item[1]))
             top[group] = [{"token": name, "weight": round(score, 3)} for score, name in scored[:10]]
         total_examples = len(self._taught)
+        taught = [labels().resolve(a) for a in self._taught_activity.values()]
         return {
             "totalExamples": total_examples,
             "userExamples": total_examples,
             "classCounts": dict(self._class_counts),
-            "activityCounts": {a: list(self._taught_activity.values()).count(a) for a in ACTIVITIES},
+            "activityCounts": {a: taught.count(a) for a in labels().visible},
             "topTokens": top,
             "knownWords": sum(1 for w in _SEED_COUNTS if not w.startswith("s:")),
         }

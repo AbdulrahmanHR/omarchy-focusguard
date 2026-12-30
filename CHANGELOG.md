@@ -5,6 +5,15 @@ All notable changes to FocusGuard (`abdo.focusguard`) will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-30
+
+### Added
+- **Your own labels:** add a label to Focus, Chill, or Not counted, rename any label, and remove the ones you do not use, in the Dashboard or with `focusguard labels`. The popup shows the labels you have. FocusGuard learns your labels from your answers like the built-in ones. Without changes, the ten labels stay as they were.
+- Removing a label deletes nothing. Its time counts as another label of your choice until you put it back, and then its past time and what was learned come back too. A label that a limit or a rule uses cannot be removed, and a removal that brings time into a closing limit warns first and gives five minutes to save.
+
+### Changed
+- **Settings:** each section opens on its own page.
+
 ## [1.7.1] - 2026-12-30
 
 ### Added

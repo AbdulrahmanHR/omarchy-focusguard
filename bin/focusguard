@@ -25,24 +25,28 @@ from focusguard_core import (  # noqa: E402
     PlayBank,
     config_lock,
     ensure_config,
-    ACTIVITIES,
-    ACTIVITY_ALIASES,
-    ACTIVITY_LABELS,
-    LEGACY_ACTIVITIES,
     PRIVATE_WINDOW_TITLE,
-    normalize_activity,
+    edit_labels,
+    labels,
     local_day_bounds,
+    name_key,
     normalize_group,
     range_bounds,
+    read_label,
     save_config,
+    shown_activity,
 )
 from focusguard_ml import PersonalClassifier  # noqa: E402
 
 
-# What the user can type for a group or activity.
-LABELS = [
-    *ACTIVITIES, *ACTIVITY_ALIASES, "focus", "chill", "neutral", *LEGACY_ACTIVITIES, "leisure", "productivity", "work", "play"
-]
+def _label(text: str) -> str:
+    """What the user can type for a group or activity."""
+    ensure_config()  # It holds the user's own labels.
+    label = read_label(text)
+    if label is None:
+        names = ", ".join(labels().name(a) for a in labels().visible)
+        raise argparse.ArgumentTypeError(f"unknown label: {text!r} (choose from {names}, focus, chill, neutral)")
+    return label
 
 
 def _display_group(group: str) -> str:
@@ -114,9 +118,10 @@ def cmd_stats(args: argparse.Namespace) -> int:
         )
     if any(summary["activities"].values()):
         print("\nActivities:")
+        now_labels = labels()
         for name, sec in summary["activities"].items():
             if sec:
-                print(f"  {ACTIVITY_LABELS[name]:<12}  [{_display_group(ACTIVITIES[name]):<7}] {_fmt_duration(sec)}")
+                print(f"  {now_labels.name(name):<12}  [{_display_group(name):<7}] {_fmt_duration(sec)}")
     if categories:
         print("\nTop Categories:")
         for c in categories[:8]:
@@ -129,6 +134,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 
 def cmd_export(args: argparse.Namespace) -> int:
+    ensure_config()  # It holds the names of the user's labels.
     now = _dt.datetime.now().timestamp()
     start_ts, end_ts = range_bounds(args.range, now)
     if args.out:
@@ -163,10 +169,70 @@ def cmd_rules_list(_args: argparse.Namespace) -> int:
         if rule.get("schedule"):
             sc = rule["schedule"]
             sched = f" [{sc.get('start')}-{sc.get('end')} days={sc.get('days')}]"
+        pattern = labels().text(str(rule.get("pattern"))) if rule.get("matchType") == "group" else rule.get("pattern")
         print(
             f"[{state}] {rule.get('id'):<20} {rule.get('name'):<26} "
-            f"mode={mode:<6} {mins}m{pb}{sched} ({rule.get('matchType')}:{rule.get('pattern')})"
+            f"mode={mode:<6} {mins}m{pb}{sched} ({rule.get('matchType')}:{pattern})"
         )
+    return 0
+
+
+def _find_label(text: str) -> str:
+    """The id of the label the user typed, by id or name; a removed one too, if no visible one fits."""
+    now, wanted = labels(), text.strip()
+    if wanted.lower() in now.group and not now.is_removed(wanted.lower()):
+        return wanted.lower()
+    found = [now.named(wanted), *(r["id"] for r in now.removed() if wanted.lower() == r["id"] or name_key(wanted) == name_key(r["label"]))]
+    act = next((a for a in found if a), None)
+    if act is None:
+        raise ValueError(f'There is no label called "{text}".')
+    return act
+
+
+def cmd_labels(args: argparse.Namespace) -> int:
+    """List the labels, or change one the way the Dashboard does."""
+    if args.labels_command is None:
+        ensure_config()
+        now = labels()
+        shown = [{"id": a, "label": now.name(a), "group": now.group[a]} for a in now.visible]
+        if args.json:
+            print(json.dumps({"activities": shown, "removed": now.removed()}, indent=2, ensure_ascii=False))
+            return 0
+        for item in shown:
+            print(f"[{_display_group(item['group']):<7}] {item['label']:<18}  {item['id']}")
+        for item in now.removed():
+            into = f"counts as {now.name(item['into'])}" if item["into"] else "not counted"
+            print(f"[removed] {item['label']:<18}  {item['id']}  ({into})")
+        return 0
+    edit = {"op": args.labels_command}
+    try:
+        with config_lock():
+            cfg = ensure_config()
+            if edit["op"] == "add":
+                edit["item"] = {"label": args.name, "group": normalize_group(args.group)}
+            else:
+                edit["key"] = _find_label(args.name)
+            if edit["op"] == "rename":
+                edit["label"] = args.new
+            if edit["op"] == "remove":
+                group = labels().group[edit["key"]]
+                # Without --into its time goes where time without a label goes.
+                edit["into"] = _find_label(args.into) if args.into else labels().default(group)
+                if edit["into"] == edit["key"] and not args.into:
+                    edit["into"] = None
+            new = edit_labels(cfg, edit)
+            save_config(cfg)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    act, now = new or edit["key"], labels()
+    if edit["op"] == "remove":
+        into = now.resolve(act)
+        print(f"Removed {now.name(act)}. Its time now {'counts as ' + now.name(into) if into else 'has no label'}.")
+        print(f"To put it back: focusguard labels restore {act}")
+    else:
+        done = {"add": "Added", "rename": "Renamed to", "restore": "Put back"}[edit["op"]]
+        print(f"{done} {now.name(act)} [{_display_group(now.group[act])}] ({act})")
     return 0
 
 
@@ -183,8 +249,9 @@ def cmd_test_match(args: argparse.Namespace) -> int:
     print(f"title:    {args.title}")
     print(f"category: {cat}")
     print(f"group:    {_display_group(grp)}")
-    if d["activity"]:
-        print(f"activity: {ACTIVITY_LABELS[d['activity']]}{' (unsure)' if d['activityUnsure'] else ''}")
+    activity = shown_activity(d["activity"], grp)
+    if activity:
+        print(f"activity: {labels().name(activity)}{' (unsure)' if d['activityUnsure'] else ''}")
     print(f"decided:  {d['source']}{' (unsure)' if d['unsure'] else ''}")
     if d["mlGroup"]:
         words = f", from: {', '.join(d['because'])}" if d["because"] else ""
@@ -249,10 +316,7 @@ def cmd_ml_stats(args: argparse.Namespace) -> int:
 
 
 def cmd_ml_teach(args: argparse.Namespace) -> int:
-    norm_group = normalize_activity(args.group) or normalize_group(args.group)
-    if norm_group is None:
-        print(f"Invalid group: {args.group}", file=sys.stderr)
-        return 1
+    norm_group = args.group
     if args.title.strip() == PRIVATE_WINDOW_TITLE:
         print("Private windows are never learned from.", file=sys.stderr)
         return 1
@@ -340,12 +404,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_rules_list = rules_sub.add_parser("list", help="List configured limit rules")
     p_rules_list.set_defaults(func=cmd_rules_list)
 
+    p_labels = sub.add_parser("labels", help="List, add, rename, remove, or restore activity labels")
+    p_labels.add_argument("--json", action="store_true", help="Output JSON")
+    p_labels.set_defaults(func=cmd_labels)
+    labels_sub = p_labels.add_subparsers(dest="labels_command")
+    p_add = labels_sub.add_parser("add", help="Add your own label")
+    p_add.add_argument("name", help="Its name, up to 18 characters")
+    p_add.add_argument("--group", choices=["focus", "chill", "neutral"], required=True, help="What its time counts toward")
+    p_rename = labels_sub.add_parser("rename", help="Give a label another name")
+    p_rename.add_argument("name", metavar="label", help="Its id or name")
+    p_rename.add_argument("new", help='The new name; "" gives a built-in label its own name back')
+    p_remove = labels_sub.add_parser("remove", help="Take a label off the list; its past time is kept")
+    p_remove.add_argument("name", metavar="label", help="Its id or name")
+    p_remove.add_argument("--into", metavar="LABEL", help="The label in the same group that its time counts as meanwhile")
+    p_restore = labels_sub.add_parser("restore", help="Put a removed label back, with its past time")
+    p_restore.add_argument("name", metavar="label", help="Its id or name")
+
     p_match = sub.add_parser("test-match", help="Test window classification")
     p_match.add_argument("app", help="Window class / app name")
     p_match.add_argument("title", help="Window title")
     p_match.add_argument(
         "--override",
-        choices=LABELS,
+        type=_label,
         default=None,
         help="Optional group override (an activity, focus, chill or neutral)",
     )
@@ -374,8 +454,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ml_teach.add_argument("title", help="Window title")
     p_ml_teach.add_argument(
         "group",
-        choices=LABELS,
-        help="Target group",
+        type=_label,
+        help="Target group or activity",
     )
     p_ml_teach.set_defaults(func=cmd_ml_teach)
 

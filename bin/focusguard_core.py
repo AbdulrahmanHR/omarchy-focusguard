@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -26,6 +27,7 @@ import stat
 import tempfile
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple, Union
 
@@ -40,17 +42,11 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "default-config.j
 VALID_GROUPS = ("work", "play", "neutral")
 from focusguard_coach import KINDS as COACH_KINDS, SCHEMA as COACH_SCHEMA  # noqa: E402
 
-# What the user can say they are doing, and the group each one counts toward.
-# Neutral ones are tracked but never earn, spend, or interrupt anything.
-ACTIVITIES = {
-    "coding": "work", "writing": "work", "studying": "work", "working": "work",
-    "playing": "play", "watching": "play", "browsing": "play",
-    "messaging": "neutral", "worship": "neutral", "errands": "neutral",
-}
-ACTIVITY_LABELS = {name: "Gaming" if name == "playing" else name.capitalize() for name in ACTIVITIES}
-# What time counts as when only its group is known: the group's "anything else".
-DEFAULT_ACTIVITY = {"work": "working", "play": "browsing"}
-ACTIVITY_ALIASES = {"gaming": "playing"}
+from focusguard_labels import (  # noqa: E402
+    ACTIVITIES, ACTIVITY_ALIASES, ACTIVITY_LABELS, DEFAULT_ACTIVITY, MAX_PER_GROUP, RESERVED_NAMES, clean_name, labels, name_key,
+    use_labels,
+)
+
 # From 1.6.0 there were four activities. "chilling" was split up, and
 # "working" also covered what is now coding and writing.
 LEGACY_ACTIVITIES = {"chilling": ("watching", "browsing")}
@@ -114,21 +110,38 @@ def normalize_group(group: Optional[str]) -> Optional[str]:
     if group is None:
         return None
     norm = str(group).strip().lower()
-    norm = GROUP_ALIASES.get(norm, norm)
+    norm = GROUP_ALIASES.get(norm) or labels().group.get(norm, norm)
     return norm if norm in VALID_GROUPS else None
 
 
 def normalize_activity(name: Any) -> Optional[str]:
-    """Return a known activity name, or None (also for plain groups and names no longer used)."""
+    """Return a known activity id, removed or not, or None (also for plain groups and names no longer used)."""
     norm = str(name or "").strip().lower()
     norm = ACTIVITY_ALIASES.get(norm, norm)
-    return norm if norm in ACTIVITIES else None
+    return norm if norm in labels().group else None
 
 
 def settled_activity(name: Any, group: str) -> Optional[str]:
-    """The activity stored time counts toward, for any name ever stored with that group."""
+    """The visible activity stored time counts toward, for any name ever stored with that group."""
+    now = labels()
     act = normalize_activity(name) or LEGACY_ACTIVITIES.get(str(name or ""), (None,))[0]
-    return act if act is not None and ACTIVITIES[act] == group else DEFAULT_ACTIVITY.get(group)
+    return now.resolve(act) if act is not None and now.group.get(act) == group else now.default(group)
+
+
+def shown_activity(name: Any, group: str) -> Optional[str]:
+    """The visible activity to show for a stored or guessed one; None stays None."""
+    return settled_activity(name, group) if name else None
+
+
+def read_label(text: Any) -> Optional[str]:
+    """What the user means by a word: a label by its id, alias, or name, or else a group.
+
+    A removed label means whatever its time counts as now.
+    """
+    now, act = labels(), normalize_activity(text)
+    if act not in now.visible:
+        act = now.named(text) or now.resolve(act)
+    return act or normalize_group(text)
 
 
 def local_day_bounds(now_ts: Optional[float] = None) -> Tuple[float, float]:
@@ -324,6 +337,7 @@ def ensure_config(
         merged["privacy"] = priv_cfg
     merged["presence"] = clean_presence(merged.get("presence"))
     merged["afkTimeoutSeconds"] = clean_afk_timeout(merged.get("afkTimeoutSeconds"))
+    use_labels(merged)
     return merged
 
 
@@ -480,6 +494,27 @@ def group_names(group: Optional[str]) -> Tuple[str, ...]:
     return (norm, *(a for a in ("focus", "productivity", "chill", "leisure") if GROUP_ALIASES[a] == norm))
 
 
+def _group_rule_matches(pattern: Any, group: Optional[str], activities: Iterable[str]) -> bool:
+    """Whether a "group" rule's pattern means this group, or any of these activity ids."""
+    plain = str(pattern).strip().removeprefix("^").removesuffix("$")
+    wanted = normalize_activity(plain)
+    if wanted is not None:
+        return wanted in activities
+    if plain.lower() in LEGACY_ACTIVITIES:
+        return any(a in LEGACY_ACTIVITIES[plain.lower()] for a in activities)
+    named = normalize_group(plain)
+    if named is not None:
+        return named == normalize_group(group)
+    regex = _compile_regex(pattern, re.IGNORECASE)
+    if regex is None:
+        return False
+    # The id of a user's label has parts of its name in it, so it only counts
+    # where it is written out: "work|play" must not catch my-homework-1a2b.
+    written = str(pattern).replace("\\", "").lower()
+    names = (*group_names(group), *(a for a in activities if a in ACTIVITIES or a in written))
+    return any(regex.search(name) for name in names)
+
+
 def rule_matches(
     rule: Dict[str, Any],
     app: str,
@@ -491,7 +526,8 @@ def rule_matches(
     """Return True if the given limit rule matches the window.
 
     A "group" rule takes a name (focus, chill, neutral, an activity such as
-    playing, or an older name) or a regex over those names.
+    playing, or an older name) or a regex over those names. A removed activity
+    also counts as the one that took its place.
     """
     pattern = rule.get("pattern") or ""
     if not pattern:
@@ -502,18 +538,7 @@ def rule_matches(
     if match_type == "group":
         if normalize_group(group) is None:
             return False
-        plain = str(pattern).strip().removeprefix("^").removesuffix("$")
-        if normalize_activity(plain) is not None:
-            return normalize_activity(plain) == activity
-        if plain.lower() in LEGACY_ACTIVITIES:
-            return activity in LEGACY_ACTIVITIES[plain.lower()]
-        named = normalize_group(plain)
-        if named is not None:
-            return named == normalize_group(group)
-        regex = _compile_regex(pattern, re.IGNORECASE)
-        return regex is not None and any(
-            regex.search(name) for name in (*group_names(group), *((activity,) if activity else ()))
-        )
+        return _group_rule_matches(pattern, group, [a for a in (activity, labels().resolve(activity)) if a])
     if match_type == "app":
         target = app or ""
     elif match_type == "title":
@@ -527,6 +552,105 @@ def rule_matches(
     if regex is None:
         return False
     return regex.search(target) is not None
+
+
+def label_users(config: Dict[str, Any], act: str) -> List[str]:
+    """The limits, category rules, and labelled apps that name this activity, as the user knows them."""
+    group, users = labels().group.get(act), []
+    for rule in config.get("limits") if isinstance(config.get("limits"), list) else []:
+        if isinstance(rule, dict) and rule.get("matchType") == "group" and isinstance(rule.get("pattern"), str) and rule["pattern"]:
+            if _group_rule_matches(rule["pattern"], group, (act,)) and not _group_rule_matches(rule["pattern"], group, ()):
+                users.append(f'the limit "{rule.get("name") or rule.get("id") or rule["pattern"]}"')
+    for category in config.get("categories") if isinstance(config.get("categories"), list) else []:
+        if isinstance(category, dict) and normalize_activity(category.get("activity")) == act:
+            app = str(category.get("id") or "").startswith(APP_LABEL_ID)
+            users.append(f'the label of the app "{category.get("app") or category.get("name")}"' if app
+                         else f'the matching rule "{category.get("name")}"')
+    return users
+
+
+def edit_labels(config: Dict[str, Any], edit: Dict[str, Any]) -> Optional[str]:
+    """Add, rename, remove, or restore one label in a freshly loaded config; return a new one's id.
+
+    edit is {"op", ...} with "item" (label, group) to add, or "key" (the id) and
+    "label" to rename or "into" to remove. ValueError says what stands in the way.
+    """
+    now = use_labels(config)
+    entries = list(config["activities"]) if isinstance(config.get("activities"), list) else []
+    op, act = edit.get("op"), edit.get("key")
+    group_words = {"work": "Focus", "play": "Chill", "neutral": "Not counted"}
+
+    def free_name(raw: Any, own: Optional[str] = None) -> str:
+        name = clean_name(raw)
+        if name_key(name) in RESERVED_NAMES:
+            raise ValueError(f'"{name}" already means something else in FocusGuard. Choose another name.')
+        if now.named(name) not in (None, own):
+            raise ValueError(f'There is already a label called "{name}". Choose another name.')
+        return name
+
+    def check_room(group: str) -> None:
+        if len(now.visible_in[group]) >= MAX_PER_GROUP:
+            raise ValueError(f"{group_words[group]} already has {MAX_PER_GROUP} labels. Remove one first.")
+
+    if op == "add":
+        item = edit.get("item")
+        group = item.get("group") if isinstance(item, dict) else None
+        if group not in VALID_GROUPS:
+            raise ValueError("Choose a group for the label: work, play, or neutral.")
+        name = free_name(item.get("label"))
+        check_room(group)
+        ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+        slug = re.sub(r"[^a-z0-9]+", "-", ascii_name).strip("-")
+        used = {str(entry.get("id")) for entry in entries if isinstance(entry, dict)}
+        act = next(new for new in iter(lambda: f"my-{slug}-{secrets.token_hex(2)}", "") if new not in used)
+        config["activities"] = [*entries, {"id": act, "label": name, "group": group}]
+        use_labels(config)
+        return act
+
+    if op not in ("rename", "remove", "restore"):
+        raise ValueError("A label can be added, renamed, removed, or restored.")
+    if not isinstance(act, str) or act not in now.group:
+        raise ValueError("This label is not there any more, so nothing was changed.")
+    group, name = now.group[act], now.name(act)
+    old = now.entries.get(act)
+    entry: Dict[str, Any] = dict(old or {"id": act})
+    if op == "rename":
+        wanted = edit.get("label")
+        if act in ACTIVITIES and str(wanted or "").strip() in ("", ACTIVITY_LABELS.get(act)):
+            if not now.is_removed(act):
+                free_name(ACTIVITY_LABELS.get(act), act)
+            entry.pop("label", None)
+        else:
+            entry["label"] = free_name(wanted, act)
+    elif op == "remove":
+        if now.is_removed(act):
+            raise ValueError(f'"{name}" is already removed.')
+        if group in DEFAULT_ACTIVITY and len(now.visible_in[group]) == 1:
+            raise ValueError(f'"{name}" is the last label in {group_words[group]}, and it needs at least one.')
+        users = label_users(config, act)
+        if users:
+            more = f" and {len(users) - 3} more" if len(users) > 3 else ""
+            raise ValueError(f'"{name}" is used by {", ".join(users[:3])}{more}. Change that first, then remove the label.')
+        into = edit.get("into")
+        if into is None and group in DEFAULT_ACTIVITY:
+            raise ValueError(f'Choose the {group_words[group]} label that the time of "{name}" counts as from now on.')
+        if into is not None and (into == act or into not in now.visible_in[group]):
+            raise ValueError(f'The time of "{name}" can only count as another label in {group_words[group]}.')
+        entry.update(removed=True, into=into)
+    else:
+        if not now.is_removed(act):
+            raise ValueError(f'"{name}" is not removed.')
+        if name_key(name) in RESERVED_NAMES or now.named(name) is not None:
+            raise ValueError(f'There is already a label called "{name}". Rename one of them first.')
+        check_room(group)
+        entry.pop("removed", None)
+        entry.pop("into", None)
+    at = next((i for i, e in enumerate(entries) if e is old), len(entries))
+    # Only what differs from the built-in labels is kept.
+    entries[at:at + 1] = [] if act in ACTIVITIES and set(entry) == {"id"} else [entry]
+    config["activities"] = entries
+    use_labels(config)
+    return None
 
 
 # How much a matching title rule adds to the model's own evidence. A firm rule
@@ -654,7 +778,7 @@ class Classifier:
             out["activity"] = "studying"
             return out
         hint, named = self._category_activity.get(out["category"], (None, False))
-        if hint is not None and ACTIVITIES[hint] != group:
+        if hint is not None and labels().group.get(hint) != group:
             hint = None
         if ml_model is None or (isinstance(ml_config, dict) and ml_config.get("enabled") is False):
             out["activity"] = hint or DEFAULT_ACTIVITY.get(group)
@@ -1164,7 +1288,7 @@ class ActivityStore:
         afk_int = 1 if is_afk else 0
         ovr = normalize_group(override_group)
         act = normalize_activity(activity)
-        if ACTIVITIES.get(act or "") != grp_s:
+        if labels().group.get(act or "") != grp_s:
             act = None
 
         last = self._conn.execute(
@@ -1221,7 +1345,7 @@ class ActivityStore:
         ).fetchall()
 
         totals = {"work": 0.0, "play": 0.0, "neutral": 0.0, "afk": 0.0}
-        activities = {name: 0.0 for name in ACTIVITIES}
+        activities = dict.fromkeys(labels().visible, 0.0)
         for row in rows:
             dur = float(row["dur"] or 0.0)
             if row["is_afk"]:
@@ -1231,7 +1355,7 @@ class ActivityStore:
                 totals[grp] += dur
                 # Neutral time without an activity is only in the group's total.
                 act = settled_activity(row["activity"], grp)
-                if act is not None:
+                if act in activities:
                     activities[act] += dur
 
         work_sec = int(round(totals["work"]))
@@ -1271,6 +1395,19 @@ class ActivityStore:
             if float(row["dur"] or 0.0) > 0
         ]
 
+    @staticmethod
+    def _by_shown_activity(rows: Iterable[sqlite3.Row]) -> List[Dict[str, Any]]:
+        """Rows of time with the activity to show, those that now show the same one added up, longest first."""
+        out: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        for row in rows:
+            item = {**dict(row), "activity": shown_activity(row["activity"], row["group_name"])}
+            key = tuple(value for name, value in item.items() if name != "dur")
+            if key in out:
+                out[key]["dur"] = (out[key]["dur"] or 0.0) + (item["dur"] or 0.0)
+            else:
+                out[key] = item
+        return sorted(out.values(), key=lambda item: -(item["dur"] or 0.0))
+
     def query_top_apps(self, start_ts: float, end_ts: float, limit: int = 12) -> List[Dict[str, Any]]:
         rows = self._conn.execute(
             """
@@ -1289,7 +1426,7 @@ class ActivityStore:
         ).fetchall()
 
         by_app: Dict[str, Dict[str, Any]] = {}
-        for row in rows:
+        for row in self._by_shown_activity(rows):
             dur = float(row["dur"] or 0.0)
             if dur <= 0:
                 continue
@@ -1337,9 +1474,8 @@ class ActivityStore:
             WHERE is_afk = 0 AND end_ts > ? AND start_ts < ?
             GROUP BY app, title, category, group_name, activity
             ORDER BY dur DESC
-            LIMIT ?
             """,
-            (float(end_ts), float(start_ts), float(start_ts), float(end_ts), int(limit)),
+            (float(end_ts), float(start_ts), float(start_ts), float(end_ts)),
         ).fetchall()
         return [
             {
@@ -1350,7 +1486,7 @@ class ActivityStore:
                 "activity": row["activity"],
                 "seconds": int(round(float(row["dur"] or 0.0))),
             }
-            for row in rows
+            for row in self._by_shown_activity(rows)[:int(limit)]
             if float(row["dur"] or 0.0) > 0
         ]
 
@@ -1426,7 +1562,7 @@ class ActivityStore:
                     "title": row["title"],
                     "category": row["category"],
                     "group": row["group_name"],
-                    "activity": row["activity"],
+                    "activity": shown_activity(row["activity"], row["group_name"]),
                     "isAfk": bool(row["is_afk"]),
                 }
             )
@@ -1669,9 +1805,9 @@ class ActivityStore:
                         "category": str(r["category"] or ""),
                         "group": r["group_name"],
                         "seconds": int(round(dur)),
-                        "activity": r["activity"],
+                        "activity": shown_activity(r["activity"], r["group_name"]),
                         "predictedGroup": pred_group,
-                        "predictedActivity": pred_activity,
+                        "predictedActivity": shown_activity(pred_activity, str(pred_group)),
                         "predictedActivityUnsure": pred_unsure,
                         "confidence": pred_conf,
                         "because": because,
@@ -1847,7 +1983,7 @@ class ActivityStore:
         if norm is None:
             raise ValueError(f"Invalid group for relabel_events: {new_group!r}")
         chosen = normalize_activity(new_group) or normalize_activity(activity)
-        if ACTIVITIES.get(chosen or "") != norm:
+        if labels().group.get(chosen or "") != norm:
             chosen = None
         cur = self._conn.execute(
             """
@@ -2006,7 +2142,7 @@ class ActivityStore:
                         row["title"],
                         row["category"],
                         row["group_name"],
-                        row["activity"] or "",
+                        labels().text(shown_activity(row["activity"], row["group_name"])),
                         bool(row["is_afk"]),
                         row["override_group"] or "",
                     ]

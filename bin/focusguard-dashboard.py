@@ -40,7 +40,6 @@ WEB_DIR = PLUGIN_DIR / "web"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-import focusguard_core  # noqa: E402
 import focusguard_sound  # noqa: E402
 from focusguard_apps import _desktop_dirs  # noqa: E402
 from focusguard_core import (  # noqa: E402
@@ -58,15 +57,21 @@ from focusguard_core import (  # noqa: E402
     VALID_RULE_MODES,
     activity_in_name,
     config_lock,
+    edit_labels,
     ensure_config,
+    labels,
     local_day_bounds,
     normalize_activity,
     normalize_group,
     range_bounds,
+    read_label,
     rule_matches,
     save_config,
     settled_activity,
+    shown_activity,
+    use_labels,
 )
+from focusguard_labels import ACTIVITY_ALIASES, MAX_NAME, MAX_PER_GROUP  # noqa: E402
 
 try:
     from focusguard_ml import PersonalClassifier, shows_pages  # noqa: E402
@@ -338,30 +343,42 @@ GROUPS: Dict[str, Tuple[str, str]] = {
 }
 
 
-def activity_list(theme: Dict[str, str]) -> Dict[str, List[Dict[str, Any]]]:
-    """The groups and every activity in them, each with its label and its own color."""
-    labels = getattr(focusguard_core, "ACTIVITY_LABELS", None) or {}
-    aliases = getattr(focusguard_core, "ACTIVITY_ALIASES", None) or {}
+def activity_list(theme: Dict[str, str]) -> Dict[str, Any]:
+    """The groups and every label in them, each with its name and its own color, and the ones that can be put back."""
+    now = labels()
     activities: List[Dict[str, Any]] = []
     for group, (_, color) in GROUPS.items():
-        names = [name for name, parent in ACTIVITIES.items() if parent == group]
+        names = now.visible_in[group]
+        # A built-in label keeps its color whatever else comes and goes.
+        slots: List[Optional[str]] = [a for a, parent in ACTIVITIES.items() if parent == group]
+        slots = [a if a in names else None for a in slots]
+        for own in (a for a in names if a not in ACTIVITIES):
+            if None in slots:
+                slots[slots.index(None)] = own
+            else:
+                slots.append(own)
         others = [theme[c] for _, c in GROUPS.values() if c != color]
         if group == "neutral":
-            shades = _quiet_shades(theme[color], theme["surface"], len(names), others)
+            shades = _quiet_shades(theme[color], theme["surface"], len(slots), others)
         else:
-            shades = _shades(theme[color], theme["surface"], len(names), others)
+            shades = _shades(theme[color], theme["surface"], len(slots), others)
         activities += [
             {
                 "id": name,
-                "label": str(labels.get(name) or name.replace("_", " ").capitalize()),
+                "label": now.name(name),
                 "group": group,
-                "color": shade,
-                "aliases": [alias for alias, meant in aliases.items() if meant == name],  # Also valid in a limit's pattern.
+                "color": shades[slots.index(name)],
+                "aliases": [alias for alias, meant in ACTIVITY_ALIASES.items() if meant == name],  # Also valid in a limit's pattern.
+                "builtin": name in ACTIVITIES,
+                "renamed": name in ACTIVITIES and name in now.custom,
             }
-            for name, shade in zip(names, shades)
+            for name in names
         ]
     groups = [{"id": group, "label": label, "color": theme[color]} for group, (label, color) in GROUPS.items()]
-    return {"groups": groups, "activities": activities}
+    return {
+        "groups": groups, "activities": activities, "removed": now.removed(),
+        "labelRules": {"maxPerGroup": MAX_PER_GROUP, "maxName": MAX_NAME},
+    }
 
 
 _WEB_APP_RE = re.compile(r"^(?:brave|chrome|chromium|msedge|vivaldi|opera)-([^_/]+\.[^_/]+)(__?.*)$", re.IGNORECASE)
@@ -475,7 +492,10 @@ def _app_rule(cfg: Dict[str, Any], app: str) -> Optional[Dict[str, Any]]:
 def app_label(cfg: Dict[str, Any], app: str) -> Optional[str]:
     """What the user said a whole app is: an activity, or a group."""
     rule = _app_rule(cfg, app)
-    return None if rule is None else normalize_activity(rule.get("activity")) or normalize_group(rule.get("group"))
+    if rule is None:
+        return None
+    group = normalize_group(rule.get("group"))
+    return shown_activity(normalize_activity(rule.get("activity")), str(group)) or group
 
 
 def _app_label_category(cfg: Dict[str, Any], app: str, group: str, activity: Optional[str], is_game: bool) -> str:
@@ -639,13 +659,13 @@ def _query_apps(store: ActivityStore, ml: Optional[Any], cfg: Dict[str, Any], st
             return None
         known = ml.app_activity(app)
         if known is not None:
-            return known
+            return shown_activity(known, ACTIVITIES[known]) or ACTIVITIES[known]
         group = clf.decide(app, page["title"], ml_model=ml, ml_config=cfg.get("ml"))["mlGroup"]
         if group is None:
             return None
         activity, sure = ml.activity(app, page["title"], group)
         # Only the group, when naming one of its activities would be a coin toss.
-        return activity if activity is not None and sure >= ACTIVITY_SURE else group
+        return shown_activity(activity, group) or group if sure >= ACTIVITY_SURE else group
 
     result = []
     for app, item in sorted(apps.items(), key=lambda kv: -kv[1]["seconds"])[:80]:
@@ -951,7 +971,7 @@ def _validate_config_payload(data: Any) -> Optional[str]:
 
 
 # Lists in the config that are edited one item at a time, and what one is called.
-CONFIG_LISTS = {"limits": "rule", "categories": "category", "studyKeywords": "keyword"}
+CONFIG_LISTS = {"limits": "rule", "categories": "category", "studyKeywords": "keyword", "activities": "label"}
 
 
 def _item_key(item: Any) -> str:
@@ -966,12 +986,12 @@ def _check_category_activity(category: Dict[str, Any]) -> None:
     activity = category.get("activity")
     if activity in (None, ""):
         return
-    name = normalize_activity(activity)
-    if name is None:
-        raise ValueError(f"A category's activity must be one of: {', '.join(ACTIVITIES)}.")
+    name, now = normalize_activity(activity), labels()
+    if name not in now.visible:
+        raise ValueError(f"A category's activity must be one of: {', '.join(now.visible)}.")
     group = normalize_group(category.get("group"))
-    if ACTIVITIES[name] != group:
-        fitting = " or ".join(a for a, parent in ACTIVITIES.items() if parent == group)
+    if now.group[name] != group:
+        fitting = " or ".join(now.visible_in.get(str(group), ()))
         raise ValueError(
             f"The activity '{name}' does not fit this category's group. "
             + (f"Use {fitting}." if fitting else "This group has no activities.")
@@ -1012,10 +1032,10 @@ def _check_list_item(list_name: str, item: Any) -> None:
     _check_patterns(item, ("pattern",))
     if item.get("matchType") == "group" and not any(
         rule_matches(item, "", "", "", group, activity)
-        for activity, group in (*ACTIVITIES.items(), (None, "neutral"))
+        for activity, group in (*((a, labels().group[a]) for a in labels().visible), (None, "neutral"))
     ):
         raise ValueError(
-            f"A group rule needs focus, chill, neutral, or an activity ({', '.join(ACTIVITIES)}) as its pattern."
+            f"A group rule needs focus, chill, neutral, or an activity ({', '.join(labels().visible)}) as its pattern."
         )
 
 
@@ -1026,16 +1046,19 @@ def _store_category_activity(category: Dict[str, Any]) -> None:
         category["activity"] = name
 
 
-def _apply_config_edit(config: Dict[str, Any], edit: Any) -> None:
-    """Add, update, or delete one list item in a freshly loaded config.
+def _apply_config_edit(config: Dict[str, Any], edit: Any) -> Optional[str]:
+    """Add, update, or delete one list item in a freshly loaded config; return the id of a new label.
 
     edit is {"list", "op", ...} with "item" to add, or "key" (see _item_key) to
     update (with "set", the changed fields) or delete. "was" is the item as the
     page showed it; it only settles which one is meant when several share a key.
+    Labels have their own operations: see edit_labels().
     """
     if not isinstance(edit, dict) or edit.get("list") not in CONFIG_LISTS:
         raise ValueError(f"An edit needs a 'list': {', '.join(CONFIG_LISTS)}.")
     list_name, op = edit["list"], edit.get("op")
+    if list_name == "activities":
+        return edit_labels(config, edit)
     noun = CONFIG_LISTS[list_name]
     items = config.get(list_name)
     if not isinstance(items, list):
@@ -1051,7 +1074,7 @@ def _apply_config_edit(config: Dict[str, Any], edit: Any) -> None:
         if list_name == "categories":
             _store_category_activity(item)
         items.append(item)
-        return
+        return None
 
     if op not in ("update", "delete"):
         raise ValueError("An edit's 'op' must be add, update, or delete.")
@@ -1067,7 +1090,7 @@ def _apply_config_edit(config: Dict[str, Any], edit: Any) -> None:
         )
     if op == "delete":
         del items[found[0]]
-        return
+        return None
     changed = edit.get("set")
     if not isinstance(changed, dict) or not isinstance(items[found[0]], dict):
         raise ValueError("An update needs 'set' with the changed fields.")
@@ -1075,7 +1098,7 @@ def _apply_config_edit(config: Dict[str, Any], edit: Any) -> None:
         raise ValueError("An item's 'id' cannot be changed.")
     updated = {**items[found[0]], **changed}
     if list_name == "categories" and "group" in changed and "activity" not in changed:
-        if ACTIVITIES.get(normalize_activity(updated.get("activity")) or "") != normalize_group(updated["group"]):
+        if labels().group.get(normalize_activity(updated.get("activity")) or "") != normalize_group(updated["group"]):
             updated.pop("activity", None)  # It belonged to the old group.
     # Only what changed is checked, so an odd hand-written rule can still be switched off.
     if list_name == "limits":
@@ -1087,6 +1110,7 @@ def _apply_config_edit(config: Dict[str, Any], edit: Any) -> None:
     if list_name == "categories":
         _store_category_activity(updated)
     items[found[0]] = updated
+    return None
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -1230,6 +1254,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(load_omarchy_theme())
                 return
             if path == "/api/activities":
+                ensure_config()  # Reads the labels in use, as they may have changed since.
                 self._send_json(activity_list(load_omarchy_theme()))
                 return
             if path == "/api/apps":
@@ -1311,6 +1336,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("'profile' must be the name of a sound profile.")
                 self._send_json({"ok": focusguard_sound.play(name, volume, profile)})
                 return
+            ensure_config()  # Reads the labels in use, as they may have changed since.
             if path == "/api/ml/teach":
                 self._handle_ml_teach(body)
                 return
@@ -1469,9 +1495,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("Invalid 'scope'; expected title or app.")
         # "auto" takes the user's label back. An activity says more than its group, so it is kept as it is.
         forget = body.get("label") == "auto"
-        label = None if forget else normalize_activity(body.get("label")) or normalize_group(body.get("label"))
+        label = None if forget else read_label(body.get("label"))
         if label is None and not forget:
-            raise ValueError(f"Invalid 'label'; expected {', '.join(ACTIVITIES)}, neutral, focus, chill, or auto.")
+            raise ValueError(f"Invalid 'label'; expected {', '.join(labels().visible)}, neutral, focus, chill, or auto.")
         relabel_history = body.get("relabelHistory", True) is not False
         if "undo" in body:
             changes = self.server.take_undo(body["undo"])
@@ -1500,7 +1526,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             previous = None
             for row in store.conn.execute("SELECT app, title, label, activity FROM ml_examples ORDER BY id DESC"):
                 if ml.window_key(row["app"], row["title"]) == key:
-                    previous = normalize_activity(row["activity"]) or normalize_group(row["label"])
+                    group = normalize_group(row["label"])
+                    previous = shown_activity(normalize_activity(row["activity"]), str(group)) or group
                     break
             if forget:
                 ml.forget(app, title)
@@ -1600,7 +1627,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             ml = _make_ml(store)
             clf = _make_classifier(cfg, ml)
 
-            self._send_json(clf.decide(app, title, ml_model=ml, ml_config=cfg.get("ml")))
+            decision = clf.decide(app, title, ml_model=ml, ml_config=cfg.get("ml"))
+        self._send_json({**decision, "activity": shown_activity(decision["activity"], decision["group"])})
 
     def _handle_ml_settings(self, body: Any) -> None:
         if not isinstance(body, dict):
@@ -1672,6 +1700,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         # {"changes": {...}} holds only the settings that were edited, and
         # {"edit": {...}} one list item, so whatever changed elsewhere since the
         # page opened (the popup, another window) survives.
+        new_label = None
         with config_lock():
             if isinstance(body, dict) and ("changes" in body or "edit" in body):
                 changes = body.get("changes", {})
@@ -1698,12 +1727,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     else:
                         config[key] = value
                 if "edit" in body:
-                    _apply_config_edit(config, body["edit"])
+                    new_label = _apply_config_edit(config, body["edit"])
                 body = config
             elif isinstance(body, dict):
                 err_msg = _validate_new_values(body)
                 if err_msg is not None:
                     raise ValueError(err_msg)
+                use_labels(body)
                 for category in body["categories"] if isinstance(body.get("categories"), list) else []:
                     if isinstance(category, dict):
                         _check_category_activity(category)
@@ -1711,7 +1741,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             if err_msg is not None:
                 raise ValueError(err_msg)
             save_config(body)
-        self._send_json({"ok": True, "config": body})
+        self._send_json({"ok": True, "config": body, **({"activity": {"id": new_label}} if new_label else {})})
 
     def _handle_export(self, qs: Dict[str, List[str]]) -> None:
         fmt = (qs.get("format", ["aw-json"])[0] or "aw-json").strip().lower()
@@ -1721,6 +1751,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if range_name not in ("today", "week", "month", "all"):
             raise ValueError("Invalid 'range'; expected today, week, month, or all.")
 
+        ensure_config()  # Reads the names of the user's labels.
         start_ts, end_ts = _bounds_for_export(range_name)
         stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
         ext = "json" if fmt == "aw-json" else "csv"

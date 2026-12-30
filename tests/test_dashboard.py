@@ -24,6 +24,7 @@ BIN_DIR = PLUGIN_DIR / "bin"
 sys.path.insert(0, str(BIN_DIR))
 
 import focusguard_core as core  # noqa: E402
+import focusguard_labels  # noqa: E402
 from focusguard_core import (  # noqa: E402
     ActivityStore,
     LimitEvaluator,
@@ -52,12 +53,13 @@ OTHERS = {
 
 
 @contextlib.contextmanager
-def fake_activities(activities):
-    """Swap what the core knows, in place: every module holds the same two dicts."""
+def fake_activities(activities, names=None):
+    """Swap the built-in labels, in place: every module holds the same dicts."""
     aliases = {k: v for k, v in core.GROUP_ALIASES.items() if k not in core.ACTIVITIES}
-    with mock.patch.dict(core.ACTIVITIES, dict(activities), clear=True), mock.patch.dict(
-        core.GROUP_ALIASES, {**aliases, **activities}, clear=True
-    ):
+    with mock.patch.object(focusguard_labels, "_current", core.labels()), mock.patch.dict(
+        core.ACTIVITIES, dict(activities), clear=True
+    ), mock.patch.dict(core.GROUP_ALIASES, {**aliases, **activities}, clear=True), mock.patch.dict(core.ACTIVITY_LABELS, names or {}):
+        core.use_labels(None)
         yield
 
 
@@ -232,11 +234,19 @@ class TestTheme(TempDirCase):
                                 # Every color sits beside its name; this only keeps neighbours from looking alike.
                                 self.assertGreaterEqual(dash._color_distance(color, seen), 6, colors)
 
+        entries = [{"id": f"my-x{g}-000{n}", "label": f"{g} {n}", "group": g} for g, n in
+                   [("work", 1), ("work", 2), ("play", 1), ("play", 2), ("play", 3), ("neutral", 1), ("neutral", 2), ("neutral", 3)]]
+        self.addCleanup(core.use_labels, None)
+        core.use_labels({"activities": entries})
+        for name, theme in parsed.items():
+            for group in ("work", "play", "neutral"):
+                colors = [a["color"] for a in dash.activity_list(theme)["activities"] if a["group"] == group]
+                near = min(dash._color_distance(x, y) for i, x in enumerate(colors) for y in colors[:i])
+                self.assertEqual((len(colors), near >= 6), (6, True), (name, group, near, colors))
+
     def test_labels_come_from_the_core_when_it_has_them(self) -> None:
         dash = _load_dashboard()
-        with fake_activities({"deep_work": "work", "resting": "neutral"}), mock.patch.object(
-            core, "ACTIVITY_LABELS", {"resting": "Having a rest"}, create=True
-        ):
+        with fake_activities({"deep_work": "work", "resting": "neutral"}, {"resting": "Having a rest"}):
             out = dash.activity_list(dash.load_omarchy_theme(self.dir / "missing.toml"))
         self.assertEqual([(a["label"], a["group"]) for a in out["activities"]], [("Deep work", "work"), ("Having a rest", "neutral")])
 
@@ -700,6 +710,100 @@ class TestServer(TempDirCase):
         status, out = self.edit(list="categories", op="add", item={"name": "C", "group": "play", "activity": "coding"})
         self.assertEqual(status, 400)
         self.assertIn("playing or watching or browsing", out["error"])
+
+    def activities(self):
+        return self.request("GET", "/api/activities")[1]
+
+    def label_edit(self, op, **edit):
+        return self.edit(list="activities", op=op, **edit)
+
+    def test_labels_are_added_renamed_removed_and_restored(self) -> None:
+        self.addCleanup(core.use_labels, None)
+        before = self.activities()
+        self.assertEqual((before["removed"], before["labelRules"]), ([], {"maxPerGroup": 6, "maxName": 18}))
+        self.assertEqual({(a["builtin"], a["renamed"]) for a in before["activities"]}, {(True, False)})
+
+        status, out = self.label_edit("add", item={"label": "أطروحة 🧪", "group": "work"})
+        mine = out["activity"]["id"]
+        self.assertEqual((status, out["ok"]), (200, True))
+        self.assertEqual(out["config"]["activities"], [{"id": mine, "label": "أطروحة 🧪", "group": "work"}])
+        status, out = self.label_edit("rename", key="coding", label="Programming")
+        self.assertEqual((status, "activity" in out), (200, False))
+        self.assertEqual(self.label_edit("remove", key="errands", into=None)[0], 200)
+        now = self.activities()
+        work = [a for a in now["activities"] if a["group"] == "work"]
+        self.assertEqual([a["id"] for a in work], ["coding", "writing", "studying", "working", mine])
+        self.assertEqual((work[0]["label"], work[0]["builtin"], work[0]["renamed"]), ("Programming", True, True))
+        self.assertEqual((work[4]["label"], work[4]["builtin"], work[4]["renamed"], work[4]["aliases"]), ("أطروحة 🧪", False, False, []))
+        self.assertEqual(now["removed"], [{"id": "errands", "label": "Errands", "group": "neutral", "into": None, "builtin": True}])
+        old = {a["id"]: a["color"] for a in before["activities"]}
+        self.assertEqual({a["color"] for a in now["activities"] if a["id"] in old and a["color"] != old[a["id"]]}, set())
+        self.assertEqual(len({a["color"] for a in work}), 5)
+
+        self.assertEqual(self.label_edit("restore", key="errands")[0], 200)
+        self.assertEqual(self.label_edit("rename", key="coding", label="")[0], 200)
+        self.assertEqual([a["label"] for a in self.activities()["activities"] if a["builtin"]], [a["label"] for a in before["activities"]])
+
+    def test_label_edits_that_make_no_sense_are_refused(self) -> None:
+        ensure_config(self.cfg_path, DEFAULTS)
+        before = self.cfg_path.read_bytes()
+        for edit in (
+            {"op": "add"}, {"op": "add", "item": {"label": "Focus", "group": "work"}}, {"op": "add", "item": {"label": "x", "group": "gaming"}},
+            {"op": "add", "item": {"label": "a\ud800", "group": "work"}}, {"op": "rename", "key": "coding", "label": "Writing"},
+            {"op": "remove", "key": "coding"}, {"op": "remove", "key": "coding", "into": "playing"}, {"op": "remove", "key": ["x"]},
+            {"op": "restore", "key": "coding"}, {"op": "delete", "key": "coding"}, {"op": "update", "key": "coding", "set": {}},
+        ):
+            status, out = self.label_edit(edit.pop("op"), **edit)
+            self.assertEqual((status, out["ok"]), (400, False), edit)
+            self.assertRegex(out["error"], r"^\S.*\.$")
+        self.assertEqual(self.request("POST", "/api/config", {"changes": {"activities": []}})[0], 400)
+        self.assertEqual(self.cfg_path.read_bytes(), before)
+
+    def test_a_label_of_your_own_can_be_taught_and_limited(self) -> None:
+        self.addCleanup(core.use_labels, None)
+        mine = self.label_edit("add", item={"label": "Chess", "group": "play"})[1]["activity"]["id"]
+        self.record(("brave-browser", "Zzyzx page", 90), ("editor", "Zzyzx", 80))
+        self.assertEqual(self.teach(app="brave-browser", title="Zzyzx page", label=mine)[0], 200)
+        self.assertEqual(self.teach(app="editor", label=mine, scope="app")[0], 200)
+        self.assertEqual(set(self.labels().values()), {("play", mine)})
+        _, seen = self.request("GET", "/api/overview?range=today")
+        self.assertEqual(seen["summary"]["activities"][mine], 170)
+        self.assertIn("app \"editor\"", self.label_edit("remove", key=mine, into="browsing")[1]["error"])
+        self.teach(app="editor", label="auto", scope="app")
+
+        rule = {"id": "c", "name": "Chess limit", "matchType": "group", "pattern": mine, "mode": "remind"}
+        self.assertEqual(self.edit(list="limits", op="add", item=rule)[0], 200)
+        self.assertEqual(self.edit(list="categories", op="add", item={"name": "Boards", "group": "play", "activity": mine})[0], 200)
+        self.assertEqual(self.edit(list="categories", op="add", item={"name": "B", "group": "work", "activity": mine})[0], 400)
+        error = self.label_edit("remove", key=mine, into="browsing")[1]["error"]
+        self.assertIn('the limit "Chess limit", the matching rule "Boards"', error)
+        self.edit(list="limits", op="delete", key="c")
+        self.edit(list="categories", op="delete", key="Boards")
+
+        self.assertEqual(self.label_edit("remove", key=mine, into="browsing")[0], 200)
+        _, out = self.teach(app="brave-browser", title="Zzyzx page", label="playing")
+        self.assertEqual(out["previous"], "browsing", "a removed label is never shown")
+        self.assertEqual(self.teach(app="brave-browser", title="Zzyzx page", undo=out["undo"], label="browsing")[0], 200)
+        _, seen = self.request("GET", "/api/overview?range=today")
+        self.assertNotIn(mine, json.dumps(seen))
+        self.assertEqual(self.request("POST", "/api/ml/test", {"app": "brave-browser", "title": "Zzyzx page"})[1]["activity"], "browsing")
+        self.assertEqual(self.edit(list="limits", op="add", item=rule)[0], 400, "a limit needs a label that is there")
+        self.label_edit("restore", key=mine)
+        self.assertEqual(self.request("POST", "/api/ml/test", {"app": "brave-browser", "title": "Zzyzx page"})[1]["activity"], mine)
+
+    def test_a_damaged_label_list_is_no_trouble(self) -> None:
+        self.addCleanup(core.use_labels, None)
+        ids = [a["id"] for a in self.activities()["activities"]]
+        for junk in ("x", [None, {"id": 3}, {"id": "coding", "removed": True, "into": "coding"}]):
+            cfg = {**ensure_config(self.cfg_path, DEFAULTS), "activities": junk}
+            save_config(cfg, self.cfg_path)
+            text = self.cfg_path.read_bytes()
+            self.assertIn(len(self.activities()["activities"]), (len(ids), len(ids) - 1))
+            for path in ("/api/overview", "/api/insights", "/api/apps", "/api/config"):
+                self.assertEqual(self.request("GET", path)[0], 200)
+            self.assertEqual(self.cfg_path.read_bytes(), text)
+            self.assertEqual(self.request("POST", "/api/config", {"changes": {"minDwellSeconds": 2}})[0], 200)
+            self.assertEqual(self.config()["activities"], junk)
 
     def test_away_settings(self) -> None:
         def save(**changes):

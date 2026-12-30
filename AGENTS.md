@@ -11,6 +11,7 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
 - `Shared.js` — `.pragma library` singleton holding the active `Service.qml` instance and pure formatting/markup-neutralization helpers.
 - `i18n/en.json` — Translation catalog consumed by `Commons.Translations` in `Panel.qml`.
 - `bin/focusguard_core.py` — Pure stdlib core: config loading/saving, private-window ingress redaction (`redact_title_if_private`), priority regex `Classifier`, `PlayBank`, `LimitEvaluator`, and SQLite WAL `ActivityStore` (`~/.local/share/focusguard/activity.db`) with AW JSON/CSV export.
+- `bin/focusguard_labels.py` — The built-in activities (`ACTIVITIES`, `ACTIVITY_LABELS`, `DEFAULT_ACTIVITY`) and `Labels`, the list one config gives. `labels()` is the list in use; `ensure_config()` renews it, so read the config before using labels. Changes go through `edit_labels()` in the core, for the Dashboard and the CLI alike.
 - `bin/focusguard_ml.py` — `PersonalClassifier`: every title word votes with the log of how lopsided its history is; `judge()` returns group, confidence, and the words behind it; `activity()` then picks one of the activities in that group. Labels live in the `ml_examples` table. A browser class is never evidence.
 - `bin/focusguard_apps.py` — What the system says an app is for, from `.desktop` categories and launcher marks on game processes. Results are kept in the `app_hints` table.
 - `bin/focusguard_presence.py` — `watching()` and `Presence` decide active, watching, or away from plain data; `gather()` and `Gamepads` read the desktop, only while idle.
@@ -19,8 +20,8 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
 - `bin/focusguard_seed.py` — built-in starter words. Only general vocabulary that fits one group; measure changes on titles you did not write the words for.
 - `bin/focusguard-daemon.py` — Long-lived headless tracker listening on Hyprland `socket2.sock` + `stdin` via `selectors.DefaultSelector()`, enforcing `minDwellSeconds` pass-over debounce, limits, notifications, and `hyprctl dispatch closewindow`.
 - `bin/focusguard-dashboard.py` — On-demand local HTTP server (`127.0.0.1:47621`) and `omarchy-launch-webapp` launcher with 45s idle auto-shutdown and Omarchy `colors.toml` theme parsing.
-- `bin/focusguard` — User CLI (`stats`, `export`, `rules list`, `test-match`, `config-path`, `dashboard`, `ml stats|teach`, `clear`).
-- Activities: `ACTIVITIES` and `ACTIVITY_LABELS` in `focusguard_core.py` are the only list; the Dashboard gets it from the server. A whole-app label is a category whose id starts with `app-label:`.
+- `bin/focusguard` — User CLI (`stats`, `export`, `labels`, `rules list`, `test-match`, `config-path`, `dashboard`, `ml stats|teach`, `clear`).
+- Activities: users rename, remove, and add their own (`"activities"` in the config, only what differs from the built-in ten). Decide and store windows under the raw id, removed or not (a removed `playing` still means a game), and pass it through `shown_activity()` or `Labels.resolve()` where it is shown, counted, or matched by a limit. Never index `ACTIVITIES` with an id that may be a user's. A whole-app label is a category whose id starts with `app-label:`.
 - `web/` (`index.html`, `styles.css`, `app.js`) — Zero-dependency offline Dashboard UI using DOM/SVG builders.
 - `tests/` — Unit and integration tests (`unittest`).
 
@@ -30,21 +31,21 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
 - **Commands (`Service.qml` → daemon `stdin`):**
   - `ping`, `input` (`idle: bool`, `lastInput`: epoch seconds), `afk` (`afk: bool`, for older callers), `snapshot` (`range: "today"|"week"`)
   - `set_enforcement` (`mode: "enforce"|"remind"`)
-  - `override` / `set_override` (`group: "work"|"play"|"neutral"|"auto"` — `"focus"` / `"productivity"` mean `"work"`, `"chill"` / `"leisure"` mean `"play"`, and an activity (a name in `ACTIVITIES`, or an alias such as `gaming`) means its group and is stored in `activity`; the UI says Focus and Chill, the code keeps `work` / `play`)
+  - `override` / `set_override` (`group: "work"|"play"|"neutral"|"auto"` — `"focus"` / `"productivity"` mean `"work"`, `"chill"` / `"leisure"` mean `"play"`, and an activity (its id, its name, or an alias such as `gaming`) means its group and is stored in `activity`; the UI says Focus and Chill, the code keeps `work` / `play`. Anything else is an `error` and changes nothing)
   - `app_override` (`app`, `group`, `minutes`)
   - `power` (`on: bool`, saved as `enabled`; off stops tracking, limits, reminders, and the Hyprland connection)
   - `session` (`action: "start"|"stop"|"skip"|"extend"|"dismiss"|"seen"`, with `:<session id>` to act only on that session, optional `focus` / `break` minutes, which are saved)
   - `snooze` (`ruleId`, `minutes`), `toggle_rule` (`ruleId`, optional `enabled`), `set_rule_mode` (`ruleId`, `mode`), `add_rule` (`rule` or `app`/`mode`/`dailyMinutes`), `delete_rule` (`ruleId`)
   - `export` (`format: "aw-json"|"csv"`, `range`, optional `out`), `reload`
 - **Events (daemon `stdout` → `Service.qml`):**
-  - `status` (`active`, `today`, `enforcementMode`, `afk`, `presence` (`active`, `watching`, `away`), `presenceReason`, `alert`, `afkTimeoutSeconds`, `configPath`)
+  - `status` (`active`, `today`, `activities` (the visible labels in order: `id`, `group`, `label`, which is null for a built-in one under its own name), `enforcementMode`, `afk`, `presence` (`active`, `watching`, `away`), `presenceReason`, `alert`, `afkTimeoutSeconds`, `configPath`)
   - `snapshot` (`range`, `summary`, `categories`, `topApps`, `topTitles`, `hourly`, `limits`, `configPath`)
   - `exported` (`format`, `path`)
   - `error` (`message`)
 
 ### Dashboard REST API (`bin/focusguard-dashboard.py`, `127.0.0.1` only)
 - **GET:** `/api/health`, `/api/theme`, `/api/activities`, `/api/apps`, `/api/overview`, `/api/insights`, `/api/coach`, `/api/sounds`, `/api/config`, `/api/export` (plus strict static allowlist `/`, `/styles.css`, `/app.js`).
-- **POST** (Host-validated, 1 MiB body cap): `/api/heartbeat`, `/api/ml/teach`, `/api/ml/test`, `/api/ml/settings`, `/api/ml/reset`, `/api/data/clear`, `/api/sound`, `/api/config`. Requests with a foreign `Origin` are refused. `/api/config` takes `{"changes": {...}}` for settings and `{"edit": {...}}` for one rule, keyword, or category; anything that saves the config does so from a fresh copy inside `config_lock()`. `/api/ml/teach` also takes `scope: "app"` and `label: "auto"`; it returns an `undo` token, and sending that back restores exactly what the label changed.
+- **POST** (Host-validated, 1 MiB body cap): `/api/heartbeat`, `/api/ml/teach`, `/api/ml/test`, `/api/ml/settings`, `/api/ml/reset`, `/api/data/clear`, `/api/sound`, `/api/config`. Requests with a foreign `Origin` are refused. `/api/config` takes `{"changes": {...}}` for settings and `{"edit": {...}}` for one rule, keyword, category, or label (`list: "activities"` with `op` `add`, `rename`, `remove`, or `restore`; see `edit_labels()`); anything that saves the config does so from a fresh copy inside `config_lock()`. `/api/ml/teach` also takes `scope: "app"` and `label: "auto"`; it returns an `undo` token, and sending that back restores exactly what the label changed.
 
 ## Hard Invariants
 
@@ -61,7 +62,8 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
 5. **Privacy at ingress:** Keep `redact_title_if_private()` enforced before window spans are stored, emitted, or passed to `PersonalClassifier.train_example()` when `privacy.redactPrivateWindows` is enabled.
 6. **The model decides, but never closes a window alone:** `Classifier.decide()` is the only place that ranks label, keyword, app rule, model, and title rule. A category ending in ` > AI Learned` with source `ml` is limited to reminders. So is a limit on an activity the model guessed, or on a game only the system recognised.
 7. **An update never spends today's limits:** time from before an update that changed how windows are decided stays as it was counted. Use `ActivityStore.rescore_from()`, not midnight, when deciding today's windows again.
-8. **Subprocess safety:** Pass argv lists (`shell=False` default) to `subprocess`—never shell interpolation.
+8. **Removing a label never rewrites history, and never surprises:** a label that a limit or category names cannot be removed, and any change of labels makes closing limits warn again (`_load_config()`). A user label's id matches a limit only where the pattern spells it out.
+9. **Subprocess safety:** Pass argv lists (`shell=False` default) to `subprocess`—never shell interpolation.
 
 ## Versioning & Release Workflow
 

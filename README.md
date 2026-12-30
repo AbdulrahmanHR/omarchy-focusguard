@@ -6,12 +6,12 @@ Lightweight, event-driven activity tracker, Chill Bank, and per-app reminder/tim
 
 - **Zero-polling window tracking & pass-over filtering:** Subscribes directly to Hyprland's IPC event socket (`socket2.sock`) and Wayland `IdleMonitor`—no background polling loops in the daemon or QML panel. Configurable `minDwellSeconds` (default `3s`) ignores brief Alt-Tab or hover pass-overs so fleeting windows aren't logged or counted toward limits.
 - **Focus vs Chill Balance & Chill Bank:** Automatically sorts apps and window titles into Focus, Chill, or not counted, tracks daily totals, and optionally lets Focus time earn Chill Bank minutes.
-- **Ten activities in three groups:** Coding, Writing, Studying, Working (Focus); Gaming, Watching, Browsing (Chill); Messaging, Worship, Errands (tracked, not counted).
+- **Ten activities in three groups:** Coding, Writing, Studying, Working (Focus); Gaming, Watching, Browsing (Chill); Messaging, Worship, Errands (tracked, not counted). Add your own, rename them, or remove the ones you do not use.
 - **Flexible Per-App Rules (`remind` / `timer` / `block`):**
   - **Remind:** Gentle desktop notifications at configurable intervals.
   - **Timer:** Daily allowance with countdown warnings and optional enforcement when exhausted.
   - **Block:** Immediate hard block during focus sessions or scheduled windows.
-- **Bar popup:** Shows chill time left, today's focus and chill time, and the window in front, with ten activity buttons (the detected one is lit; press one to correct it, in a browser for that page), a **Focus session** with a break timer, an **Enforce limits** switch, a button to the Dashboard, and a main switch that turns everything off. Works with the mouse or the keyboard. Right-click the bar icon to show or hide the minutes (`showMinutes` in the widget settings).
+- **Bar popup:** Shows chill time left, today's focus and chill time, and the window in front, with a button for each of your activities (the detected one is lit; press one to correct it, in a browser for that page), a **Focus session** with a break timer, an **Enforce limits** switch, a button to the Dashboard, and a main switch that turns everything off. Works with the mouse or the keyboard. Right-click the bar icon to show or hide the minutes (`showMinutes` in the widget settings).
 - **Dashboard:** Click its button in the popup (or run `focusguard dashboard`) for a local web app in your Omarchy theme: how today is going, trends, teaching, and every setting. The server shuts down shortly after you close the window.
 - **Personal AI model:** Decides what each window counts as, tells you why, and asks when it is not sure. It starts with basic words in English, Arabic, and Turkish, learns from every button you press, and runs only on your computer: plain Python, no downloads, under a millisecond per window. It never closes a window on its own guess.
 - **Private / Incognito Window Redaction:** Enabled by default (`privacy.redactPrivateWindows: true`). Detects private/incognito browser windows and logs them as `Private Window`—never saving page titles to history or training the Personal ML model on them.
@@ -156,7 +156,26 @@ focusguard clear --today     # Clear today's tracked activity only
 focusguard clear --history   # Clear all activity history (keeps AI model)
 focusguard clear --model     # Reset Personal ML model only (keeps history)
 focusguard clear --all       # Clear all activity history and reset AI model
+
+# Your activity labels
+focusguard labels                                 # List them, with the removed ones (--json for scripts)
+focusguard labels add "Thesis" --group focus      # Or chill, or neutral
+focusguard labels rename coding "Programming"     # "" gives a built-in label its own name back
+focusguard labels remove writing --into Thesis    # Its time counts as Thesis from now on
+focusguard labels restore writing                 # Back, with its past time
 ```
+
+## Your Own Labels
+
+FocusGuard starts with ten activity labels. Change them in the **Dashboard** or with `focusguard labels`; the popup shows the ones you have:
+
+- **Add** up to six labels per group. The group (Focus, Chill, or Not counted) stays as it is; to change it, remove the label and add it again.
+- **Rename** any label. Limits and history follow.
+- **Remove** any label, as long as Focus and Chill keep one each. Nothing is deleted: you choose which label its time counts as, and putting it back brings its past time and learning back.
+
+A label that a limit, a matching rule, or a labelled app uses cannot be removed until you change that. If a removal brings time into a limit that closes windows, you are warned and get five minutes first.
+
+Your changes are in `"activities"` in `config.json`. To limit a label of your own, choose it in the Dashboard, or use its id from `focusguard labels` as the pattern of a rule with `"matchType": "group"`.
 
 ## Focus Sessions and Reminders
 

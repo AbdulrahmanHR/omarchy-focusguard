@@ -43,13 +43,16 @@ from focusguard_core import (  # noqa: E402
     is_in_schedule,
     local_day_bounds,
     ACTIVITY_SURE,
+    labels,
     normalize_activity,
     normalize_group,
     range_bounds,
+    read_label,
     opens_private_window,
     redact_title_if_private,
     rule_matches,
     save_config,
+    shown_activity,
 )
 from focusguard_apps import DesktopApps, is_game_process  # noqa: E402
 from focusguard_coach import SLEEP_SEC, Coach, clean_settings  # noqa: E402
@@ -587,11 +590,14 @@ class FocusGuardDaemon:
         """Hand the coach the other running timers, which it saves with its own."""
         self.coach.extra = {
             "snoozed": self.snoozed_until, "overrides": self.app_overrides, "notified": self.last_notify_at,
-            "closeFrom": self.close_from,
+            "closeFrom": self.close_from, "labels": self.config.get("activities"),
         }
 
     def _restore_timers(self, now: float) -> None:
         extra = self.coach.extra if isinstance(self.coach.extra, dict) else {}
+        if extra.get("labels") != self.config.get("activities"):
+            # Labels changed while this was not running, so earlier warnings are out of date.
+            extra = {**extra, "closeFrom": {}, "notified": {}}
         try:
             self.last_notify_at.update({str(k): float(v) for k, v in extra.get("notified", {}).items() if now - float(v) < 600.0})
             self.snoozed_until.update({str(k): float(v) for k, v in extra.get("snoozed", {}).items() if float(v) > now})
@@ -655,8 +661,9 @@ class FocusGuardDaemon:
                 key = f"{self.active_group}Sec"
                 if key in summary:
                     summary[key] += int(round(live_dur))
-                if self.active_activity in summary["activities"]:
-                    summary["activities"][self.active_activity] += int(round(live_dur))
+                shown = shown_activity(self.active_activity, self.active_group)
+                if shown in summary["activities"]:
+                    summary["activities"][shown] += int(round(live_dur))
                 summary["activeSec"] += int(round(live_dur))
 
         pb = PlayBank.compute(summary["workSec"], summary["playSec"], self.config)
@@ -906,6 +913,7 @@ class FocusGuardDaemon:
         if not self._running:
             self.span_start_ts = now
         today_payload, _ = self._today_summary_with_live(now)
+        known = labels()
         app_ovr = self._active_app_override(self.active_app, now)
         if app_ovr is not None:
             ovr_group, exp_ts = app_ovr
@@ -925,7 +933,7 @@ class FocusGuardDaemon:
                     if self.active_reason.get("source") == "taught"
                     else self.active_override,
                     "appOverride": app_override_payload,
-                    "activity": self.active_activity,
+                    "activity": shown_activity(self.active_activity, self.active_group),
                     "activityUnsure": bool(self.active_reason.get("activityUnsure")),
                     "chosen": self.active_reason.get("source") in ("taught", "override"),
                     "source": str(self.active_reason.get("source") or "default"),
@@ -935,6 +943,8 @@ class FocusGuardDaemon:
                     "unsure": bool(self.active_reason.get("unsure")),
                 },
                 "today": today_payload,
+                # No label means the popup's own word for a built-in one.
+                "activities": [{"id": a, "group": known.group[a], "label": known.custom.get(a)} for a in known.visible],
                 "enforcementMode": str(self.config.get("enforcementMode", "enforce")),
                 "afk": self.is_afk,
                 "presence": self.last_presence[0],
@@ -1306,8 +1316,9 @@ class FocusGuardDaemon:
         """Take over what the Dashboard saved. New rules count like labels: closing limits warn again."""
         before = self.config
         self.config = ensure_config(self.config_path)
-        if any(before.get(k) != self.config.get(k) for k in ("categories", "studyKeywords", "limits", "playBank", "ml")):
+        if any(before.get(k) != self.config.get(k) for k in ("categories", "studyKeywords", "limits", "playBank", "ml", "activities")):
             self.history_version = -1
+            self._keep_timers()
 
     def _config_readable(self) -> bool:
         try:
@@ -1392,7 +1403,10 @@ class FocusGuardDaemon:
 
         if cmd in ("override", "set_override"):
             # A group (focus, chill, neutral) or, more exactly, an activity.
-            group = normalize_activity(msg.get("group")) or normalize_group(msg.get("group"))
+            group = read_label(msg.get("group"))
+            if group is None and str(msg.get("group") or "auto").strip().lower() != "auto":
+                _emit({"event": "error", "message": f"Unknown label: {msg['group']}"})  # Not "auto", which forgets.
+                return
             self._flush_span(now)
             key = self._window_key()
             can_learn = bool(self.active_title) and self.active_title != PRIVATE_WINDOW_TITLE and self._ml_enabled()
@@ -1441,7 +1455,7 @@ class FocusGuardDaemon:
             if raw_group == "auto" or minutes < 0:
                 self.app_overrides.pop(app_key, None)
             else:
-                norm_group = normalize_activity(raw_group) or normalize_group(raw_group)
+                norm_group = read_label(raw_group)
                 if norm_group is None:
                     _emit({"event": "error", "message": f"Invalid app_override group: {raw_group}"})
                     return
