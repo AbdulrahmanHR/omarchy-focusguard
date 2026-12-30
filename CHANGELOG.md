@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Games and apps are recognised better, from their launcher and their `.desktop` file.
 
 ### Fixed
+- A limit that runs out without a warning, for example after a label moved time into it, now says so and leaves five minutes before it closes anything.
 - Today's limits are not used up by deciding older windows again after an update.
 - A window opened just before you leave is no longer forgotten.
 

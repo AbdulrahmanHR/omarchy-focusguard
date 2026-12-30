@@ -44,7 +44,7 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
 
 ### Dashboard REST API (`bin/focusguard-dashboard.py`, `127.0.0.1` only)
 - **GET:** `/api/health`, `/api/theme`, `/api/activities`, `/api/apps`, `/api/overview`, `/api/insights`, `/api/coach`, `/api/sounds`, `/api/config`, `/api/export` (plus strict static allowlist `/`, `/styles.css`, `/app.js`).
-- **POST** (Host-validated, 1 MiB body cap): `/api/heartbeat`, `/api/ml/teach`, `/api/ml/test`, `/api/ml/settings`, `/api/ml/reset`, `/api/data/clear`, `/api/sound`, `/api/config`. Requests with a foreign `Origin` are refused. `/api/config` takes `{"changes": {...}}` for settings and `{"edit": {...}}` for one rule, keyword, or category; anything that saves the config does so from a fresh copy inside `config_lock()`. `/api/ml/teach` also takes `scope: "app"` and `label: "auto"` (undo).
+- **POST** (Host-validated, 1 MiB body cap): `/api/heartbeat`, `/api/ml/teach`, `/api/ml/test`, `/api/ml/settings`, `/api/ml/reset`, `/api/data/clear`, `/api/sound`, `/api/config`. Requests with a foreign `Origin` are refused. `/api/config` takes `{"changes": {...}}` for settings and `{"edit": {...}}` for one rule, keyword, or category; anything that saves the config does so from a fresh copy inside `config_lock()`. `/api/ml/teach` also takes `scope: "app"` and `label: "auto"`; it returns an `undo` token, and sending that back restores exactly what the label changed.
 
 ## Hard Invariants
 
