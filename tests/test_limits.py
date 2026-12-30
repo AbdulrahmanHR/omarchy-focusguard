@@ -56,6 +56,70 @@ class TestTheRightWindow(LimitCase):
             self.assertEqual(self.closed(desk), ["steam"])
 
 
+class TestTimeGivenBack(LimitCase):
+    """A warning is about the time there was. Time given back since needs one of its own."""
+
+    def test_a_little_earned_back_is_warned_about_again(self) -> None:
+        for earned in (8, 30, 90, 118):
+            with self.subTest(earned=earned), Desk(BY_BANK, playBank=BANK) as desk:
+                desk.use("steam", seconds=560)
+                self.assertEqual([e.text for e in desk.said()], ["Games: 5m remaining", "Games: 1m remaining"])
+                desk.use("code", seconds=earned * 3)
+                back = desk.at
+                desk.use("steam", seconds=400)
+                close = desk.closed()[0]
+                self.assertEqual(len(self.told_before(desk, close, back)), 1, "once is enough")
+                self.assertNear(close - back, 40 + earned)
+
+    def test_a_warning_seconds_before_says_seconds(self) -> None:
+        with Desk(BY_BANK, playBank=BANK) as desk:
+            desk.use("steam", seconds=605).use("code", seconds=75).use("steam", seconds=60)
+            self.assertRegex(desk.said()[-2].text, r"^Games is nearly used up. This window closes in 2\d seconds")
+
+    def test_leaving_and_coming_back_is_no_reason_to_warn_again(self) -> None:
+        with Desk(GAMES) as desk:
+            desk.use("steam", seconds=560)
+            for _ in range(5):
+                desk.use("code", seconds=60).use("steam", seconds=5)
+            desk.wait(30)
+            self.assertEqual(len(desk.said()), 3, "at five minutes, at one, and when it closes")
+            self.assertEqual(len(desk.closed()), 1)
+
+
+class TestWarningsOff(LimitCase):
+    def test_every_close_is_announced(self) -> None:
+        with Desk(GAMES, warningsMinutes=[]) as desk:
+            for more in (0, 10, 6, 20):  # five of these minutes were used while it waited
+                desk.edit(lambda cfg, more=more: cfg["limits"][0].update(dailyMinutes=cfg["limits"][0]["dailyMinutes"] + more))
+                began, left = desk.at, desk.left()
+                desk.use("steam", seconds=left + 5)
+                self.assertEqual(desk.closed(since=began), [], more)
+                self.assertEqual([e.text for e in desk.said(since=began)], ["Games is used up. This window closes in 5 min, so save your work."])
+                desk.wait(310)
+                self.assertNear(desk.closed(since=began)[0], began + left + 300)
+
+    def test_earning_a_little_at_a_time_buys_nothing_extra(self) -> None:
+        for warnings in ([], [5, 1]):
+            with self.subTest(warnings=warnings), Desk(BY_BANK, playBank=BANK, warningsMinutes=warnings) as desk:
+                desk.use("steam", seconds=950)
+                for work in (10, 30, 100, 700, 20, 300, 1000, 5, 5, 5):
+                    desk.use("code", seconds=work).use("steam", seconds=400)
+                    _, bank = desk.daemon._today_summary_with_live(desk.now)
+                    self.assertLess(bank["used_sec"] - bank["earned_sec"], 305 if not warnings else 5)
+                self.assertGreater(len(desk.closed()), 6)
+
+
+class TestMidnight(LimitCase):
+    def test_a_short_limit_warns_again_after_midnight(self) -> None:
+        for minutes in (0.5, 1, 2):
+            for warnings in ([5, 1], [1], []):
+                with self.subTest(minutes=minutes, warnings=warnings), Desk({**GAMES, "dailyMinutes": minutes}, start="23:55", warningsMinutes=warnings) as desk:
+                    desk.use("editor", seconds=300 - minutes * 60 + 15)
+                    desk.use("steam", seconds=900)
+                    self.told_before(desk, desk.closed()[0], 300)
+                    self.assertGreater(desk.closed()[0], 300 + minutes * 60 - 5)
+
+
 class TestLimitsWithoutAnId(LimitCase):
     BLOCK = {"name": "No games", "matchType": "group", "pattern": "playing", "mode": "block"}
 
