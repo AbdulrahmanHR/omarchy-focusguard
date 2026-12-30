@@ -142,6 +142,84 @@ class TestSeveralLimits(LimitCase):
             self.assertEqual(desk.daemon.last_alert["ruleName"], "Games")
 
 
+class TestAppSessions(LimitCase):
+    LIMITS = {
+        "timer": GAMING,
+        "activity": {**GAMING, "matchType": "group", "pattern": "playing"},
+        "block": {**GAMING, "mode": "block"},
+    }
+
+    def session(self, desk: Desk, minutes: float = 20) -> None:
+        """The limit is used up and has closed the game; then the game counts as something else for a while."""
+        desk.use("editor", seconds=30).use("steam", seconds=700)
+        self.assertTrue(desk.closed())
+        desk.do("app_override", app="steam", group="neutral", minutes=minutes)
+
+    def test_the_end_of_a_session_leaves_time_to_save(self) -> None:
+        for kind, limit in self.LIMITS.items():
+            with self.subTest(kind), Desk(limit) as desk:
+                self.session(desk)
+                began = desk.at
+                desk.use("steam", seconds=1600)
+                self.assertNear(self.told_before(desk, desk.closed(since=began)[0], began + 5)[0].at, began + 1200)
+                self.assertNear(desk.closed(since=began)[0], began + 1500)
+                again = desk.at
+                desk.use("steam", seconds=30)
+                self.assertNear(desk.closed(since=again)[0], again + 3)
+
+    def test_it_may_end_behind_another_window_or_while_nobody_is_there(self) -> None:
+        for kind, limit in self.LIMITS.items():
+            for where in ("behind", "away", "restarted", "killed", "cancelled"):
+                with self.subTest(kind, where=where), Desk(limit) as desk:
+                    self.session(desk)
+                    began = desk.at
+                    desk.use("steam", seconds=1100)
+                    if where == "behind":
+                        desk.use("editor", seconds=600)
+                    elif where == "away":
+                        desk.leave(600)
+                    elif where == "cancelled":
+                        desk.use("editor").do("app_override", app="steam", group="auto")
+                    else:
+                        desk.use("editor", seconds=70).wait(20)
+                        desk.restart(gap=100, killed=where == "killed")
+                    self.assertEqual(desk.closed(since=began), [])
+                    back = desk.at
+                    desk.use("steam", seconds=290)
+                    self.assertEqual(desk.closed(since=began), [])
+                    self.assertIn("closes in 5 min", desk.said("Games", back)[0].text)
+                    desk.wait(20)
+                    self.assertEqual(len(desk.closed(since=began)), 1)
+
+    def test_a_session_that_made_no_difference_buys_nothing(self) -> None:
+        with Desk(GAMES) as desk:  # a limit on the app itself
+            self.session(desk, minutes=1)
+            began = desk.at
+            desk.use("editor", seconds=100).use("steam", seconds=30)
+            self.assertNear(desk.closed(since=began)[0], began + 103)
+
+
+    def test_the_end_of_a_focus_session_leaves_time_to_save(self) -> None:
+        """A page nobody is sure about counts as focus during one."""
+        video, page = {**GAMING, "matchType": "category", "pattern": "^Chill > Video$"}, "Zxqv blorp - YouTube"
+        for mode in ("timer", "block"):
+            for behind in (False, True):
+                with self.subTest(mode, behind=behind), Desk({**video, "mode": mode}) as desk:
+                    desk.use("code", seconds=30).use("brave", page, 700)
+                    self.assertTrue(desk.closed())
+                    desk.use("code").do("session", action="start", focus=20)
+                    began = desk.at
+                    desk.use("brave", page, 1100)
+                    if behind:
+                        desk.use("code", seconds=300).use("brave")
+                    self.assertEqual(desk.daemon.coach.phase, "focus" if not behind else "break")
+                    desk.wait(280 if behind else 385)
+                    self.assertEqual(desk.closed(since=began), [])
+                    self.assertIn("closes in 5 min", desk.said(since=began)[0].text)
+                    desk.wait(30)
+                    self.assertEqual(len(desk.closed(since=began)), 1)
+
+
 class TestLimitsWithoutAnId(LimitCase):
     BLOCK = {"name": "No games", "matchType": "group", "pattern": "playing", "mode": "block"}
 

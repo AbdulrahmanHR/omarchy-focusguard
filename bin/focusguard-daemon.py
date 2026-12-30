@@ -66,6 +66,8 @@ from focusguard_presence import AWAY, Gamepads, Presence, gather  # noqa: E402
 
 # How often the totals are re-sent while focus or chill time is running.
 STATUS_REFRESH_SECONDS = 60.0
+# In place of an app in sessions_over, for a focus session. No app name begins with a space.
+FOCUS_SESSION = " focus session"
 # How long a window stays open when its limit is reached without a warning before.
 CLOSE_GRACE_SECONDS = 300.0
 # If time was given back since a limit last warned, it warns once more this long before it closes a window.
@@ -299,6 +301,10 @@ class FocusGuardDaemon:
         self.active_activity: Optional[str] = None
         self.overrides_by_key: Dict[str, str] = {}
         self.app_overrides: Dict[str, Tuple[str, float]] = {}
+        # App whose session ended -> what it counted as, until a limit has made up for the surprise.
+        self.sessions_over: Dict[str, str] = {}
+        # Block -> windows it covers since something ended by itself, and from when it may close each.
+        self.let_in: Dict[str, Dict[str, float]] = {}
         self.last_status_ts = 0.0
         self._desktop_apps = DesktopApps()
         self._known_apps: Dict[str, Optional[str]] = {}  # what looking up each app found while this runs
@@ -311,6 +317,7 @@ class FocusGuardDaemon:
         self.window_labels: Dict[str, List[Tuple[str, str]]] = {}
         self._last_wake: Optional[Tuple[float, float]] = None
         self.coach = Coach(self.store.conn, self.config.get("coach"), time.time(), lambda: _cannot_show())
+        self._was_focusing = self.coach.phase == "focus"
         # Window address -> whether it is a private browser window. Chromium
         # browsers only say so in the first title, so it is remembered.
         self.private_windows: Dict[str, bool] = {}
@@ -382,7 +389,7 @@ class FocusGuardDaemon:
             if exp_ts > 0.0 and exp_ts <= now
         ]
         for app_key in expired:
-            self.app_overrides.pop(app_key, None)
+            self.sessions_over[app_key] = self.app_overrides.pop(app_key)[0]
         return expired
 
     def _sync_expired_app_overrides(self, now_ts: Optional[float] = None) -> bool:
@@ -430,6 +437,10 @@ class FocusGuardDaemon:
 
     def _refresh_classification(self, now_ts: Optional[float] = None) -> None:
         now = now_ts if now_ts is not None else time.time()
+        focusing = self.coach.phase == "focus"
+        if self._was_focusing and not focusing:
+            self.sessions_over[FOCUS_SESSION] = "work"
+        self._was_focusing = focusing
         self.ml_model.refresh()  # The Dashboard and CLI teach too.
         self._look_up_app()
         self.active_override = normalize_group(self.overrides_by_key.get(self._window_key()))
@@ -530,6 +541,8 @@ class FocusGuardDaemon:
                 self.pending_window["seenAt"] = self.pending_window["firstSeenAt"] = now
             self.presence.look_soon(now)
             self.limit_left.update({k: (then + slept, *was) for k, (then, *was) in self.limit_left.items()})
+            if not self.is_afk:  # else it is all put off on coming back
+                self._put_off_closing(now - slept, now)
         return self._coach_tick(now, mono)
 
     def _check_presence(self, now: float) -> bool:
@@ -551,11 +564,28 @@ class FocusGuardDaemon:
             self._store_away(since, now)
             self.coach.away_since(now, since)
             self._away_from = since
+            self._nobody_heard(since)
         elif self.is_afk and not away:
             self._flush_span(now)
+            self._put_off_closing(self._away_from, now)
         self.is_afk = away
         self.last_presence = (self.presence.state, self.presence.reason)
         return (self.is_afk, self.last_presence) != before
+
+    def _nobody_heard(self, since: float) -> None:
+        """What limits said after this was said to an empty chair, so it has to be said again."""
+        for key in [k for k, (told, _) in self.close_from.items() if told > since]:
+            del self.close_from[key]
+        for deadlines in (self.label_from, *self.let_in.values()):
+            deadlines.update({k: NOT_TOLD for k, at in deadlines.items() if at - CLOSE_GRACE_SECONDS > since})
+        for window in [w for w, until in self.open_until.items() if until - CLOSE_GRACE_SECONDS > since]:
+            del self.open_until[window]
+
+    def _put_off_closing(self, since: float, until: float) -> None:
+        """Nobody could save anything in this time, so what was left of the time to do so is still left."""
+        self.close_from.update({k: (told, at + until - since) for k, (told, at) in self.close_from.items() if at > since})
+        for deadlines in (self.label_from, self.open_until, *self.let_in.values()):
+            deadlines.update({k: at + until - since for k, at in deadlines.items() if at > since})
 
     def _store_away(self, since: float, until: float) -> None:
         """Turn what was stored for this time into time away, so that every total follows."""
@@ -623,7 +653,7 @@ class FocusGuardDaemon:
         self.coach.extra = {
             "snoozed": self.snoozed_until, "overrides": self.app_overrides, "notified": self.last_notify_at,
             "closeFrom": self.close_from, "givenBack": self.given_back, "limitLeft": self.limit_left, "leastLeft": self.least_left,
-            "openUntil": self.open_until,
+            "openUntil": self.open_until, "sessionsOver": self.sessions_over, "letIn": self.let_in,
             "labelFrom": self.label_from, "labels": self.config.get("activities"),
         }
 
@@ -651,9 +681,10 @@ class FocusGuardDaemon:
             for rule in self.config.get("limits") or []:  # Until 1.8.1 a limit without an id was kept under its name.
                 if isinstance(rule, dict) and not rule.get("id") and rule.get("name") in self.label_from:
                     self.label_from.setdefault(self._limit_keys()[id(rule)], self.label_from[rule["name"]])
-            self.app_overrides.update(
-                {str(k): (str(g), float(t)) for k, (g, t) in extra.get("overrides", {}).items() if not 0.0 < float(t) <= now}
-            )
+            self.sessions_over.update({str(k): str(label) for k, label in extra.get("sessionsOver", {}).items()})
+            self.let_in.update({str(k): {str(w): float(at) for w, at in windows.items()} for k, windows in extra.get("letIn", {}).items()})
+            self.app_overrides.update({str(k): (str(g), float(t)) for k, (g, t) in extra.get("overrides", {}).items()})
+            self._prune_app_overrides(now)  # Some ended while this was not running.
         except (AttributeError, TypeError, ValueError):
             pass
         self._warn_again_after_labels(extra.get("labels"))  # They may have changed while this was not running.
@@ -835,6 +866,7 @@ class FocusGuardDaemon:
         moved = self.limits_moved or relabelled
         self.limits_moved, self.history_version = False, version
         self.limit_keys, known = self._limit_keys(), set()
+        self._make_up_for_sessions()
         enforce = self.config.get("enforcementMode", "enforce") == "enforce"
         for rule in self.config.get("limits", []) if enforce else []:
             try:
@@ -880,6 +912,36 @@ class FocusGuardDaemon:
         for kept in (self.limit_left, self.close_from, self.given_back):
             for key in [k for k in kept if k not in known]:
                 del kept[key]  # Off, or only reminding: if it closes again later, that is news.
+
+    def _make_up_for_sessions(self) -> None:
+        """The window in front may have counted as something else until a session ended, on its own or behind the user's back.
+
+        A limit that covers it only since then has to be heard of again before it closes it.
+        """
+        app, window = self.active_app.strip().lower(), self.active_address or self.active_app
+        counted_as = []
+        if app in self.sessions_over:
+            label = self.sessions_over[app]
+            group = normalize_group(label) or "neutral"
+            counted_as.append((app, (self._app_override_category(group), group, normalize_activity(label))))
+        if FOCUS_SESSION in self.sessions_over and self.active_reason.get("unsure"):
+            counted_as.append((FOCUS_SESSION, ("Focus > Focus Session", "work", None)))
+        for over, view in counted_as:
+            for rule in self.config.get("limits") or []:
+                try:
+                    if rule.get("mode") not in ("timer", "block") or rule.get("action") != "close":
+                        continue
+                    covers = rule_matches(rule, self.active_app, self.active_title, self.active_category, self.active_group, self.active_activity)
+                    if not covers or not self._may_close(rule) or rule_matches(rule, self.active_app, self.active_title, *view):
+                        continue
+                except (AttributeError, TypeError, ValueError):
+                    continue  # Written by hand with a mistake in it.
+                key = self.limit_keys[id(rule)]
+                self.sessions_over.pop(over, None)
+                if rule["mode"] == "block":
+                    self.let_in.setdefault(key, {})[window] = NOT_TOLD
+                else:
+                    self._tell_again(key)
 
     def _ran(self, then: float, now: float, ran: bool, runs: bool) -> float:
         """Seconds a limit was running out since the last look. The window in front may have changed in between."""
@@ -931,7 +993,9 @@ class FocusGuardDaemon:
         """
         limit_key = self.limit_keys[id(rule)]
         if rule.get("mode") == "block":
-            close_from = self.label_from.get(limit_key, 0.0) if self._only_by_removal(rule) else 0.0
+            close_from = self.let_in.get(limit_key, {}).get(self.active_address or self.active_app, 0.0)
+            if close_from != NOT_TOLD and self._only_by_removal(rule):
+                close_from = self.label_from.get(limit_key, 0.0)
         else:
             close_from = self.close_from[limit_key][1] if self._is_told(limit_key, now) else NOT_TOLD
         return None if close_from == NOT_TOLD else min(CLOSE_GRACE_SECONDS, max(0.0, close_from - now))
@@ -950,7 +1014,11 @@ class FocusGuardDaemon:
         """
         limit_key = self.limit_keys[id(rule)]
         if rule.get("mode") == "block":
-            self.label_from[limit_key] = now + CLOSE_GRACE_SECONDS
+            windows, window = self.let_in.get(limit_key, {}), self.active_address or self.active_app
+            if window in windows:
+                windows[window] = now + CLOSE_GRACE_SECONDS
+            if self.label_from.get(limit_key) == NOT_TOLD:
+                self.label_from[limit_key] = now + CLOSE_GRACE_SECONDS
             self.coach.save(now)
             return CLOSE_GRACE_SECONDS
         return self._may_close_from(limit_key, now, CLOSE_GRACE_SECONDS) - now
@@ -1484,7 +1552,8 @@ class FocusGuardDaemon:
             self.overrides_by_key.pop(f"addr:{addr}", None)
             self.private_windows.pop(_bare_address(addr), None)
             self.window_labels.pop(f"addr:{addr}", None)
-            self.open_until.pop(addr, None)
+            for windows in (self.open_until, *self.let_in.values()):
+                windows.pop(addr, None)
             if self.pending_window is not None and self.pending_window.get("address") == addr:
                 self.pending_window = None
             if addr == self.active_address:
@@ -1684,6 +1753,7 @@ class FocusGuardDaemon:
             if self.active_app.strip().lower() == app_key:
                 self._flush_span(now)
 
+            before = self.app_overrides.get(app_key)
             if raw_group == "auto" or minutes < 0:
                 self.app_overrides.pop(app_key, None)
             else:
@@ -1698,6 +1768,8 @@ class FocusGuardDaemon:
                     self.overrides_by_key.pop(self._window_key(), None)
                     self.session_choices.clear()
 
+            if before is not None and self.app_overrides.get(app_key, ("",))[0] != before[0]:
+                self.sessions_over[app_key] = before[0]
             if self.active_app.strip().lower() == app_key:
                 self._refresh_classification(now)
             self.coach.save(now)
