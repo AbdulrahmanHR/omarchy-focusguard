@@ -316,8 +316,9 @@ class FocusGuardDaemon:
         self.snoozed_until: Dict[str, float] = {}
         # Limit -> when the user first heard of it today, and from when it may close windows.
         self.close_from: Dict[str, Tuple[float, float]] = {}
-        # Block that a change of labels may have brought windows into -> from when it may close them.
-        self.block_from: Dict[str, float] = {}
+        # Limit that a change of labels may have moved time or windows into -> NOT_TOLD until the
+        # user has heard of it, and for a block then from when it may close them.
+        self.label_from: Dict[str, float] = {}
         self.limit_left: Dict[str, Tuple[float, float, bool, bool]] = {}
         self.limits_moved = False
         self.history_version = self.store.conn.execute("PRAGMA data_version").fetchone()[0]
@@ -596,7 +597,7 @@ class FocusGuardDaemon:
         """Hand the coach the other running timers, which it saves with its own."""
         self.coach.extra = {
             "snoozed": self.snoozed_until, "overrides": self.app_overrides, "notified": self.last_notify_at,
-            "closeFrom": self.close_from, "blockFrom": self.block_from, "labels": self.config.get("activities"),
+            "closeFrom": self.close_from, "labelFrom": self.label_from, "labels": self.config.get("activities"),
         }
 
     def _restore_timers(self, now: float) -> None:
@@ -605,7 +606,7 @@ class FocusGuardDaemon:
             self.last_notify_at.update({str(k): float(v) for k, v in extra.get("notified", {}).items() if now - float(v) < 3600.0})
             self.snoozed_until.update({str(k): float(v) for k, v in extra.get("snoozed", {}).items() if float(v) > now})
             self.close_from.update({str(k): (float(told), float(at)) for k, (told, at) in extra.get("closeFrom", {}).items()})
-            self.block_from.update({str(k): float(at) for k, at in extra.get("blockFrom", {}).items()})
+            self.label_from.update({str(k): float(at) for k, at in extra.get("labelFrom", {}).items()})
             self.app_overrides.update(
                 {str(k): (str(g), float(t)) for k, (g, t) in extra.get("overrides", {}).items() if not 0.0 < float(t) <= now}
             )
@@ -629,23 +630,33 @@ class FocusGuardDaemon:
         old, new = Labels(before), Labels(after)
         # A label that is new since then used to count as nothing but itself.
         if all((old.resolve(a) if a in old.group else a) == new.resolve(a) for a in new.group):
-            return  # Only added or renamed, which brings nothing into a block.
+            return  # Only added or renamed, which brings nothing into a limit.
         for rule in self.config.get("limits", []):
             if isinstance(rule, dict) and rule.get("matchType") == "group":
-                self.block_from[self._rule_key(rule)] = NOT_TOLD
+                self.label_from[self._rule_key(rule)] = NOT_TOLD
 
     @staticmethod
     def _rule_key(rule: Dict[str, Any]) -> str:
         return str(rule.get("id") or rule.get("name") or rule.get("pattern") or "limit")
 
+    def _warn_afresh(self, rule: Dict[str, Any], limit_key: str) -> None:
+        """If labels changed since the user last heard of this timer, start its warning and its five minutes over."""
+        key = self._rule_key(rule)
+        if self.label_from.get(key) == NOT_TOLD:
+            del self.label_from[key]
+            self.close_from[limit_key] = (NOT_TOLD, 0.0)
+            for note in [n for n in self.last_notify_at if n.startswith(f"{key}|")]:
+                del self.last_notify_at[note]
+
     def _block_wait(self, rule: Dict[str, Any], now: float) -> float:
         """Seconds until a block closes the window in front: none, unless a removed label brought it into the block."""
-        if rule.get("matchType") != "group" or group_rule_matches(rule.get("pattern"), self.active_group, (self.active_activity,)):
+        raw = (self.active_activity,) if self.active_activity else ()
+        if rule.get("matchType") != "group" or group_rule_matches(rule.get("pattern"), self.active_group, raw):
             return 0.0  # It would match without any label removed.
         key = self._rule_key(rule)
-        if self.block_from.get(key) == NOT_TOLD:
-            self.block_from[key] = now + CLOSE_GRACE_SECONDS
-        return max(0.0, min(CLOSE_GRACE_SECONDS, self.block_from.get(key, 0.0) - now))
+        if self.label_from.get(key) == NOT_TOLD:
+            self.label_from[key] = now + CLOSE_GRACE_SECONDS
+        return max(0.0, min(CLOSE_GRACE_SECONDS, self.label_from.get(key, 0.0) - now))
 
     def _phase_changed(self, now: float) -> None:
         self._flush_span(now)
@@ -878,8 +889,10 @@ class FocusGuardDaemon:
         if status == "warn":
             closes = matched.get("mode") == "timer" and matched.get("action") == "close"
             if closes and self.config.get("enforcementMode", "enforce") == "enforce" and self._may_close(matched):
+                self._warn_afresh(matched, limit_key)
                 self._may_close_from(limit_key, now, min(CLOSE_GRACE_SECONDS, decision["remaining_sec"]))
         elif status == "exceeded" and decision["should_close"]:
+            self._warn_afresh(matched, limit_key)
             closes_in = max(0.0, self._may_close_from(limit_key, now, CLOSE_GRACE_SECONDS) - now)
         elif status == "blocked" and decision["should_close"]:
             closes_in = self._block_wait(matched, now)

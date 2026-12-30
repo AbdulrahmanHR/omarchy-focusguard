@@ -1600,7 +1600,7 @@ class TestDaemonLearning(unittest.TestCase):
     def restart(self, now) -> None:
         """What a new daemon has: the saved timers and the config, nothing else."""
         saved = json.loads(json.dumps(self.daemon.coach.extra))
-        self.daemon.close_from, self.daemon.block_from, self.daemon.last_notify_at, self.daemon.limit_left = {}, {}, {}, {}
+        self.daemon.close_from, self.daemon.label_from, self.daemon.last_notify_at, self.daemon.limit_left = {}, {}, {}, {}
         self.daemon.history_version = self.daemon.store.conn.execute("PRAGMA data_version").fetchone()[0]
         self.daemon.limits_moved = False
         self.daemon.coach.extra = saved
@@ -1639,6 +1639,42 @@ class TestDaemonLearning(unittest.TestCase):
                 self.assertEqual(at(311), 1)
                 self.labels_changed({"op": "restore", "key": "watching"})
                 at(400, {"cmd": "reload"})
+
+    def test_a_limit_that_a_removal_nearly_uses_up_still_leaves_five_minutes(self) -> None:
+        for when in ("restarted", "out of schedule"):
+            with self.subTest(when), self.limits_at({"id": "g", "name": "Games", "dailyMinutes": 10}) as (at, note):
+                self.daemon.last_close_at.clear()
+                self.daemon.overrides_by_key.clear()
+                self.daemon.store.conn.execute("DELETE FROM spans")
+                noon = self.mod.time.time()
+                self.daemon.store.record_span(noon - 580, noon, "zxqv", "x", "C", "play", False, "play", "watching")
+                if when == "out of schedule":
+                    self.daemon.config["limits"][0]["schedule"] = {"start": "12:30", "end": "23:59"}
+                focusguard_core.save_config(self.daemon.config, self.daemon.config_path)
+                self.show("editor", "Notes")
+                at(0)
+                self.daemon._keep_timers()
+                self.labels_changed({"op": "remove", "key": "watching", "into": "playing"})
+                if when == "restarted":
+                    self.restart(noon + 1)
+                else:
+                    at(1, {"cmd": "reload"})
+                self.go(at, 2000, "zxqv", "Zxqv")
+                self.daemon.overrides_by_key[self.daemon._window_key()] = "watching"
+                self.daemon._refresh_classification()
+                self.assertEqual(at(2001), 0)
+                self.assertEqual(self.daemon.last_alert["level"], "warn")
+                self.assertGreater(note.call_count, 0)
+                self.assertEqual((at(2030), at(2300)), (0, 0))
+                self.assertIn("closes in 5 min", note.call_args[0][1])
+                self.assertEqual(at(2302), 1)
+                self.labels_changed({"op": "restore", "key": "watching"})
+                at(2400, {"cmd": "reload"})
+
+    def test_a_block_on_neutral_closes_a_window_with_no_label(self) -> None:
+        with self.limits_at({"id": "b", "name": "B", "mode": "block", "pattern": "playing|neutral"}) as (at, _note):
+            self.show("zxqv", "Zxqv")
+            self.assertEqual((self.daemon.active_activity, at(0)), (None, 1))
 
     def test_a_block_warns_before_it_closes_what_a_removal_brought_in(self) -> None:
         block = {"id": "b", "name": "No games", "mode": "block"}
