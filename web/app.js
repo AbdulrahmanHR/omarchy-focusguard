@@ -15,6 +15,7 @@
     labelRules: {},
     section: "",
     config: null,
+    skippedLimits: [], // Places in the list of limits, of the ones the server does not use.
     sounds: null,
     apps: [],
     day: null,
@@ -103,7 +104,7 @@
   const inline = (name) => "\u2068" + name + "\u2069";
   // The limits or categories that are objects. The config file may hold anything else in between, which stays there.
   const entries = (cfg, key) => (Array.isArray(cfg?.[key]) ? cfg[key].filter((e) => e && typeof e === "object" && !Array.isArray(e)) : []);
-  const daysOf = (schedule) => (Array.isArray(schedule?.days) ? schedule.days : [1, 2, 3, 4, 5, 6, 7]).map(Number);
+  const daysOf = (schedule) => (Array.isArray(schedule?.days) ? schedule.days : [1, 2, 3, 4, 5, 6, 7]).map(Number).filter((d) => d >= 1 && d <= 7);
 
   function clock(ts) {
     const d = new Date(ts * 1000);
@@ -378,6 +379,11 @@
 
   // Each part of the page loads and fails alone, and keeps what it showed before.
   const latest = {};
+  function takeConfig(res) {
+    state.config = res.config;
+    state.skippedLimits = res.skippedLimits;
+  }
+
   async function load(name, what, path, done) {
     const turn = (latest[name] = (latest[name] || 0) + 1);
     const views = { day: "today", trends: "trends", coach: "trends", insights: "trends", review: "teach", config: "settings" };
@@ -411,7 +417,7 @@
     ]).then(renderTrends);
   };
   const loadSettings = async () => {
-    await load("config", "your settings", "/api/config", (data) => { state.config = data; });
+    await load("config", "your settings", "/api/config?with=skipped", takeConfig);
     state.apps = (await api("/api/apps").catch(() => ({ apps: state.apps }))).apps;
     state.sounds = await api("/api/sounds").catch(() => state.sounds);
     renderSettings();
@@ -1283,7 +1289,7 @@
     const res = await api("/api/config", body);
     latest.config = (latest.config || 0) + 1; // An answer still on its way is from before this.
     $("view-settings").removeAttribute("aria-busy");
-    state.config = res.config;
+    takeConfig(res);
     syncSettings();
   }
 
@@ -1678,7 +1684,7 @@
     const save = async (edit) => {
       const res = await api("/api/config", { edit: { list: "activities", ...edit } });
       await loadLabels();
-      state.config = res.config;
+      takeConfig(res);
       return res;
     };
     const everywhere = () => {
@@ -1874,6 +1880,7 @@
   const closesWindows = (rule, cfg) => rule.mode !== "remind" && rule.action === "close" && cfg.enforcementMode !== "remind";
 
   function ruleSentence(rule, cfg) {
+    if (state.skippedLimits.includes(cfg.limits.indexOf(rule))) return "Has a mistake, so it is not in use. Edit it to fix it.";
     const end = closesWindows(rule, cfg) ? "the window closes" : "you get a reminder";
     const when = scheduleText(rule.schedule);
     const words = rule.mode === "block"
@@ -2032,7 +2039,7 @@
         ...(rule && k === start.kind && k !== "pattern" && ruleTarget({ ...target }).value === start.value ? { matchType: rule.matchType || "category", pattern: rule.pattern } : target),
         mode: same ? rule.mode : block ? "block" : outcome.value() === "close" ? "timer" : "remind",
         action: same ? rule.action : outcome.value(),
-        dailyMinutes: block ? Number(rule?.dailyMinutes ?? 0) : Number(mins.input.value),
+        dailyMinutes: block ? Number(rule?.dailyMinutes) || 0 : Number(mins.input.value),
         usePlayBank: bank.checked,
         schedule: timed.checked ? { days: [...chosen].sort(), start: from.value || null, end: until.value || null } : null,
       };

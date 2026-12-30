@@ -74,6 +74,7 @@ from focusguard_core import (  # noqa: E402
     save_config,
     settled_activity,
     shown_activity,
+    skipped_limits,
     use_labels,
 )
 from focusguard_labels import ACTIVITY_ALIASES, MAX_NAME, MAX_PER_GROUP  # noqa: E402
@@ -1290,7 +1291,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._handle_coach(qs)
                 return
             if path == "/api/config":
-                self._send_json(ensure_config())
+                config = ensure_config()
+                if qs.get("with") == ["skipped"]:
+                    self._send_json({"config": config, "skippedLimits": skipped_limits(config)})
+                else:
+                    self._send_json(config)
                 return
             if path == "/api/sounds":
                 self._send_json({
@@ -1765,7 +1770,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             if err_msg is not None:
                 raise ValueError(err_msg)
             save_config(body)
-        self._send_json({"ok": True, "config": body, **({"activity": {"id": new_label}} if new_label else {})})
+        self._send_json({"ok": True, "config": body, "skippedLimits": skipped_limits(body), **({"activity": {"id": new_label}} if new_label else {})})
 
     def _handle_export(self, qs: Dict[str, List[str]]) -> None:
         fmt = (qs.get("format", ["aw-json"])[0] or "aw-json").strip().lower()
