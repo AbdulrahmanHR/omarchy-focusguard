@@ -82,9 +82,9 @@ SOUNDS = {
     # Two short high tones.
     "warn": {
         "room": "cockpit", "tones": [(0.0, 659.3, 0.11), (0.19, 659.3, 0.11)],
-        "say_at": 0.52, "voice": "bm_george", "speed": 1.05,
+        "say_at": 0.52, "voice": "bm_george", "speed": 1.5,
         "line": "Prepare to land.",
-        "repeat": {"line": "Low fuel!", "speed": 1.5, "times": 2, "gap": -0.06, "after": 0.14},
+        "repeat": {"line": "Low fuel!", "speed": 1.5, "times": 2, "gap": -0.06, "after": 0.04},
     },
     # Two tones taking turns, high and low.
     "limit": {
