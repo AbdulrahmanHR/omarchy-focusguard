@@ -260,3 +260,34 @@ class Desk:
         """Seconds left on a limit without the chill bank."""
         rule = self.daemon.config["limits"][index]
         return float(rule["dailyMinutes"]) * 60.0 - self.daemon._rule_used_with_live(rule, self.now)
+
+
+# An afternoon of work and an evening of games, a film, and some reading, with
+# the settings FocusGuard comes with. Minutes, app, title.
+EVENING = (
+    (120, "code", "essay.py"), (28, "steam", "Dungeon"), (6, "code", "essay.py"), (13, "steam", "Dungeon"),
+    (4, "code", "essay.py"), (1.5, "steam", "Dungeon"), (3, "code", "essay.py"), (15, "steam", "Dungeon"),
+    (10, "discord", "Friends"), (15, "steam", "Dungeon"), (45, "code", "essay.py"), (33, "mpv", "Film"), (10, "brave", "Pictures : reddit"),
+    (20, "steam", "Dungeon"),
+)
+
+
+def evening(mode: str = "enforce", plan: Any = EVENING, **config: Any) -> List[Event]:
+    """What is said and closed. Whoever loses a window goes back to the essay for the time planned."""
+    with Desk(start="16:00", enforcementMode=mode, **config) as desk:
+        for minutes, app, title in plan:
+            until, closed = desk.at + minutes * 60, len(desk.closed())
+            desk.use(app, title)
+            while desk.at < until - 0.01:
+                desk.wait(min(5.0, until - desk.at))
+                if len(desk.closed()) > closed:
+                    desk.use("code", "essay.py", until - desk.at)
+        return desk.events
+
+
+if __name__ == "__main__":
+    for enforcement in ("enforce", "remind"):
+        happened = evening(enforcement)
+        print(f"{enforcement}: {sum(e.kind == 'note' for e in happened)} notifications, {sum(e.kind == 'close' for e in happened)} closed")
+        for event in happened if "-v" in sys.argv else []:
+            print(f"  {dt.timedelta(hours=16, seconds=int(event.at))}  {event.kind:5}  {event.text}")

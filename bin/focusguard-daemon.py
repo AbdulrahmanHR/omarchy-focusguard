@@ -623,6 +623,9 @@ class FocusGuardDaemon:
             self.least_left.update({str(k): float(v) for k, v in extra.get("leastLeft", {}).items()})
             self.close_from.update({str(k): (float(told), float(at)) for k, (told, at) in extra.get("closeFrom", {}).items()})
             self.label_from.update({str(k): float(at) for k, at in extra.get("labelFrom", {}).items()})
+            for rule in self.config.get("limits") or []:  # Until 1.8.1 a limit without an id was kept under its name.
+                if isinstance(rule, dict) and not rule.get("id") and rule.get("name") in self.label_from:
+                    self.label_from.setdefault(self._limit_keys()[id(rule)], self.label_from[rule["name"]])
             self.app_overrides.update(
                 {str(k): (str(g), float(t)) for k, (g, t) in extra.get("overrides", {}).items() if not 0.0 < float(t) <= now}
             )
@@ -647,17 +650,36 @@ class FocusGuardDaemon:
         # A label that is new since then used to count as nothing but itself.
         if all((old.resolve(a) if a in old.group else a) == new.resolve(a) for a in new.group):
             return  # Only added or renamed, which brings nothing into a limit.
+        limit_keys = self._limit_keys()
         for rule in self.config.get("limits", []):
             if isinstance(rule, dict) and rule.get("matchType") == "group":
-                self.label_from[self._rule_key(rule)] = NOT_TOLD
+                self.label_from[limit_keys[id(rule)]] = NOT_TOLD
 
-    @staticmethod
-    def _rule_key(rule: Dict[str, Any]) -> str:
-        return str(rule.get("id") or rule.get("name") or rule.get("pattern") or "limit")
+    def _limit_keys(self) -> Dict[int, str]:
+        """Under which name to remember each limit in the config: its id, or what it covers if it was written without one.
 
-    def _forget_warnings(self, rule_key: str) -> None:
-        for note in [n for n in self.last_notify_at if n.startswith(f"{rule_key}|warn-")]:
-            del self.last_notify_at[note]
+        Never its name, or renaming it would lose what the user was promised.
+        Limits that share an id are told apart by what they cover.
+        """
+        rules = [rule for rule in self.config.get("limits") or [] if isinstance(rule, dict)]
+        covers = [f"{rule.get('mode')}:{rule.get('matchType')}:{rule.get('pattern')}" for rule in rules]
+        names = [str(rule.get("id") or what) for rule, what in zip(rules, covers)]
+        keys: Dict[int, str] = {}
+        for rule, name, what in zip(rules, names, covers):
+            key = name if names.count(name) == 1 else f"{name}#{what}#{json.dumps(rule.get('schedule'), default=str)}"
+            copies = 1
+            while key in keys.values():
+                copies += 1
+                key = f"{key}#{copies}"
+            keys[id(rule)] = key
+        return keys
+
+    def _forget_notes(self, limit_key: str, *kinds: str) -> None:
+        """Forget that these notices about a limit were sent: "warn-", "exceeded-closing", or all of them."""
+        for note in list(self.last_notify_at):
+            key, _, kind = note.rpartition("|")
+            if key == limit_key and kind.startswith(kinds or ("",)):
+                del self.last_notify_at[note]
 
     def _keep_warnings_told(self, now: float) -> None:
         """After the warning times changed: a limit that warned a moment ago does not warn again for a time already passed."""
@@ -669,21 +691,18 @@ class FocusGuardDaemon:
                 told = f"{rule_key}|warn-{passed[0]:g}"
                 self.last_notify_at[told] = max(sent, self.last_notify_at.get(told, 0.0))
 
-    def _warn_afresh(self, rule: Dict[str, Any], limit_key: str) -> None:
+    def _warn_afresh(self, limit_key: str) -> None:
         """If labels changed since the user last heard of this timer, start its warning and its five minutes over."""
-        key = self._rule_key(rule)
-        if self.label_from.get(key) == NOT_TOLD:
-            del self.label_from[key]
+        if self.label_from.get(limit_key) == NOT_TOLD:
+            del self.label_from[limit_key]
             self.close_from[limit_key] = (NOT_TOLD, 0.0)
-            for note in [n for n in self.last_notify_at if n.startswith(f"{key}|")]:
-                del self.last_notify_at[note]
+            self._forget_notes(limit_key)
 
-    def _block_wait(self, rule: Dict[str, Any], now: float) -> float:
+    def _block_wait(self, rule: Dict[str, Any], key: str, now: float) -> float:
         """Seconds until a block closes the window in front: none, unless a removed label brought it into the block."""
         raw = (self.active_activity,) if self.active_activity else ()
         if rule.get("matchType") != "group" or group_rule_matches(rule.get("pattern"), self.active_group, raw):
             return 0.0  # It would match without any label removed.
-        key = self._rule_key(rule)
         if self.label_from.get(key) == NOT_TOLD:
             self.label_from[key] = now + CLOSE_GRACE_SECONDS
         return max(0.0, min(CLOSE_GRACE_SECONDS, self.label_from.get(key, 0.0) - now))
@@ -787,7 +806,7 @@ class FocusGuardDaemon:
         return True
 
     def _watch_limits(self, now: float, pb: Dict[str, Any], used: Callable[[Dict[str, Any]], float]) -> Dict[int, str]:
-        """Note the time left on every closing limit, whatever is in front, and return their names here.
+        """Note the time left on every closing limit, whatever is in front, and return the name of every limit.
 
         When a label or a setting has just used up a limit, or let it close the
         window in front, any earlier warning is out of date: the user has to
@@ -801,7 +820,7 @@ class FocusGuardDaemon:
         relabelled = version != self.history_version
         moved = self.limits_moved or relabelled
         self.limits_moved, self.history_version = False, version
-        keys: Dict[int, str] = {}
+        all_keys, keys = self._limit_keys(), {}
         enforce = self.config.get("enforcementMode", "enforce") == "enforce"
         for rule in self.config.get("limits", []) if enforce else []:
             try:
@@ -821,13 +840,7 @@ class FocusGuardDaemon:
                 rule, self.active_app, self.active_title, self.active_category, self.active_group, self.active_activity
             )
             closable = matches and self._may_close(rule)
-            name = self._rule_key(rule)
-            key, copies = name, 1
-            while key in keys.values():
-                copies += 1
-                key = f"{name}#{copies}"
-            keys[id(rule)] = key
-
+            keys[id(rule)] = key = all_keys[id(rule)]
             before = self.limit_left.get(key)
             if before is None:
                 surprise = moved and not local_day_bounds(now)[0] <= self.close_from.get(key, (0.0, 0.0))[0] <= now
@@ -839,13 +852,12 @@ class FocusGuardDaemon:
                 )
             if surprise and left < CLOSE_GRACE_SECONDS:
                 self.close_from[key] = (NOT_TOLD, 0.0)
-                for note in [n for n in self.last_notify_at if n.startswith((f"{name}|exceeded-closing", f"{name}|warn-"))]:
-                    del self.last_notify_at[note]
+                self._forget_notes(key, "exceeded-closing", "warn-")
             self.limit_left[key] = (now, left, matches or (uses_bank and self.active_group == "play"), closable)
         for known in (self.limit_left, self.close_from):
             for key in [k for k in known if k not in keys.values()]:
                 del known[key]  # Off, or only reminding: if it closes again later, that is news.
-        return keys
+        return all_keys
 
     def _watch_limits_now(self, now: float) -> None:
         """Note the time left before a command moves any of it."""
@@ -920,13 +932,13 @@ class FocusGuardDaemon:
         if status == "warn":
             closes = matched.get("mode") == "timer" and matched.get("action") == "close"
             if closes and self.config.get("enforcementMode", "enforce") == "enforce" and self._may_close(matched):
-                self._warn_afresh(matched, limit_key)
+                self._warn_afresh(limit_key)
                 self._may_close_from(limit_key, now, min(CLOSE_GRACE_SECONDS, decision["remaining_sec"]))
         elif status == "exceeded" and decision["should_close"]:
-            self._warn_afresh(matched, limit_key)
+            self._warn_afresh(limit_key)
             closes_in = max(0.0, self._may_close_from(limit_key, now, CLOSE_GRACE_SECONDS) - now)
         elif status == "blocked" and decision["should_close"]:
-            closes_in = self._block_wait(matched, now)
+            closes_in = self._block_wait(matched, limit_key, now)
         if closes_in > 0:
             rem = int(round(closes_in))
             decision["next_wakeup_sec"] = min(closes_in, decision["next_wakeup_sec"] or closes_in)
@@ -946,9 +958,9 @@ class FocusGuardDaemon:
         }
 
         if matched and status in ("ok", "warn", "exceeded") and self.snoozed_until.get(rule_id, 0.0) <= now:
-            left, note_id = float(decision["remaining_sec"] or 0.0), self._rule_key(matched)
+            left, note_id = float(decision["remaining_sec"] or 0.0), limit_key
             if left > self.least_left.get(note_id, left) + REARM_SECONDS:
-                self._forget_warnings(note_id)
+                self._forget_notes(note_id, "warn-")
                 self.least_left[note_id] = left
             self.least_left[note_id] = min(left, self.least_left.get(note_id, left))
 
@@ -969,7 +981,7 @@ class FocusGuardDaemon:
                     cooldown = self.config["limitRepeatMinutes"] * 60.0
                 urgency = "critical"
 
-            note_id = self._rule_key(matched)
+            note_id = limit_key
             last_sent = max(self.last_notify_at.get(f"{note_id}|{bucket}", 0.0) for bucket in buckets)
             # Without a time to repeat after, a reminder comes once a day.
             due = now - last_sent >= cooldown if cooldown else last_sent < local_day_bounds(now)[0]
@@ -994,7 +1006,7 @@ class FocusGuardDaemon:
                 if _close_window(self.active_address, self.active_pid):
                     self.last_close_at[close_key] = now
                     # Opened again on time earned since, it warns before it closes again.
-                    self._forget_warnings(self._rule_key(matched))
+                    self._forget_notes(limit_key, "warn-")
 
         next_wakeup = decision["next_wakeup_sec"]
         if app_ovr_wakeup is not None:

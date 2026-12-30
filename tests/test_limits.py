@@ -56,5 +56,55 @@ class TestTheRightWindow(LimitCase):
             self.assertEqual(self.closed(desk), ["steam"])
 
 
+class TestLimitsWithoutAnId(LimitCase):
+    BLOCK = {"name": "No games", "matchType": "group", "pattern": "playing", "mode": "block"}
+
+    def removal(self, desk: Desk) -> None:
+        """A film counts as watching, until that label is removed and its time counts as playing."""
+        desk.use("mpv", "Film", 10).do("override", group="watching").wait(10)
+        desk.edit(lambda cfg: focusguard_core.edit_labels(cfg, {"op": "remove", "key": "watching", "into": "playing"}))
+        self.assertIn("closes in 5 min", desk.said()[-1].text)
+
+    def test_a_block_renamed_during_its_wait_still_waits(self) -> None:
+        for how in ("reload", "restart"):
+            with self.subTest(how), Desk(self.BLOCK) as desk:
+                self.removal(desk)
+                desk.wait(60)
+                desk.edit(lambda cfg: cfg["limits"][0].update(name="Not now"), reload=how == "reload")
+                if how == "restart":
+                    desk.restart()
+                desk.wait(200)
+                self.assertEqual(desk.closed(), [])
+                desk.wait(60)
+                self.assertNear(desk.closed()[0], 320)
+
+    def test_a_wait_saved_under_the_old_name_is_kept(self) -> None:
+        with Desk(self.BLOCK) as desk:
+            self.removal(desk)
+            daemon = desk.daemon
+            daemon.label_from["No games"] = daemon.label_from.pop("block:group:playing")  # as 1.8.1 saved it
+            desk.restart()
+            desk.wait(200)
+            self.assertEqual(desk.closed(), [])
+
+    def test_limits_that_look_alike_each_speak_for_themselves(self) -> None:
+        day, evening = {"start": "09:00", "end": "17:00"}, {"start": "17:00", "end": "23:00"}
+        for ids in ({}, {"id": "g"}):
+            with self.subTest(ids=ids), Desk(
+                {**ids, **self.LIMIT, "schedule": day}, {**ids, **self.LIMIT, "schedule": evening}, start="16:30"
+            ) as desk:
+                desk.use("steam", seconds=700)
+                self.assertNear(desk.closed()[0], 600)
+                desk.use("editor", seconds=1200)
+                evening_at = desk.at
+                desk.use("steam", seconds=290)
+                self.assertEqual(desk.closed(since=evening_at), [], "nothing was said about the limit for the evening")
+                self.assertIn("closes in 5 min", desk.said(since=evening_at)[0].text)
+                desk.wait(20)
+                self.assertEqual(len(desk.closed(since=evening_at)), 1)
+
+    LIMIT = {"name": "Games", "pattern": "^steam$", "dailyMinutes": 10}
+
+
 if __name__ == "__main__":
     unittest.main()
