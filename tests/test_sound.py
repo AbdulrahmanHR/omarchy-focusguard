@@ -54,7 +54,7 @@ class SoundCase(unittest.TestCase):
 class ProfileTests(SoundCase):
     def test_built_in_profiles_are_complete(self) -> None:
         found = sound.profiles()
-        self.assertEqual([p["id"] for p in found], ["gentle", "airplane"])
+        self.assertEqual([p["id"] for p in found], ["gentle", "airplane", "documentary", "military"])
         for profile in found:
             self.assertEqual(set(profile), {"id", "name", "description", "custom"})
             self.assertTrue(profile["name"] and profile["description"])
@@ -78,7 +78,7 @@ class ProfileTests(SoundCase):
         self.add("other files", "song.wav", "break.mp3")
         self.add(".hidden", "break.wav")
         (self.custom / "file.wav").write_bytes(b"x")
-        self.assertEqual([p["id"] for p in sound.profiles()], ["gentle", "airplane", "My sounds", "rain"])
+        self.assertEqual([p["id"] for p in sound.profiles()], ["gentle", "airplane", "documentary", "military", "My sounds", "rain"])
         self.assertEqual(
             self.custom_profiles()["rain"],
             {"id": "rain", "name": "Rain on a tent", "description": "Soft", "custom": True},
@@ -88,7 +88,7 @@ class ProfileTests(SoundCase):
     def test_a_custom_profile_cannot_replace_a_built_in_one(self) -> None:
         self.add("gentle", "break.wav")
         self.add("airplane", "break.wav")
-        self.assertEqual([(p["id"], p["custom"]) for p in sound.profiles()], [("gentle", False), ("airplane", False)])
+        self.assertEqual([(p["id"], p["custom"]) for p in sound.profiles()], [("gentle", False), ("airplane", False), ("documentary", False), ("military", False)])
         self.assertEqual(sound.sound_path("break").parent, sound.SOUNDS_DIR / "gentle")
 
     def test_a_broken_profile_json_falls_back_to_the_folder_name(self) -> None:
