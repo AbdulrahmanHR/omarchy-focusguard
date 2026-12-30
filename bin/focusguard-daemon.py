@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import uuid
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -70,10 +71,16 @@ STATUS_REFRESH_SECONDS = 60.0
 FOCUS_SESSION = " focus session"
 # How long a window stays open when its limit is reached without a warning before.
 CLOSE_GRACE_SECONDS = 300.0
+# The same for a window that was given those minutes a moment ago: enough to save, too little to go on with.
+AGAIN_SECONDS = 60.0
 # If time was given back since a limit last warned, it warns once more this long before it closes a window.
 LAST_CALL_SECONDS = 60.0
+# A warning that leaves less than this comes too late, so the window stays open longer.
+REACT_SECONDS = 45.0
 # How long before the same warning may be sent again.
 REPEAT_SECONDS = 900.0
+# What the user was told holds for this long, whatever is renamed, labelled, or switched off and on again.
+STANDS_SECONDS = 1800.0
 # How long a reminder of a used-up limit is remembered over a restart: a day, even one with an extra hour.
 REMINDED_SECONDS = 90000.0
 # This much time earned or given back is worth a new warning.
@@ -301,10 +308,6 @@ class FocusGuardDaemon:
         self.active_activity: Optional[str] = None
         self.overrides_by_key: Dict[str, str] = {}
         self.app_overrides: Dict[str, Tuple[str, float]] = {}
-        # App whose session ended -> what it counted as, until a limit has made up for the surprise.
-        self.sessions_over: Dict[str, str] = {}
-        # Block -> windows it covers since something ended by itself, and from when it may close each.
-        self.let_in: Dict[str, Dict[str, float]] = {}
         self.last_status_ts = 0.0
         self._desktop_apps = DesktopApps()
         self._known_apps: Dict[str, Optional[str]] = {}  # what looking up each app found while this runs
@@ -329,21 +332,42 @@ class FocusGuardDaemon:
 
         self.span_start_ts = time.time()
         self.snoozed_until: Dict[str, float] = {}
-        # Limit -> when the user last heard of it, and from when it may close windows.
+        # What the user knows about each closing limit; see _closes_in(). All of it is saved with the
+        # timers, and the limits go by the names _limit_keys() gives them.
+        # Limit -> when the user was last told about it, and from when it may close windows.
         self.close_from: Dict[str, Tuple[float, float]] = {}
         # Limit -> seconds it was given back since then, by work, a setting, a label, or midnight.
         self.given_back: Dict[str, float] = {}
+        # Limit -> when it last said that it closes a window, or closed one.
+        self.heard_at: Dict[str, float] = {}
+        # Limits told about before some label changed. That counts for as long as STANDS_SECONDS.
+        self.outdated: Dict[str, bool] = {}
+        # Limit -> whether it was in force at the last look, and when it was last running out.
+        self.in_force: Dict[str, bool] = {}
+        self.ran_at: Dict[str, float] = {}
+        # Limit -> when it was last looked at; for the day's minutes and for the chill bank, what was
+        # left and whether it was running out.
+        self.limit_left: Dict[str, Tuple[float, Dict[str, Tuple[float, bool]]]] = {}
         # Block that a change of labels may have moved windows into -> NOT_TOLD until the user has
         # heard of it, and then from when it may close them.
         self.label_from: Dict[str, float] = {}
-        # Limit -> when it was last looked at; for the day's minutes and for the chill bank, what was
-        # left and whether it was running out; and whether it may close the window in front.
-        self.limit_left: Dict[str, Tuple[float, Dict[str, Tuple[float, bool]], bool]] = {}
+        # Block -> windows that were open before it covered them, and from when it may close each.
+        self.let_in: Dict[str, Dict[str, float]] = {}
+        # Window that was in front -> a sum of each title it had, the latest last -> the limits that covered
+        # it then, and as what ("timer", "block") if in force; None if it was open before anybody looked.
+        self.seen: Dict[str, Dict[str, Optional[Dict[str, str]]]] = {}
+        # App whose session ended -> what it counted as, until a limit has made up for the surprise.
+        self.sessions_over: Dict[str, str] = {}
+        # Window that was said to close in five minutes -> by which limit, and when those are over.
+        self.open_until: Dict[str, Dict[str, float]] = {}
+        # Limit -> the change (when it was) that brought windows into it, for which it last left five
+        # minutes. Under "", the latest change of a label, a setting, or a session.
+        self.brought_by: Dict[str, float] = {}
+        self.chosen = ""  # the window the user has just labelled
         self.limit_keys: Dict[int, str] = {}  # what each limit in the config is remembered under
         self._restored: set = set()  # limits not looked at since the restart
         self.limits_moved = False
         self.history_version = self.store.conn.execute("PRAGMA data_version").fetchone()[0]
-        self.open_until: Dict[str, float] = {}  # window said to close in five minutes -> when those are over
         self.last_notify_at: Dict[str, float] = {}
         self.last_close_at: Dict[str, float] = {}
         self.least_left: Dict[str, float] = {}
@@ -391,6 +415,7 @@ class FocusGuardDaemon:
         ]
         for app_key in expired:
             self.sessions_over[app_key] = self.app_overrides.pop(app_key)[0]
+            self.brought_by[""] = now
         return expired
 
     def _sync_expired_app_overrides(self, now_ts: Optional[float] = None) -> bool:
@@ -440,7 +465,7 @@ class FocusGuardDaemon:
         now = now_ts if now_ts is not None else time.time()
         focusing = self.coach.phase == "focus"
         if self._was_focusing and not focusing:
-            self.sessions_over[FOCUS_SESSION] = "work"
+            self.sessions_over[FOCUS_SESSION], self.brought_by[""] = "work", now
         self._was_focusing = focusing
         self.ml_model.refresh()  # The Dashboard and CLI teach too.
         self._look_up_app()
@@ -541,7 +566,7 @@ class FocusGuardDaemon:
             if self.pending_window is not None:
                 self.pending_window["seenAt"] = self.pending_window["firstSeenAt"] = now
             self.presence.look_soon(now)
-            self.limit_left.update({k: (then + slept, *was) for k, (then, *was) in self.limit_left.items()})
+            self.limit_left.update({k: (then + slept, parts) for k, (then, parts) in self.limit_left.items()})
             if not self.is_afk:  # else it is all put off on coming back
                 self._put_off_closing(now - slept, now)
         return self._coach_tick(now, mono)
@@ -577,15 +602,17 @@ class FocusGuardDaemon:
         """What limits said after this was said to an empty chair, so it has to be said again."""
         for key in [k for k, (told, _) in self.close_from.items() if told > since]:
             del self.close_from[key]
-        for deadlines in (self.label_from, *self.let_in.values()):
-            deadlines.update({k: NOT_TOLD for k, at in deadlines.items() if at - CLOSE_GRACE_SECONDS > since})
-        for window in [w for w, until in self.open_until.items() if until - CLOSE_GRACE_SECONDS > since]:
-            del self.open_until[window]
+            for waits in self.open_until.values():
+                waits.pop(key, None)
+            windows = self.let_in.get(key, {})
+            windows.update({window: NOT_TOLD for window, at in windows.items() if at > since})
+            if self.label_from.get(key, 0.0) > since:
+                self.label_from[key] = NOT_TOLD
 
     def _put_off_closing(self, since: float, until: float) -> None:
         """Nobody could save anything in this time, so what was left of the time to do so is still left."""
         self.close_from.update({k: (told, at + until - since) for k, (told, at) in self.close_from.items() if at > since})
-        for deadlines in (self.label_from, self.open_until, *self.let_in.values()):
+        for deadlines in (self.label_from, *self.open_until.values(), *self.let_in.values()):
             deadlines.update({k: at + until - since for k, at in deadlines.items() if at > since})
 
     def _store_away(self, since: float, until: float) -> None:
@@ -619,6 +646,9 @@ class FocusGuardDaemon:
             self.span_start_ts = now
             self._connect_hyprland()
             return
+        self.in_force.update(dict.fromkeys(self.in_force, False))
+        for titles in self.seen.values():
+            titles.update({title: dict.fromkeys(covering or (), "") for title, covering in titles.items()})
         self.coach.switch_off(now)
         self.gamepads.close()
         self.is_afk, self.last_presence = False, ("active", "input")
@@ -640,22 +670,36 @@ class FocusGuardDaemon:
         self.active_address = self._latest_address = _bare_address(address)
         self.active_app, self.active_title = app, self._redact(app, title, self.active_address)
         self._refresh_classification()
+        if app or title:
+            self.seen.setdefault(self._window(), {self._title_sum(): None})
+
+    def _title_sum(self) -> str:
+        """Enough to know a title again, without keeping the title."""
+        return str(zlib.crc32(self.active_title.encode("utf-8", "replace")))
+
+    def _view(self) -> Tuple[str, str, str, str, Optional[str]]:
+        """What the window in front is and counts as, as rule_matches() asks for it."""
+        return self.active_app, self.active_title, self.active_category, self.active_group, self.active_activity
+
+    def _window(self) -> str:
+        return self.active_address or self.active_app or "active"
 
     def _store_every(self) -> float:
         return AWAY_STORE_SECONDS if self.is_afk else STATUS_REFRESH_SECONDS
 
     def _stop_the_clock(self, now: float) -> None:
         """No limit was running out up to now, whatever was in front."""
-        for key, (_, parts, covers) in self.limit_left.items():
-            self.limit_left[key] = (now, {name: (left, False) for name, (left, _) in parts.items()}, covers)
+        for key, (_, parts) in self.limit_left.items():
+            self.limit_left[key] = (now, {name: (left, False) for name, (left, _) in parts.items()})
 
     def _keep_timers(self) -> None:
         """Hand the coach the other running timers, which it saves with its own."""
         self.coach.extra = {
             "snoozed": self.snoozed_until, "overrides": self.app_overrides, "notified": self.last_notify_at,
-            "closeFrom": self.close_from, "givenBack": self.given_back, "limitLeft": self.limit_left, "leastLeft": self.least_left,
-            "openUntil": self.open_until, "sessionsOver": self.sessions_over, "letIn": self.let_in,
-            "labelFrom": self.label_from, "labels": self.config.get("activities"),
+            "closeFrom": self.close_from, "givenBack": self.given_back, "outdated": self.outdated, "inForce": self.in_force,
+            "heardAt": self.heard_at, "ranAt": self.ran_at, "limitLeft": self.limit_left, "leastLeft": self.least_left, "openUntil": self.open_until,
+            "broughtBy": self.brought_by, "sessionsOver": self.sessions_over, "letIn": self.let_in, "labelFrom": self.label_from, "seen": self.seen,
+            "labels": self.config.get("activities"),
         }
 
     def _restore_timers(self, now: float) -> None:
@@ -671,58 +715,65 @@ class FocusGuardDaemon:
             self.least_left.update({str(k): float(v) for k, v in extra.get("leastLeft", {}).items()})
             if "givenBack" in extra:  # Until 1.8.1 a limit could count as told without a word: tell the user again.
                 self.close_from.update({str(k): (float(told), float(at)) for k, (told, at) in extra.get("closeFrom", {}).items()})
-                self.given_back.update({str(k): float(v) for k, v in extra["givenBack"].items()})
-                self.limit_left.update({
-                    str(k): (float(then), {str(n): (float(left), False) for n, (left, _) in parts.items()}, bool(covers))
-                    for k, (then, parts, covers) in extra.get("limitLeft", {}).items()
-                })
-                self._restored = set(self.limit_left)
-            self.open_until.update({str(k): float(until) for k, until in extra.get("openUntil", {}).items()})
+            for kept, name, kind in (
+                (self.given_back, "givenBack", float), (self.outdated, "outdated", bool), (self.in_force, "inForce", bool),
+                (self.ran_at, "ranAt", float), (self.heard_at, "heardAt", float), (self.sessions_over, "sessionsOver", str),
+                (self.brought_by, "broughtBy", float),
+            ):
+                kept.update({str(k): kind(v) for k, v in extra.get(name, {}).items()})
+            self.limit_left.update({
+                str(k): (float(then), {str(n): (float(left), False) for n, (left, _) in parts.items()})
+                for k, (then, parts) in extra.get("limitLeft", {}).items()
+            })
+            self._restored = set(self.limit_left)
+            for kept, name in ((self.let_in, "letIn"), (self.open_until, "openUntil")):
+                kept.update({str(k): {str(w): float(at) for w, at in waits.items()} for k, waits in extra.get(name, {}).items()})
+            self.seen.update({
+                str(w): {str(t): None if covering is None else {str(k): str(v) for k, v in covering.items()} for t, covering in titles.items()}
+                for w, titles in extra.get("seen", {}).items()
+            })
             self.label_from.update({str(k): float(at) for k, at in extra.get("labelFrom", {}).items()})
-            for rule in self.config.get("limits") or []:  # Until 1.8.1 a limit without an id was kept under its name.
-                if isinstance(rule, dict) and not rule.get("id") and rule.get("name") in self.label_from:
+            for rule in self._limits():  # Until 1.8.1 a limit without an id was kept under its name.
+                if not rule.get("id") and rule.get("name") in self.label_from:
                     self.label_from.setdefault(self._limit_keys()[id(rule)], self.label_from[rule["name"]])
-            self.sessions_over.update({str(k): str(label) for k, label in extra.get("sessionsOver", {}).items()})
-            self.let_in.update({str(k): {str(w): float(at) for w, at in windows.items()} for k, windows in extra.get("letIn", {}).items()})
             self.app_overrides.update({str(k): (str(g), float(t)) for k, (g, t) in extra.get("overrides", {}).items()})
             self._prune_app_overrides(now)  # Some ended while this was not running.
         except (AttributeError, TypeError, ValueError):
             pass
-        self._warn_again_after_labels(extra.get("labels"))  # They may have changed while this was not running.
+        self._warn_again_after_labels(extra.get("labels"), now)  # They may have changed while this was not running.
         self._keep_timers()
 
-    def _warn_again_after_labels(self, before: Any) -> None:
+    def _warn_again_after_labels(self, before: Any, now: Optional[float] = None) -> bool:
         """If any label counts as another than it did, no earlier warning lets a limit close a window.
 
         Kept with the timers, so it holds until the user has heard of it, over a restart too.
         """
         after = self.config.get("activities")
         if before == after:
-            return
+            return False
         old, new = Labels(before), Labels(after)
         # A label that is new since then used to count as nothing but itself.
         if all((old.resolve(a) if a in old.group else a) == new.resolve(a) for a in new.group) and all(
             new.group.get(a) == group for a, group in old.group.items()
         ):
-            return  # Only added or renamed, which brings nothing into a limit.
+            return False  # Only added or renamed, which brings nothing into a limit.
         limit_keys = self._limit_keys()
-        for rule in self.config.get("limits", []):
-            if not isinstance(rule, dict):
-                continue
+        for rule in self._limits():
             key, by_label = limit_keys[id(rule)], rule.get("matchType") == "group"
             if rule.get("mode") == "block":
                 if by_label:
                     self.label_from[key] = NOT_TOLD
             elif by_label or key in self.close_from:
-                self._tell_again(key)
+                self._tell_again(key, now if now is not None else time.time())
+        return True
 
-    def _limit_keys(self) -> Dict[int, str]:
+    def _limit_keys(self, limits: Any = None) -> Dict[int, str]:
         """Under which name to remember each limit in the config: its id, or what it covers if it was written without one.
 
         Never its name, or renaming it would lose what the user was promised.
         Limits that share an id are told apart by what they cover.
         """
-        rules = [rule for rule in self.config.get("limits") or [] if isinstance(rule, dict)]
+        rules = self._limits() if limits is None else [rule for rule in limits if isinstance(rule, dict)]
         covers = [f"{rule.get('mode')}:{rule.get('matchType')}:{rule.get('pattern')}" for rule in rules]
         names = [str(rule.get("id") or what) for rule, what in zip(rules, covers)]
         keys: Dict[int, str] = {}
@@ -734,6 +785,22 @@ class FocusGuardDaemon:
                 key = f"{key}#{copies}"
             keys[id(rule)] = key
         return keys
+
+    def _follow_limits(self, before: Any) -> None:
+        """A limit that was written without an id, and now covers something else or got an id, is still that limit."""
+        old = list(self._limit_keys(before if isinstance(before, list) else []).values())
+        new = list(self._limit_keys().values())
+        if len(old) != len(new):
+            return
+        for was, now_is in zip(old, new):
+            if was in new or now_is in old:
+                continue
+            for kept in (self.close_from, self.given_back, self.heard_at, self.outdated, self.in_force, self.ran_at, self.limit_left, self.label_from,
+                         self.brought_by, self.let_in, self.least_left, *self.open_until.values(), *(covering for titles in self.seen.values() for covering in titles.values() if covering)):
+                if was in kept:
+                    kept[now_is] = kept.pop(was)
+            for note in [n for n in self.last_notify_at if n.rpartition("|")[0] == was]:
+                self.last_notify_at[f"{now_is}|{note.rpartition('|')[2]}"] = self.last_notify_at.pop(note)
 
     def _forget_notes(self, limit_key: str, *kinds: str) -> None:
         """Forget that these notices about a limit were sent: "warn-", "exceeded-closing", or all of them."""
@@ -851,98 +918,154 @@ class FocusGuardDaemon:
         return True
 
     def _watch_limits(self, now: float, pb: Dict[str, Any], used: Callable[[Dict[str, Any]], float]) -> None:
-        """Follow the time left on every closing limit, whatever is in front.
+        """Follow every closing limit, whatever is in front: what it has left, and whether what the user heard still holds.
 
-        Two things make what the user was told out of date, and they have to
-        hear of the limit again before it closes a window. Time given back is
-        added up in given_back. A label or a setting that has just used up a
-        limit, or let it close the window in front, is a surprise; so is any
-        label from the Dashboard, which may be about a window that is not in
-        front. The daemon also moves time itself, as when it dates an absence
-        back; that only takes away what was given back.
+        It does not once time was given back, which is added up in
+        given_back; once a label or a setting took time from the limit all at
+        once; and for a window that was open before the limit covered it. The
+        user has to hear of the limit again then, before it closes a window.
+        Nothing else buys more time, whatever is renamed, labelled, or
+        switched. The daemon moves time itself too, as when it dates an
+        absence back; that only takes away what was given back.
         """
         # Changes when the Dashboard or the command line wrote to the history.
         version = self.store.conn.execute("PRAGMA data_version").fetchone()[0]
         relabelled = version != self.history_version
         moved = self.limits_moved or relabelled
         self.limits_moved, self.history_version = False, version
-        self.limit_keys, known = self._limit_keys(), set()
-        self._make_up_for_sessions()
-        enforce = self.config.get("enforcementMode", "enforce") == "enforce"
-        for rule in self.config.get("limits", []) if enforce else []:
+        if moved:
+            self.brought_by[""] = now
+        if relabelled:
+            self.outdated.update(dict.fromkeys(self.close_from, True))
+        self.limit_keys = self._limit_keys()
+        ended = self._ended_sessions()
+        window = self._window() if self.active_app or self.active_title else ""
+        title, titles, covering = self._title_sum(), self.seen.get(window, {}), {}
+        with_this_title, latest = titles.get(title), next(reversed(titles.values()), {})
+        known = set()
+        for rule in self._limits():
+            key = self.limit_keys[id(rule)]
             try:
-                if not rule.get("enabled", False) or rule.get("mode") != "timer" or rule.get("action") != "close":
+                in_force = self._is_in_force(rule, now)
+                self._note_force(key, in_force, now)
+                matches = rule_matches(rule, *self._view())
+                covers = bool(window) and matches and self._may_close(rule)
+                came = began = False
+                closes = rule.get("mode") in ("timer", "block") and rule.get("action") == "close"
+                if covers:
+                    covering[key] = rule["mode"] if in_force else ""
+                if covers and closes:
+                    over = [app for app, view in ended.items() if not rule_matches(rule, self.active_app, self.active_title, *view)]
+                    for app in over:
+                        self.sessions_over.pop(app, None)
+                    came = bool(over) or with_this_title is not None and key not in with_this_title
+                    began = in_force and (latest is None or latest.get(key, rule["mode"]) != rule["mode"])
+                if not closes and not self._heard_lately(key, now):
                     continue
-                if not is_in_schedule(rule.get("schedule"), _dt.datetime.fromtimestamp(now)):
+                if rule.get("mode") == "block":
+                    if window == self.chosen and not self.is_afk:
+                        came = False  # They said themselves, just now, that this is what it is.
+                    if came or began:
+                        self._let_in(key, window, now)
+                    continue
+                if not in_force and not self._heard_lately(key, now):
                     continue
                 daily = float(rule.get("dailyMinutes", 0) or 0) * 60.0
                 uses_bank = bool(rule.get("usePlayBank", False)) and bool(pb["enabled"])
-                matches = rule_matches(
-                    rule, self.active_app, self.active_title, self.active_category, self.active_group, self.active_activity
-                )
                 parts: Dict[str, Tuple[float, bool]] = {}
-                # Below zero on purpose: more time moved into a used-up limit is news too.
                 if daily > 0 or not uses_bank:
                     parts["day"] = (daily - used(rule), matches and not self.is_afk)
             except (AttributeError, TypeError, ValueError):
                 continue  # Written by hand with a mistake in it.
             if uses_bank:
                 parts["bank"] = (pb["earned_sec"] - pb["used_sec"], self.active_group == "play" and not self.is_afk)
-            left, covers = min(part[0] for part in parts.values()), matches and self._may_close(rule)
-            key = self.limit_keys[id(rule)]
+            left = min(part[0] for part in parts.values())
             known.add(key)
 
             before = self.limit_left.get(key)
-            self.limit_left[key] = (now, parts, covers)
+            self.limit_left[key] = (now, parts)
+            surprise = came
             if before is None or before[1].keys() != parts.keys():
-                surprise = moved and not self._heard_today(key, now)
+                surprise = surprise or moved and not self._heard_today(key, now)
             else:
-                then, were, could_cover = before
+                then, were = before
                 expected = min(had - self._ran(then, now, ran, parts[name][1]) for name, (had, ran) in were.items())
-                # A limit that is still used up was given nothing.
-                gained = min(left - expected, 0.0) or max(0.0, left) - max(0.0, expected)
-                surprise = relabelled or moved and (left < expected - LIMIT_JUMP_SECONDS or (covers and not could_cover))
-                if key in self._restored:  # What was used in the last seconds before a restart may not have been noted.
-                    surprise, gained = surprise or left < expected - STATUS_REFRESH_SECONDS, max(0.0, gained)
-                self.given_back[key] = max(0.0, self.given_back.get(key, 0.0) + gained)
+                gained = max(0.0, left) - max(0.0, expected)  # A limit that is still used up was given nothing.
+                if left < expected:  # What is taken again was only given if it was still there to take.
+                    gained = -min(expected - left, max(0.0, min(had for had, _ in were.values())))
+                # What was used in the last seconds before a restart may not have been noted.
+                restored = key in self._restored
+                lost = max(0.0, expected) - max(0.0, left)
+                surprise = surprise or (moved or restored) and lost > (STATUS_REFRESH_SECONDS if restored else LIMIT_JUMP_SECONDS)
+                self.given_back[key] = max(0.0, self.given_back.get(key, 0.0) + (max(0.0, gained) if restored else gained))
+            if left > 0 and self._heard_today(key, now) and (
+                key in self._restored or matches and now - self.ran_at.get(key, now) > REPEAT_SECONDS
+            ):
+                # Back after a while, or after a restart that may have lost a minute of use: what is left needs a word of its own.
+                del self.close_from[key]
+            if matches and not self.is_afk:
+                self.ran_at[key] = now
             self._restored.discard(key)
             if surprise and left < CLOSE_GRACE_SECONDS:
-                self._tell_again(key)
-        for key in [k for k, (told, _) in self.close_from.items() if told == NOT_TOLD and k in self.limit_keys.values()]:
-            known.add(key)  # Still to be told when it is on again.
-        for kept in (self.limit_left, self.close_from, self.given_back):
+                self._tell_again(key, now)
+        for kept in (self.limit_left, self.given_back):
             for key in [k for k in kept if k not in known]:
-                del kept[key]  # Off, or only reminding: if it closes again later, that is news.
+                del kept[key]
+        self.chosen = ""
+        if window:
+            self.seen.pop(window, None)
+            titles.pop(title, None)
+            self.seen[window] = titles
+            titles[title] = covering
+            for known_ones, most in ((self.seen, 100), (titles, 20)):
+                while len(known_ones) > most:
+                    del known_ones[next(iter(known_ones))]
 
-    def _make_up_for_sessions(self) -> None:
-        """The window in front may have counted as something else until a session ended, on its own or behind the user's back.
+    def _limits(self) -> List[Dict[str, Any]]:
+        return [rule for rule in self.config.get("limits") or [] if isinstance(rule, dict)]
 
-        A limit that covers it only since then has to be heard of again before it closes it.
+    def _is_in_force(self, rule: Dict[str, Any], now: float) -> bool:
+        """Whether this limit closes windows now, once it is used up."""
+        return (
+            self.config.get("enforcementMode", "enforce") == "enforce" and bool(rule.get("enabled", False))
+            and rule.get("mode") in ("timer", "block") and rule.get("action") == "close"
+            and is_in_schedule(rule.get("schedule"), _dt.datetime.fromtimestamp(now))
+        )
+
+    def _note_force(self, limit_key: str, in_force: bool, now: float) -> None:
+        """Follow which limits are in force, by the clock or a switch.
+
+        One that comes back soon goes on where it was, or switching it off and
+        on would buy five minutes each time.
         """
-        app, window = self.active_app.strip().lower(), self.active_address or self.active_app
-        counted_as = []
+        came_back = in_force and self.in_force.get(limit_key) is False
+        self.in_force[limit_key] = in_force
+        if came_back:
+            self.brought_by[""] = now
+        if came_back and not self._heard_lately(limit_key, now) and self.close_from.get(limit_key, (NOT_TOLD, 0.0))[0] != NOT_TOLD:
+            del self.close_from[limit_key]
+
+    def _heard_lately(self, limit_key: str, now: float) -> bool:
+        """Whether this limit said not long ago that it closes a window, or closed one."""
+        return now - self.heard_at.get(limit_key, 0.0) < STANDS_SECONDS
+
+    def _ended_sessions(self) -> Dict[str, Tuple[str, str, Optional[str]]]:
+        """What the window in front may have counted as until a session ended: category, group, activity."""
+        ended = {}
+        app = self.active_app.strip().lower()
         if app in self.sessions_over:
-            label = self.sessions_over[app]
-            group = normalize_group(label) or "neutral"
-            counted_as.append((app, (self._app_override_category(group), group, normalize_activity(label))))
+            group = normalize_group(self.sessions_over[app]) or "neutral"
+            ended[app] = (self._app_override_category(group), group, normalize_activity(self.sessions_over[app]))
         if FOCUS_SESSION in self.sessions_over and self.active_reason.get("unsure"):
-            counted_as.append((FOCUS_SESSION, ("Focus > Focus Session", "work", None)))
-        for over, view in counted_as:
-            for rule in self.config.get("limits") or []:
-                try:
-                    if rule.get("mode") not in ("timer", "block") or rule.get("action") != "close":
-                        continue
-                    covers = rule_matches(rule, self.active_app, self.active_title, self.active_category, self.active_group, self.active_activity)
-                    if not covers or not self._may_close(rule) or rule_matches(rule, self.active_app, self.active_title, *view):
-                        continue
-                except (AttributeError, TypeError, ValueError):
-                    continue  # Written by hand with a mistake in it.
-                key = self.limit_keys[id(rule)]
-                self.sessions_over.pop(over, None)
-                if rule["mode"] == "block":
-                    self.let_in.setdefault(key, {})[window] = NOT_TOLD
-                else:
-                    self._tell_again(key)
+            ended[FOCUS_SESSION] = ("Focus > Focus Session", "work", None)
+        return ended
+
+    def _let_in(self, limit_key: str, window: str, now: float) -> None:
+        """A block covers a window that was open before, so the user has to be told. A wait that is still on goes on."""
+        self._forget_notes(limit_key, "blocked-closing")
+        windows = self.let_in.setdefault(limit_key, {})
+        if windows.get(window, 0.0) <= now + REACT_SECONDS:
+            windows[window] = NOT_TOLD
 
     def _ran(self, then: float, now: float, ran: bool, runs: bool) -> float:
         """Seconds a limit was running out since the last look. The window in front may have changed in between."""
@@ -957,31 +1080,32 @@ class FocusGuardDaemon:
             _, pb = self._today_summary_with_live(now)
             self._watch_limits(now, pb, lambda r: self._rule_used_with_live(r, now))
 
-    def _tell_again(self, limit_key: str) -> None:
-        """What the user heard about this limit is out of date: warn at once, and leave five minutes."""
-        self.close_from[limit_key] = (NOT_TOLD, 0.0)
+    def _tell_again(self, limit_key: str, now: float) -> None:
+        """What the user heard about this limit is out of date, so it has to be said again. A wait that is still on goes on."""
         self._forget_notes(limit_key, "warn-", "exceeded-closing")
+        if not self._is_told(limit_key, now) or self.open_until.get(self._window(), {}).get(limit_key, 0.0) <= now + REACT_SECONDS:
+            self.close_from[limit_key] = (NOT_TOLD, 0.0)
 
     def _heard_today(self, limit_key: str, now: float) -> bool:
         return local_day_bounds(now)[0] <= self.close_from.get(limit_key, (0.0, 0.0))[0] <= now
 
     def _is_told(self, limit_key: str, now: float) -> bool:
         """Whether the user knows this limit is about to close windows: told today, and given nothing back since."""
-        return self._heard_today(limit_key, now) and self.given_back.get(limit_key, 0.0) <= LIMIT_JUMP_SECONDS
+        return (
+            self._heard_today(limit_key, now) and self.given_back.get(limit_key, 0.0) <= LIMIT_JUMP_SECONDS
+            and (limit_key not in self.outdated or self._heard_lately(limit_key, now))
+        )
 
     def _may_close_from(self, limit_key: str, now: float, wait: float) -> float:
         """The user is being told about this limit now. Returns from when it may close windows: after this wait.
 
         Only call this together with sending the notice. What an earlier one
-        promised still holds, and a surprise always leaves five minutes.
+        promised still holds.
         """
         told, close_from = self.close_from.get(limit_key, (0.0, 0.0))
-        if told == NOT_TOLD:
-            wait = CLOSE_GRACE_SECONDS
-        elif not self._heard_today(limit_key, now):
-            wait = max(wait, LAST_CALL_SECONDS)
         close_from = max(close_from if told <= now else 0.0, now + min(CLOSE_GRACE_SECONDS, wait))
-        self.close_from[limit_key], self.given_back[limit_key] = (now, close_from), 0.0
+        self.close_from[limit_key], self.given_back[limit_key], self.heard_at[limit_key] = (now, close_from), 0.0, now
+        self.outdated.pop(limit_key, None)
         self.coach.save(now)  # so that a restart neither forgets nor repeats it
         return close_from
 
@@ -990,11 +1114,12 @@ class FocusGuardDaemon:
 
         Every close goes through here. No limit closes a window unless the
         user was told about that limit, for time not given back since, and
-        was left the time the notice promised.
+        was left the time the notice promised. A block closes a window as it
+        is opened, and tells the user first about one that was open before.
         """
         limit_key = self.limit_keys[id(rule)]
         if rule.get("mode") == "block":
-            close_from = self.let_in.get(limit_key, {}).get(self.active_address or self.active_app, 0.0)
+            close_from = self.let_in.get(limit_key, {}).get(self._window(), 0.0)
             if close_from != NOT_TOLD and self._only_by_removal(rule):
                 close_from = self.label_from.get(limit_key, 0.0)
         else:
@@ -1006,23 +1131,69 @@ class FocusGuardDaemon:
         raw = (self.active_activity,) if self.active_activity else ()
         return rule.get("matchType") == "group" and not group_rule_matches(rule.get("pattern"), self.active_group, raw)
 
-    def _start_wait(self, rule: Dict[str, Any], now: float) -> float:
-        """Five minutes before a used-up limit closes a window, told with the notice now being sent.
+    def _time_to_save(self, rule: Dict[str, Any], now: float) -> float:
+        """How long the window in front stays open after a notice that this limit closes it.
 
-        What is used meanwhile counts, so it has to be earned back before
-        there is any time left to be told about again: these minutes cannot
-        be had over and over.
+        Five minutes. What is used meanwhile counts, so it has to be earned
+        back before there is time to be told about again. But a window that
+        had them a moment ago gets one minute, and so does one that another
+        change brought into the limit a moment after the last: labels and
+        sessions, back and forth, must not keep it open.
         """
         limit_key = self.limit_keys[id(rule)]
-        if rule.get("mode") == "block":
-            windows, window = self.let_in.get(limit_key, {}), self.active_address or self.active_app
-            if window in windows:
-                windows[window] = now + CLOSE_GRACE_SECONDS
-            if self.label_from.get(limit_key) == NOT_TOLD:
-                self.label_from[limit_key] = now + CLOSE_GRACE_SECONDS
-            self.coach.save(now)
+        if self.given_back.get(limit_key, 0.0) > LIMIT_JUMP_SECONDS:
             return CLOSE_GRACE_SECONDS
-        return self._may_close_from(limit_key, now, CLOSE_GRACE_SECONDS) - now
+        again = self.open_until.get(self._window(), {}).get(limit_key, 0.0) > now - STANDS_SECONDS
+        if self._is_brought_in(rule) and limit_key in self.brought_by:
+            last = self.brought_by[limit_key]
+            again = again or last != self.brought_by.get("") and now - last < STANDS_SECONDS
+        return AGAIN_SECONDS if again else CLOSE_GRACE_SECONDS
+
+    def _is_brought_in(self, rule: Dict[str, Any]) -> bool:
+        """Whether the user has to be told because of a change, and not because of the time."""
+        return rule.get("mode") == "block" or self.close_from.get(self.limit_keys[id(rule)], (0.0, 0.0))[0] == NOT_TOLD
+
+    def _start_wait(self, rule: Dict[str, Any], now: float) -> float:
+        """Seconds before a used-up limit closes the window in front, told with the notice now being sent."""
+        limit_key, window, wait = self.limit_keys[id(rule)], self._window(), self._time_to_save(rule, now)
+        if wait == CLOSE_GRACE_SECONDS and self._is_brought_in(rule):
+            self.brought_by[limit_key] = self.brought_by.get("", now)
+        waits = {k: until for k, until in self.open_until.get(window, {}).items() if until > now - STANDS_SECONDS}
+        wait = max(wait, *(until - now for until in waits.values())) if waits else wait
+        for old in [w for w, others in self.open_until.items() if max(others.values(), default=0.0) <= now - STANDS_SECONDS]:
+            del self.open_until[old]
+        self.open_until[window] = {**waits, limit_key: now + wait}
+        if rule.get("mode") == "block":
+            if window in self.let_in.get(limit_key, {}):
+                self.let_in[limit_key][window] = now + wait
+            if self.label_from.get(limit_key) == NOT_TOLD:
+                self.label_from[limit_key] = now + wait
+        return self._may_close_from(limit_key, now, wait) - now
+
+    def _first_to_close(self, matches: List[Dict[str, Any]], warnings: List[float], now: float) -> Any:
+        """Of the limits about to close the window in front, the one that does it first, and in how many seconds.
+
+        It alone speaks: "closes in 5 min" about another one would be wrong,
+        and would put off what the user was promised. None if no limit closes it.
+        """
+        first: Any = None
+        for limit in matches:
+            rule = limit["matched_rule"]
+            if not limit["closes"] or not (limit["draining"] or limit["should_close"]) or self.snoozed_until.get(str(rule.get("id") or ""), 0.0) > now:
+                continue
+            soon = self._closes_in(rule, now) if limit["should_close"] else float(limit["remaining_sec"])
+            if soon is None or not limit["should_close"] and self._needs_time(rule, soon, now):
+                soon = max(soon or 0.0, self._time_to_save(rule, now))
+            elif not limit["should_close"] and not warnings and not self._is_told(self.limit_keys[id(rule)], now):
+                soon += CLOSE_GRACE_SECONDS  # It says so when it is used up.
+            if first is None or soon < first[1]:
+                first = (limit, soon)
+        return first
+
+    def _needs_time(self, rule: Dict[str, Any], left: float, now: float) -> bool:
+        """Whether a warning with this much time left has to come with more time to save."""
+        key = self.limit_keys[id(rule)]
+        return not self._is_told(key, now) and (left < REACT_SECONDS or self.close_from.get(key, (0.0, 0.0))[0] == NOT_TOLD)
 
     def _notify(
         self, decision: Dict[str, Any], warnings: List[float], now: float, closes_in: float = 0.0, first_told: bool = False
@@ -1034,9 +1205,12 @@ class FocusGuardDaemon:
         rule, status, left = decision["matched_rule"], decision["status"], float(decision["remaining_sec"] or 0.0)
         limit_key, will_close = self.limit_keys[id(rule)], decision["closes"]
         steps = sorted(m * 60.0 for m in warnings)
-        to_last_call = None
-        if steps and will_close and status in ("ok", "warn") and not self._is_told(limit_key, now):
-            to_last_call = left - min(LAST_CALL_SECONDS, steps[0])
+        if status in ("ok", "warn") and not decision["draining"]:
+            return None  # It is not running out.
+        told = self._is_told(limit_key, now)
+        if status == "warn" and will_close and told and left <= 2 * LIMIT_JUMP_SECONDS:
+            return None  # They know, and it is too late for another warning.
+        to_last_call = left - LAST_CALL_SECONDS if steps and will_close and status in ("ok", "warn") and not told else None
         if not decision["should_notify"] or 0.0 < closes_in < 2.0 and not first_told:  # that close to its time, it is on time
             return to_last_call if to_last_call and to_last_call > 0 else None
         if status == "warn":
@@ -1061,15 +1235,21 @@ class FocusGuardDaemon:
         if not (due or first_told or last_call):
             return to_last_call
         self.last_notify_at[f"{limit_key}|{buckets[-1]}"] = now
+        for step in steps if status == "warn" else []:
+            if step < left <= step + 10.0:  # The next one would come right after it.
+                self.last_notify_at[f"{limit_key}|warn-{step:g}"] = now
         if status == "warn" and will_close:
-            self._may_close_from(limit_key, now, left)
+            if self._needs_time(rule, left, now):
+                closes_in = max(left, self._start_wait(rule, now))
+                self.last_notify_at[f"{limit_key}|exceeded-closing"] = now
+            else:
+                self._may_close_from(limit_key, now, left)
         rule_name = str(rule.get("name") or rule.get("id") or "Limit")
         text = decision["reason"] or f"{rule_name} limit triggered"
         if closes_in > 0:
-            soon = f"{closes_in:.0f} seconds" if closes_in < 45.0 else f"{max(1, round(closes_in / 60))} min"
-            text = f"{rule_name} is {'blocked now' if status == 'blocked' else 'used up'}. This window closes in {soon}, so save your work."
-        elif status == "warn" and will_close and left < 45.0:
-            text = f"{rule_name} is nearly used up. This window closes in {max(1, round(left))} seconds, so save your work."
+            soon = f"{closes_in:.0f} seconds" if closes_in < REACT_SECONDS else f"{max(1, round(closes_in / 60))} min"
+            state = {"blocked": "blocked now", "warn": "nearly used up"}.get(status, "used up")
+            text = f"{rule_name} is {state}. This window closes in {soon}, so save your work."
         _send_notification(f"FocusGuard: {rule_name}", text, urgency=urgency)
         _play_sound("warn" if status == "warn" else "limit", self.config.get("coach"))
         return None
@@ -1116,45 +1296,27 @@ class FocusGuardDaemon:
         )
 
         next_wakeup, matches = decision["next_wakeup_sec"], decision["matches"]
-        window = self.active_address or self.active_app or "active"
-        closes_in, first_told = 0.0, decision["should_close"]
+        window, closes_in, first_told = self._window(), 0.0, False
+        first = self._first_to_close(matches, warnings, now) if decision["should_close"] or decision["closes"] and decision["status"] == "warn" else None
+        if first is not None:
+            decision, closes_in = first
         if decision["should_close"]:
-            # The first limit that may close the window does. If the user heard of none of them yet, it is told of one.
-            for limit in matches:
-                wait = self._closes_in(limit["matched_rule"], now) if limit["should_close"] else None
-                if wait is not None and (first_told or wait < closes_in):
-                    decision, closes_in, first_told = limit, wait, False
-            if first_told:
-                closes_in = self._start_wait(decision["matched_rule"], now)
-                for old in [w for w, until in self.open_until.items() if until <= now]:
-                    del self.open_until[old]
-                self.open_until[window] = now + closes_in
+            if self._closes_in(decision["matched_rule"], now) is None:
+                closes_in, first_told = self._start_wait(decision["matched_rule"], now), True
             else:  # "This window closes in 5 min" holds for every limit.
-                closes_in = max(closes_in, min(CLOSE_GRACE_SECONDS, self.open_until.get(window, 0.0) - now))
+                promised = max(self.open_until.get(window, {}).values(), default=0.0)
+                closes_in = max(closes_in, min(CLOSE_GRACE_SECONDS, promised - now))
             if closes_in < 0.5:
                 closes_in = 0.0  # Only rounding.
             else:
                 next_wakeup = min(closes_in, next_wakeup or closes_in)
+        else:
+            closes_in = 0.0
 
         matched = decision["matched_rule"]
         rule_id = str(matched.get("id") or "") if matched else ""
         rule_name = str(matched.get("name") or "") if matched else ""
         status = decision["status"]
-        rem = int(round(closes_in or decision["remaining_sec"] or 0.0))
-
-        if status == "warn" or closes_in > 0:
-            level = "warn"
-        elif status in ("exceeded", "blocked"):
-            level = "blocked"
-        else:
-            level = "none"
-
-        self.last_alert = {
-            "level": level,
-            "ruleId": rule_id,
-            "ruleName": rule_name,
-            "remainingSec": rem,
-        }
 
         for limit in matches:
             rule, left = limit["matched_rule"], float(limit["remaining_sec"] or 0.0)
@@ -1170,10 +1332,26 @@ class FocusGuardDaemon:
             last_call = self._notify(decision, warnings, now, closes_in, first_told)
             if last_call is not None:
                 next_wakeup = min(last_call, next_wakeup or last_call)
-            if decision["closes"] and status == "warn":
+            if decision["closes"] and not decision["should_close"]:
                 # A limit that only reminds, and is used up, is not silent meanwhile.
                 for limit in [m for m in matches if m["status"] in ("exceeded", "blocked") and not m["closes"]][:1]:
                     self._notify(limit, warnings, now)
+
+        if status == "warn" or closes_in > 0:
+            level = "warn"
+        elif status in ("exceeded", "blocked"):
+            level = "blocked"
+        else:
+            level = "none"
+        until_closed = float(closes_in or decision["remaining_sec"] or 0.0)
+        if status == "warn" and decision["closes"]:  # a warning that came late left more time than the limit has
+            until_closed = max(until_closed, self.open_until.get(window, {}).get(self.limit_keys[id(matched)], 0.0) - now)
+        self.last_alert = {
+            "level": level,
+            "ruleId": rule_id,
+            "ruleName": rule_name,
+            "remainingSec": int(round(until_closed)),
+        }
 
         if decision["should_close"] and closes_in <= 0:
             last_closed = self.last_close_at.get(window, 0.0)
@@ -1184,9 +1362,13 @@ class FocusGuardDaemon:
                     if (app, self._redact(app, title, address)) == (self.active_app, self.active_title):
                         self.active_address, self.active_pid = _bare_address(address), pid
                 if self.active_address and _close_window(self.active_address, self.active_pid):
-                    self.last_close_at[window] = now
+                    key = self.limit_keys[id(matched)]
+                    self.last_close_at[window] = self.heard_at[key] = now
+                    if key in self.close_from:
+                        self.close_from[key] = (self.close_from[key][0], 0.0)  # That wait is over.
+                    self.open_until.pop(window, None)
                     # Opened again on time earned since, it warns before it closes again.
-                    self._forget_notes(self.limit_keys[id(matched)], "warn-")
+                    self._forget_notes(key, "warn-")
                     self.coach.save(now)
 
         if app_ovr_wakeup is not None:
@@ -1555,7 +1737,7 @@ class FocusGuardDaemon:
             self.overrides_by_key.pop(f"addr:{addr}", None)
             self.private_windows.pop(_bare_address(addr), None)
             self.window_labels.pop(f"addr:{addr}", None)
-            for windows in (self.open_until, *self.let_in.values()):
+            for windows in (self.seen, self.open_until, *self.let_in.values()):
                 windows.pop(addr, None)
             if self.pending_window is not None and self.pending_window.get("address") == addr:
                 if self._awaits_address:
@@ -1623,12 +1805,19 @@ class FocusGuardDaemon:
             self._run_command(msg)
 
     def _load_config(self) -> None:
-        """Take over what the Dashboard saved. New rules count like labels: closing limits warn again."""
+        """Take over what the Dashboard saved. New rules count like labels: closing limits warn again.
+
+        Not after every change to the limits themselves: _watch_limits() sees
+        which one covers other windows, or has less time left than before.
+        """
         before = self.config
         self.config = ensure_config(self.config_path)
-        if any(before.get(k) != self.config.get(k) for k in ("categories", "studyKeywords", "limits", "playBank", "ml", "activities")):
-            self.history_version = -1
-            self._warn_again_after_labels(before.get("activities"))
+        changed = {k for k in ("categories", "studyKeywords", "limits", "playBank", "ml", "activities") if before.get(k) != self.config.get(k)}
+        if changed:
+            self._follow_limits(before.get("limits"))
+            by_label = self._warn_again_after_labels(before.get("activities"), time.time())
+            if by_label or changed & {"categories", "studyKeywords", "ml"}:
+                self.history_version = -1
             self._keep_timers()
         if before.get("warningsMinutes") != self.config.get("warningsMinutes"):
             self._keep_warnings_told(time.time())
@@ -1734,6 +1923,7 @@ class FocusGuardDaemon:
                 if undone:
                     self._rescore_today(now)
             else:
+                self.chosen = self._window()
                 # In a browser the choice is about this page, which the model
                 # remembers. Elsewhere it also holds for the whole window.
                 if not (can_learn and shows_pages(self.active_app)):
@@ -1776,6 +1966,7 @@ class FocusGuardDaemon:
                 expires_at = (now + minutes * 60.0) if minutes > 0 else 0.0
                 self.app_overrides[app_key] = (norm_group, expires_at)
                 if self.active_app.strip().lower() == app_key:
+                    self.chosen = self._window()
                     # A choice made earlier for this window gives way to the session.
                     self.overrides_by_key.pop(self._window_key(), None)
                     self.session_choices.clear()

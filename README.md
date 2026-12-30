@@ -11,6 +11,7 @@ Lightweight, event-driven activity tracker, Chill Bank, and per-app reminder/tim
   - **Remind:** Gentle desktop notifications at configurable intervals.
   - **Timer:** Daily allowance with countdown warnings and optional enforcement when exhausted.
   - **Block:** Immediate hard block during focus sessions or scheduled windows.
+  - No window is closed without a word: if a limit has not warned you about the time you have now, it says so and leaves five minutes to save. So does a block for a window that was open before it began.
 - **Bar popup:** Shows chill time left, today's focus and chill time, and the window in front, with a button for each of your activities (the detected one is lit; press one to correct it, in a browser for that page), a **Focus session** with a break timer, an **Enforce limits** switch, a button to the Dashboard, and a main switch that turns everything off. Works with the mouse or the keyboard. Right-click the bar icon to show or hide the minutes (`showMinutes` in the widget settings).
 - **Dashboard:** Click its button in the popup (or run `focusguard dashboard`) for a local web app in your Omarchy theme: how today is going, trends, teaching, and every setting. The server shuts down shortly after you close the window.
 - **Personal AI model:** Decides what each window counts as, tells you why, and asks when it is not sure. It starts with basic words in English, Arabic, and Turkish, learns from every button you press, and runs only on your computer: plain Python, no downloads, under a millisecond per window. It never closes a window on its own guess.
@@ -116,7 +117,7 @@ User configuration lives at `~/.config/focusguard/config.json` (auto-created fro
 
 - **`privacy.redactPrivateWindows` (default `true`):** When enabled, private/incognito browser windows are logged as `Private Window` and their page titles are never stored in history or used to train the Personal ML classifier. Toggleable in **Dashboard > Settings > Tracking**.
 - **`presence`:** `detectWatching` counts a playing video or a call as being here. `maxWatchMinutes`: with no input for this long you count as away even if a video is playing; `0` means no maximum. `afkTimeoutSeconds` is how long without input before FocusGuard looks.
-- **`warningsMinutes`:** how many minutes before a limit runs out you are warned. The Dashboard sets two; in the file you can have up to ten.
+- **`warningsMinutes`:** how many minutes before a limit runs out you are warned. The Dashboard sets two; in the file you can have up to ten. With `[]` there is no warning ahead, only the notice when it is used up, and five minutes to save. If you earn time back after a warning, there is one more, a minute before the end.
 - **`limitRepeatMinutes`:** how often a used-up limit that only reminds does so again, up to `1440`; `0` means once a day. Limits that close a window are not affected.
 - **`coach`:** `driftMinutes` (1 to 30) is how much chill in a session brings the drift reminder, and `driftAgainMinutes` (5 to 60) the least time between two of them.
 

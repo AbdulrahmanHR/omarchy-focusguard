@@ -1048,7 +1048,8 @@ class LimitEvaluator:
         A rule that may not close only reminds, and does not hide one that may,
         nor the warning of one that is about to. "matches" has the decision on
         every rule that covers the window; "closes" says it closes the window
-        once it is used up.
+        once it is used up, and "draining" that its time is getting less: the
+        chill bank fills up while a page that counts as focus is in front.
         """
         now_ts = now_dt.timestamp()
         snoozed_map = snoozed_until_map or {}
@@ -1090,6 +1091,7 @@ class LimitEvaluator:
             action = str(rule.get("action") or "notify")
             snoozed_until = float(snoozed_map.get(rule_id, 0.0))
             is_snoozed = snoozed_until > now_ts
+            draining = True
             closes = enforcement_mode == "enforce" and mode in ("timer", "block") and action == "close" and may_close(rule)
 
             if mode == "block":
@@ -1128,6 +1130,8 @@ class LimitEvaluator:
                 else:
                     remaining = max(0.0, daily_sec - used)
 
+                if use_pb and normalize_group(group_name) != "play":
+                    draining = 0 < daily_sec and daily_sec - used <= float(play_bank_remaining_sec)
                 if remaining <= 0.0:
                     if is_snoozed:
                         wakeup = snoozed_until - now_ts
@@ -1182,7 +1186,7 @@ class LimitEvaluator:
                             "reason": f"{rule_name} within limit",
                         }
 
-            cand["closes"] = closes
+            cand.update(closes=closes, draining=draining)
             matches.append(cand)
             if best is None or cls._rank(cand) > cls._rank(best):
                 best = cand
@@ -1197,6 +1201,7 @@ class LimitEvaluator:
                 "matched_rule": None,
                 "reason": "",
                 "closes": False,
+                "draining": False,
                 "matches": [],
             }
 
