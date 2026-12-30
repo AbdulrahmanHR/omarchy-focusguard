@@ -342,6 +342,12 @@ def good_limits(config: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [rule for rule in objects_in(config.get("limits")) if _limit_works(rule, bank_on)]
 
 
+def skipped_limits(config: Dict[str, Any]) -> List[int]:
+    """Where in the config's list the limits are that have a mistake in them, so the Dashboard can say so."""
+    good = {id(rule) for rule in good_limits(config)}
+    return [i for i, rule in enumerate(config["limits"]) if id(rule) not in good and isinstance(rule, dict)] if isinstance(config.get("limits"), list) else []
+
+
 def category_priority(category: Dict[str, Any]) -> int:
     try:
         return int(category.get("priority") or 0)

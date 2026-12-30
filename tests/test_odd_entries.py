@@ -428,6 +428,25 @@ class TestDashboard(OddCase):
         self.edit(list="limits", op="update", key="t", set={"dailyMinutes": 30})
         self.assert_kept(limits=[None, {**TIMER, "dailyMinutes": 30}, 5])
 
+    def test_the_page_is_told_which_limits_are_skipped(self) -> None:
+        bad = [{**TIMER, "dailyMinutes": "abc"}, {**TIMER, "dailyMinutes": -5}, {**TIMER, "schedule": "evenings", "dailyMinutes": 5},
+               {**TIMER, "schedule": {"days": ["mon"]}, "dailyMinutes": 5}]
+        bank = {**TIMER, "id": "bank", "dailyMinutes": None, "usePlayBank": True}
+        good = {**TIMER, "dailyMinutes": 30}  # The same id as the bad ones: only the place tells them apart.
+        self.write([None, bad[0], good, "x", *bad[1:], bank, {**good, "id": "fine"}], [MINE])
+        out = self.request("GET", "/api/config?with=skipped")[1]
+        self.assertEqual(out["skippedLimits"], [1, 4, 5, 6])
+        self.assertEqual(as_text(out["config"]), as_text(self.request("GET", "/api/config")[1]), "the plain answer is as before")
+        # Every answer to a save says it anew, whatever was saved.
+        self.assertEqual(self.post("/api/config", {"changes": {"playBank": {"enabled": False}}})["skippedLimits"], [1, 4, 5, 6, 7])
+        self.assertEqual(self.edit(list="limits", op="update", key="t", was=bad[0], set={"dailyMinutes": 30})["skippedLimits"], [4, 5, 6, 7])
+        out = self.edit(list="limits", op="delete", key="fine")
+        self.assertNotIn("skippedLimits", out["config"])
+        self.assertNotIn("skipped", self.path.read_text("utf-8"))
+        self.assert_kept(limits=[None, good, good, "x", *bad[1:], bank])
+        self.write("oops", [MINE])
+        self.assertEqual(self.request("GET", "/api/config?with=skipped")[1]["skippedLimits"], [])
+
     def test_edits_are_refused_when_there_is_no_list(self) -> None:
         for value in WRONG_TYPES:
             self.write(value, value, default=False)
@@ -476,7 +495,7 @@ class TestDashboard(OddCase):
 class TestWebPage(unittest.TestCase):
     def test_the_page_reads_both_lists_through_entries(self) -> None:
         app = (PLUGIN_DIR / "web/app.js").read_text("utf-8")
-        self.assertEqual(re.findall(r"(?:cfg|config)\??\.(?:limits|categories)\b", app), [])
+        self.assertEqual(re.findall(r"(?:cfg|config)\??\.(?:limits|categories)\b(?!\.indexOf\()", app), [], "only a place may be looked up in the raw list")
         self.assertGreaterEqual(len(re.findall(r'entries\((?:cfg|state\.config), "(?:limits|categories)"\)', app)), 4)
 
 
