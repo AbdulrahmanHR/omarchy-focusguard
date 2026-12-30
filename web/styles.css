@@ -240,7 +240,8 @@ select.input option, select.input optgroup { background: var(--surface); color: 
 .menu-groups { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
 .menu-groups > div, .menu-foot { display: grid; align-content: start; }
 .menu-label { padding: 0 8px 2px; color: var(--muted); font-size: 13.5px; }
-.menu-foot { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+.menu-foot { grid-template-columns: 1fr 1fr; gap: 0 4px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+.menu [data-label=auto] { grid-column: 1 / -1; }
 .menu button {
   display: flex; align-items: center; gap: 9px; min-height: var(--height); padding: 4px 8px; border: 0; border-radius: 7px; background: transparent; text-align: left;
 }
@@ -356,6 +357,7 @@ button.app-open:hover .icon-chevron { color: var(--fg); }
 .col:hover .col-plot, .hour:hover .hour-plot { background: var(--surface); }
 .col-label { display: block; height: 24px; padding-top: 4px; color: var(--muted); font-size: 13px; white-space: nowrap; }
 .cols .col-label { display: flex; justify-content: center; }
+.cols .col:last-child .col-label { justify-content: flex-end; }
 .hours { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); }
 .hour-plot { height: 96px; }
 .hour-plot i { background: color-mix(in srgb, var(--green) 50%, var(--surface)); }

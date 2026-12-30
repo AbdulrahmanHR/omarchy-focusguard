@@ -360,15 +360,19 @@
   }
 
   // Each part of the page loads and fails alone, and keeps what it showed before.
+  const latest = {};
   async function load(name, what, path, done) {
+    const turn = (latest[name] = (latest[name] || 0) + 1);
     const views = { day: "today", trends: "trends", coach: "trends", insights: "trends", review: "teach", config: "settings" };
     const node = $("view-" + (views[name] || "today"));
     node.setAttribute("aria-busy", "true");
     try {
       const data = await api(path);
+      if (turn !== latest[name]) return; // A newer answer is on its way or already here.
       state.failed[name] = null;
       done(data);
     } catch (err) {
+      if (turn !== latest[name]) return;
       state.failed[name] = { what, err };
       if (state[name] && !err.offline) toast(err.message, { error: true });
     }
@@ -376,15 +380,13 @@
   }
 
   const loadDay = () => {
-    const date = state.date;
-    return load("day", "this day", "/api/overview?range=today&date=" + date, (data) => {
-      if (date === state.date) state.day = data;
-    }).then(renderToday);
+    const path = "/api/overview?range=today&date=" + state.date;
+    return load("day", "this day", path, (data) => { state.day = data; }).then(renderToday);
   };
   const loadReview = () => load("review", "the windows to check", "/api/insights?days=7", (data) => { state.review = data; }).then(renderTeach);
   const loadTrends = () => {
     const days = state.days;
-    const keep = (name) => (data) => { if (days === state.days) state[name] = data; };
+    const keep = (name) => (data) => { state[name] = data; };
     return Promise.all([
       load("trends", "your trends", "/api/overview?range=" + (days === 30 ? "month" : "week"), keep("trends")),
       load("insights", "your hours", "/api/insights?days=" + days, keep("insights")),
@@ -424,9 +426,7 @@
     } else {
       const text = label === "auto" ? "FocusGuard decides again" : name + " now counts as " + byId(label).label;
       const kept = out.keptPages ? ". " + plural(out.keptPages, "page keeps", "pages keep") + " the label you gave " + (out.keptPages === 1 ? "it" : "them") : "";
-      // Without guessing, an earlier label cannot be worked out again.
-      const canUndo = state.config?.ml?.enabled !== false || target.scope === "app";
-      toast(text + kept, { undo: canUndo && out.previous !== label ? () => teach(target, out.previous || "auto", { undoing: true }) : null });
+      toast(text + kept, { undo: out.previous !== label ? () => teach(target, out.previous || "auto", { undoing: true }) : null });
     }
     return true;
   }
@@ -462,7 +462,7 @@
     clear(menu,
       el("div", { class: "menu-head" },
         el("strong", null, target.scope === "app" ? "What is " + target.name + "?" : "What was this page?"),
-        el("span", null, target.scope === "app" ? "All its windows, past and future" : target.title)),
+        el("span", null, target.scope === "app" ? "The whole app, past and future" : target.title)),
       el("div", { class: "menu-groups" }, ["work", "play"].map((group) => el("div", { role: "group", "aria-label": groupInfo(group).label },
         el("span", { class: "menu-label", "aria-hidden": "true" }, groupInfo(group).label),
         inGroup(group).map((a) => item(a.id, a.label, a.color))))),
@@ -585,14 +585,14 @@
 
   // Every app with its time and its label, and the pages inside when opened.
   function appsSection(id, title, data) {
-    const ui = (state.lists[id] ||= { query: "", all: false, open: new Set() });
+    const ui = (state.lists[id] ||= { query: "", all: false, by: "apps", open: new Set() });
     const apps = data.apps || [];
     const body = el("ul", { class: "apps" });
     const more = el("div", { class: "list-more" });
     const most = Math.max(1, ...apps.map((a) => a.seconds));
 
-    const pageRow = (app, page) => el("li", { class: "page" },
-      el("span", { class: "page-title", title: page.title, dir: "auto" }, pageName(page.title, app.name)),
+    const pageRow = (app, page, named) => el("li", { class: "page" },
+      named ? titleCell(page.title, app.name) : el("span", { class: "page-title", title: page.title, dir: "auto" }, pageName(page.title, app.name)),
       el("span", { class: "num" }, duration(page.seconds)),
       page.private ? el("span", { class: "quiet" }, "Private") : labelPill({
         scope: "title", app: app.app, title: page.title, name: app.name, group: page.group, activity: page.activity,
@@ -628,9 +628,24 @@
           el("p", { class: "quiet" }, app.pageCount > app.pages.length ? "The " + app.pages.length + " longest of " + app.pageCount + ". " : "", "App id: ", el("code", null, app.app))) : null);
     };
 
+    // The longest pages of all apps together, each with its app under it.
+    const allPages = apps.flatMap((app) => app.pages.map((page) => ({ app, page }))).sort((a, b) => b.page.seconds - a.page.seconds);
+
     const draw = () => {
       const q = ui.query.trim().toLowerCase();
       const has = (...words) => words.some((w) => String(w || "").toLowerCase().includes(q));
+      const showMore = (count) => clear(more, !q && count > 8 ? button(ui.all ? "Show fewer" : "Show all " + count, () => {
+        ui.all = !ui.all;
+        draw();
+        more.querySelector("button")?.focus();
+      }) : null);
+      if (ui.by === "pages") {
+        const found = allPages.filter(({ app, page }) => !q || has(page.title, app.name, labelInfo(page.group, page.activity).label)).slice(0, 40);
+        clear(body, (q || ui.all ? found : found.slice(0, 8)).map(({ app, page }) => pageRow(app, page, true)));
+        if (!found.length) body.appendChild(el("li", { class: "quiet" }, "Nothing matches “" + ui.query + "”."));
+        showMore(found.length);
+        return;
+      }
       const found = apps.map((app) => {
         const names = has(app.name, app.app, ...app.parts.map((p) => labelInfo(p.group, p.activity).label));
         const pages = app.pages.filter((p) => has(p.title));
@@ -639,16 +654,12 @@
       const shown = q || ui.all ? found : found.slice(0, 8);
       clear(body, shown.map(({ app, pages, open }) => appRow(app, pages, open)));
       if (!found.length) body.appendChild(el("li", { class: "quiet" }, "Nothing matches “" + ui.query + "”."));
-      clear(more, !q && found.length > 8 ? button(ui.all ? "Show fewer" : "Show all " + found.length, () => {
-        ui.all = !ui.all;
-        draw();
-        more.querySelector("button")?.focus();
-      }) : null);
+      showMore(found.length);
     };
     draw();
-    return el("section", { class: "block" },
-      el("div", { class: "block-head" }, el("h2", null, title), apps.length > 4 ? el("input", {
-        type: "search", class: "input search", placeholder: "Find an app or page", "aria-label": "Find an app or page", value: ui.query,
+    return el("section", { class: "block", "aria-label": title },
+      el("div", { class: "block-head" }, segmented("List", [["apps", "Apps"], ["pages", "Pages"]], ui.by, (by, group) => { ui.by = by; ui.all = false; group.set(by); draw(); }), apps.length > 4 ? el("input", {
+        type: "search", class: "input search", id: "find-" + id, placeholder: "Find an app or page", "aria-label": "Find an app or page", value: ui.query,
         oninput: (evt) => { ui.query = evt.target.value; draw(); },
       }) : null),
       body, more);
@@ -656,24 +667,28 @@
 
   const swatchStack = (parts) => el("span", { class: "stack" }, parts.slice(0, 3).map((p) => swatch(p.color)));
 
-  // Puts new content in a view without losing the place of the keyboard or the page.
+  // Puts new content in a view without losing the place of the keyboard, open parts, or typed text.
   function show(viewId, ...content) {
     const view = $("view-" + viewId);
     const active = view.contains(document.activeElement) ? document.activeElement : null;
-    const key = active?.dataset.key || active?.dataset.focus;
-    const caret = active?.type === "search" ? active.selectionStart : null;
-    const opened = [...view.querySelectorAll("details[open] > summary")].map((s) => s.textContent);
+    const nameOf = (n) => n.dataset.key || n.dataset.focus || n.id;
+    const key = active && nameOf(active);
+    const caret = active?.matches("input[type=search], input[type=text]") ? active.selectionStart : null;
+    const typed = [...view.querySelectorAll("input[id]")].map((n) => [n.id, n.value, n.checked]);
+    const opened = [...view.querySelectorAll("details[open] > summary")].map((n) => n.textContent);
     const scroll = window.scrollY;
     clear(view, content);
-    for (const s of view.querySelectorAll("details > summary")) if (opened.includes(s.textContent)) s.parentNode.open = true;
-    if (state.view === viewId) window.scrollTo(0, scroll);
-    if (caret !== null) {
-      const box = view.querySelector("input[type=search]");
-      box?.focus({ preventScroll: true });
-      box?.setSelectionRange(caret, caret);
-    } else if (key) {
-      [...view.querySelectorAll("[data-key], [data-focus]")].find((n) => (n.dataset.key || n.dataset.focus) === key)?.focus({ preventScroll: true });
+    for (const n of view.querySelectorAll("details > summary")) if (opened.includes(n.textContent)) n.parentNode.open = true;
+    for (const [id, value, checked] of typed) {
+      const input = [...view.querySelectorAll("input")].find((n) => n.id === id);
+      if (input) Object.assign(input, { value, checked });
     }
+    if (state.view === viewId) window.scrollTo(0, scroll);
+    if (!key) return;
+    let next = [...view.querySelectorAll("[data-key], [data-focus], [id]")].find((n) => nameOf(n) === key);
+    if (next?.disabled) next = next.parentNode.querySelector("button:not(:disabled)");
+    next?.focus({ preventScroll: true });
+    if (caret !== null) next?.setSelectionRange?.(caret, caret);
   }
 
   // ---------- Today ----------
@@ -739,7 +754,7 @@
         el("div", { class: "ask-head" },
           el("p", null, el("strong", { dir: "auto" }, pageName(ask.title, ask.name) || ask.name), " took " + duration(ask.seconds) + ". What was it?"),
           button("Not now", () => { state.dismissed.add(targetKey(ask)); renderToday(); $("main").focus({ preventScroll: true }); }, { kind: "bare" })),
-        choices((label) => teach(ask, label).then(() => focusTarget(targetKey(ask)))));
+        choices((label) => teach(ask, label).then(() => focusTarget(targetKey(ask))), null, state.activities.length > 6));
     }
     const bank = data.playBank;
     if (bank.enabled !== false && bank.remainingSec <= 0 && bank.usedSec > 0) {
@@ -1051,7 +1066,8 @@
 
   function reviewCard(item, left) {
     const guess = item.predictedActivity || item.predictedGroup;
-    const all = item.browser ? null : toggle({ id: "whole-app" });
+    // Named after the app, so the choice survives a refresh but not a new question.
+    const all = item.browser ? null : toggle({ id: "whole-app " + targetKey(queueTarget(item)) });
     const onpick = (label) => teach(queueTarget(item, Boolean(all?.checked)), label).then((ok) => {
       if (ok && state.view === "teach") $("view-teach").querySelector(".choice")?.focus({ preventScroll: true });
     });
@@ -1065,7 +1081,7 @@
       guess ? el("p", { class: "quiet" }, "My guess is " + byId(guess).label + ", " + Math.round(item.confidence * 100) + "% sure"
         + (because ? " because of: " + because : "") + ".") : null,
       el("div", { class: "review-foot" },
-        all ? el("label", { class: "switch-line", for: "whole-app" }, all, el("span", null, "Use my answer for all of " + item.name)) : el("span"),
+        all ? el("label", { class: "switch-line", for: all.id }, all, el("span", null, "Use my answer for all of " + item.name)) : el("span"),
         el("span", { class: "quiet" }, left + " left"),
         button("Skip", () => { state.skipped.add(targetKey(queueTarget(item))); renderTeach(); $("view-teach").querySelector("[data-focus=skip]")?.focus(); }, { data: { focus: "skip" } })));
   }
@@ -1086,6 +1102,7 @@
           busy(add, async () => {
             try {
               await saveConfig({ edit: { list: "studyKeywords", op: "add", item: word } });
+              if ($("new-word")) $("new-word").value = "";
               renderTeach();
               $("new-word")?.focus();
               announce("Added " + word);
@@ -1245,6 +1262,7 @@
     let timer = 0;
     const commit = () => {
       window.clearTimeout(timer);
+      timer = 0;
       const wrong = control.problem();
       node.fail(wrong);
       const value = Number(control.input.value);
@@ -1254,7 +1272,8 @@
     control.input.addEventListener("change", commit);
     control.addEventListener("stepped", () => { window.clearTimeout(timer); timer = window.setTimeout(commit, 500); });
     syncers.push((cfg) => {
-      if (document.activeElement !== control.input) control.input.value = String(read(path)(cfg) ?? fallback);
+      // A press that is not saved yet, or a number being typed, stays.
+      if (!timer && document.activeElement !== control.input) control.input.value = String(read(path)(cfg) ?? fallback);
       if (disabled) control.disable(disabled(cfg));
     });
     return node;
@@ -1445,7 +1464,8 @@
   function groupId(pattern) {
     const word = String(pattern || "").trim().replace(/^\^|\$$/g, "").toLowerCase();
     const old = { focus: "work", work: "work", productivity: "work", chill: "play", leisure: "play", play: "play", neutral: "neutral" };
-    return activityInfo(word) ? word : old[word] || null;
+    const known = state.activities.find((a) => a.id === word || a.aliases?.includes(word));
+    return known ? known.id : old[word] || null;
   }
 
   // What a rule is about, in terms of the form: a kind and a plain value.
@@ -1488,6 +1508,7 @@
     const list = el("ul", { class: "rules" });
     const adding = el("div");
     let editing = null;
+    let openForm = null;
     const addBtn = button([icon("plus"), "Add a limit"], () => {
       clear(adding, ruleForm(null, () => { clear(adding); addBtn.hidden = false; addBtn.focus(); }));
       addBtn.hidden = true;
@@ -1499,8 +1520,8 @@
         const key = rule.id || rule.name || "";
         const name = rule.name || key || "Limit";
         if (editing === key) {
-          const done = () => { editing = null; draw(state.config); [...list.querySelectorAll("[data-edit]")].find((b) => b.dataset.edit === key)?.focus(); };
-          return el("li", { class: "rule editing" }, ruleForm(rule, done));
+          const done = () => { editing = openForm = null; draw(state.config); [...list.querySelectorAll("[data-edit]")].find((b) => b.dataset.edit === key)?.focus(); };
+          return (openForm ||= el("li", { class: "rule editing" }, ruleForm(rule, done))); // Keeps what is typed in it.
         }
         const on = toggle({ "aria-label": name });
         on.checked = rule.enabled !== false;
@@ -1516,7 +1537,7 @@
         });
         return el("li", { class: "rule" + (on.checked ? "" : " off") }, on,
           el("div", { class: "grow" }, el("strong", { dir: "auto" }, name), el("p", null, el("span", { class: "rule-what" }, ruleTarget(rule).text), " ", ruleSentence(rule, cfg))),
-          button("Edit", () => { editing = key; draw(state.config); list.querySelector(".editing select")?.focus(); }, { data: { edit: key }, "aria-label": "Edit " + name }));
+          button("Edit", () => { editing = key; openForm = null; draw(state.config); list.querySelector(".editing select")?.focus(); }, { data: { edit: key }, "aria-label": "Edit " + name }));
       }));
       if (!rules.length) list.appendChild(el("li", { class: "quiet" }, "No limits yet."));
     };
@@ -1536,6 +1557,9 @@
     options: [[withGroups === "rule" && g !== "neutral" ? { work: "focus", play: "chill" }[g] : g, g === "neutral" ? groupInfo(g).label : (withGroups === "rule" ? "All " + groupInfo(g).label.toLowerCase() : groupInfo(g).label + ", kind decided by the title")],
       ...inGroup(g).map((a) => [a.id, a.label])],
   }));
+
+  // "8:00" works in the file, but a time field only takes "08:00".
+  const timeValue = (text) => (/^\d:\d\d$/.test(text || "") ? "0" + text : text || "");
 
   function ruleForm(rule, done) {
     const start = rule ? ruleTarget(rule) : { kind: "group", value: inGroup("play")[0]?.id || "play" };
@@ -1575,8 +1599,8 @@
         evt.currentTarget.setAttribute("aria-pressed", String(chosen.has(i + 1)));
       },
     }, d)));
-    const from = el("input", { type: "time", class: "input", value: rule?.schedule?.start || "" });
-    const until = el("input", { type: "time", class: "input", value: rule?.schedule?.end || "" });
+    const from = el("input", { type: "time", class: "input", value: timeValue(rule?.schedule?.start) });
+    const until = el("input", { type: "time", class: "input", value: timeValue(rule?.schedule?.end) });
     const name = el("input", { type: "text", class: "input", value: rule?.name || "", placeholder: "Chosen for you if empty", autocomplete: "off", maxlength: 80 });
     const error = el("p", { class: "error", role: "alert", hidden: true });
 
@@ -1724,6 +1748,7 @@
     const list = el("ul", { class: "rules" });
     const adding = el("div");
     let editing = null;
+    let openForm = null;
     const keyOf = (c) => JSON.stringify([c.id, c.name, c.appRegex, c.titleRegex]);
     const addBtn = button([icon("plus"), "Add a rule"], () => {
       clear(adding, categoryForm(null, () => { clear(adding); addBtn.hidden = false; addBtn.focus(); }));
@@ -1735,14 +1760,14 @@
       clear(list, items.map((c) => {
         const key = keyOf(c);
         if (editing === key) {
-          return el("li", { class: "rule editing" }, categoryForm(c, () => { editing = null; draw(state.config); [...list.querySelectorAll("[data-edit]")].find((b) => b.dataset.edit === key)?.focus(); }));
+          return (openForm ||= el("li", { class: "rule editing" }, categoryForm(c, () => { editing = openForm = null; draw(state.config); [...list.querySelectorAll("[data-edit]")].find((b) => b.dataset.edit === key)?.focus(); })));
         }
         const line = (label, text) => (text ? el("p", { class: "pattern" }, label + " ", el("code", { title: text }, text)) : null);
-        return el("li", { class: "rule" }, swatch(labelInfo(groupId(c.group) || "neutral", c.activity).color),
+        return el("li", { class: "rule" }, swatch(labelInfo(groupId(c.group) || "neutral", c.activity && groupId(c.activity)).color),
           el("div", { class: "grow" }, el("strong", { dir: "auto" }, categoryName(c.name)),
-            el("p", null, groupInfo(groupId(c.group)).label + (c.activity ? ", " + byId(c.activity).label : "") + ". Priority " + (c.priority ?? 0) + (c.ambiguous ? ". Only a hint" : "")),
+            el("p", null, groupInfo(groupId(c.group)).label + (c.activity ? ", " + byId(groupId(c.activity)).label : "") + ". Priority " + (c.priority ?? 0) + (c.ambiguous ? ". Only a hint" : "")),
             line("App", c.appRegex), line("Title", c.titleRegex)),
-          button("Edit", () => { editing = key; draw(state.config); list.querySelector(".editing input")?.focus(); }, { data: { edit: key }, "aria-label": "Edit " + categoryName(c.name) }));
+          button("Edit", () => { editing = key; openForm = null; draw(state.config); list.querySelector(".editing input")?.focus(); }, { data: { edit: key }, "aria-label": "Edit " + categoryName(c.name) }));
       }));
       if (!items.length) list.appendChild(el("li", { class: "quiet" }, "No rules. FocusGuard only guesses."));
     };
@@ -1755,7 +1780,7 @@
 
   function categoryForm(cat, done) {
     const name = el("input", { type: "text", class: "input", value: cat?.name || "", placeholder: "Focus > Design", autocomplete: "off", maxlength: 80 });
-    const as = select(countsAs("category"), cat ? cat.activity || groupId(cat.group) || "neutral" : "work");
+    const as = select(countsAs("category"), cat ? (cat.activity && groupId(cat.activity)) || groupId(cat.group) || "neutral" : "work");
     const priority = stepper({ min: 0, max: 999, step: 5, label: "Priority" });
     priority.input.value = String(cat?.priority ?? 85);
     const appRe = el("input", { type: "text", class: "input code", value: cat?.appRegex || "", placeholder: "(?i)^(figma|blender)$", autocomplete: "off", spellcheck: "false" });
@@ -1782,7 +1807,7 @@
               priority: Number(priority.input.value), appRegex: appRe.value.trim(), titleRegex: titleRe.value.trim(), ambiguous: hint.checked,
             };
             if (cat) {
-              const before = { activity: null, ambiguous: false, appRegex: "", titleRegex: "", priority: 0, ...cat, group: groupId(cat.group) };
+              const before = { ambiguous: false, appRegex: "", titleRegex: "", priority: 0, ...cat, group: groupId(cat.group), activity: (cat.activity && groupId(cat.activity)) || null };
               const set = Object.fromEntries(Object.entries(next).filter(([k, v]) => v !== before[k]));
               if (Object.keys(set).length) await saveConfig({ edit: { list: "categories", op: "update", key, was: cat, set } });
             } else {
@@ -1894,6 +1919,10 @@
 
   function wire() {
     window.addEventListener("hashchange", () => route());
+    document.querySelector(".skip-link").addEventListener("click", (evt) => {
+      evt.preventDefault(); // The address names the view.
+      $("main").focus();
+    });
     $("menu").addEventListener("keydown", menuKeys);
     document.addEventListener("pointerdown", (evt) => {
       if (!$("menu").contains(evt.target) && !menuAnchor?.contains(evt.target)) closeMenu();

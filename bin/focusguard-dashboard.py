@@ -40,6 +40,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import focusguard_core  # noqa: E402
 import focusguard_sound  # noqa: E402
+from focusguard_apps import _desktop_dirs  # noqa: E402
 from focusguard_core import (  # noqa: E402
     ACTIVITIES,
     DB_PATH,
@@ -50,6 +51,7 @@ from focusguard_core import (  # noqa: E402
     VALID_ACTIONS,
     VALID_MATCH_TYPES,
     VALID_RULE_MODES,
+    activity_in_name,
     config_lock,
     ensure_config,
     local_day_bounds,
@@ -58,6 +60,7 @@ from focusguard_core import (  # noqa: E402
     range_bounds,
     rule_matches,
     save_config,
+    settled_activity,
 )
 
 try:
@@ -234,6 +237,22 @@ def _shades(color: str, surface: str, count: int, others: List[str]) -> List[str
     return (chosen * count)[:count]
 
 
+def _quiet_shades(color: str, surface: str, count: int, others: List[str]) -> List[str]:
+    """Faintly tinted grays for time that does not count: quiet, but not all one gray."""
+    grid = []
+    for light in (0.60, 0.70, 0.80, 0.50, 0.42):
+        for turn in range(12):
+            shade = _oklch_hex(light, 0.05, turn * math.pi / 6)
+            if shade and _contrast(shade, surface) >= 3.0 and all(_color_distance(shade, o) >= 12.0 for o in others):
+                grid.append(shade)
+    chosen = [color]
+    while len(chosen) <= count and grid:
+        best = max(grid, key=lambda c: min(_color_distance(c, seen) for seen in chosen))
+        grid.remove(best)
+        chosen.append(best)
+    return ((chosen[1:] or [color]) * count)[:count]
+
+
 def _derived_theme(base: Dict[str, str], neutral_candidates: List[str]) -> Dict[str, str]:
     """Add the neutral color and the text-safe version of each color."""
     bg, surface, fg = base["bg"], base["surface"], base["fg"]
@@ -313,21 +332,26 @@ GROUPS: Dict[str, Tuple[str, str]] = {
 }
 
 
-def activity_list(theme: Dict[str, str]) -> Dict[str, List[Dict[str, str]]]:
+def activity_list(theme: Dict[str, str]) -> Dict[str, List[Dict[str, Any]]]:
     """The groups and every activity in them, each with its label and its own color."""
     labels = getattr(focusguard_core, "ACTIVITY_LABELS", None) or {}
-    activities: List[Dict[str, str]] = []
+    aliases = getattr(focusguard_core, "ACTIVITY_ALIASES", None) or {}
+    activities: List[Dict[str, Any]] = []
     for group, (_, color) in GROUPS.items():
         names = [name for name, parent in ACTIVITIES.items() if parent == group]
         others = [theme[c] for _, c in GROUPS.values() if c != color]
         if group == "neutral":
-            # Still grays: its own color belongs to time with no activity at all.
-            pole = "fg" if _color_distance(theme["fg"], theme[color]) >= 20.0 else "surface"
-            shades = [_mix(theme[pole], theme[color], 0.35 + 0.55 * i / max(1, len(names))) for i in range(len(names))]
+            shades = _quiet_shades(theme[color], theme["surface"], len(names), others)
         else:
             shades = _shades(theme[color], theme["surface"], len(names), others)
         activities += [
-            {"id": name, "label": str(labels.get(name) or name.replace("_", " ").capitalize()), "group": group, "color": shade}
+            {
+                "id": name,
+                "label": str(labels.get(name) or name.replace("_", " ").capitalize()),
+                "group": group,
+                "color": shade,
+                "aliases": [alias for alias, meant in aliases.items() if meant == name],  # Also valid in a limit's pattern.
+            }
             for name, shade in zip(names, shades)
         ]
     groups = [{"id": group, "label": label, "color": theme[color]} for group, (label, color) in GROUPS.items()]
@@ -346,10 +370,7 @@ class AppNames:
 
     def __init__(self, folders: Optional[List[Path]] = None) -> None:
         if folders is None:
-            home = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
-            system = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
-            bases = [home, *system.split(":"), home + "/flatpak/exports/share", "/var/lib/flatpak/exports/share"]
-            folders = [Path(base) / "applications" for base in dict.fromkeys(b.rstrip("/") for b in bases if b)]
+            folders = _desktop_dirs()
         self._by_id: Dict[str, str] = {}
         self._by_class: Dict[str, set] = {}
         for folder in folders:
@@ -444,7 +465,39 @@ def app_label(cfg: Dict[str, Any], app: str) -> Optional[str]:
     return None
 
 
-def _set_app_label(cfg: Dict[str, Any], app: str, label: Optional[str]) -> None:
+def _app_label_category(cfg: Dict[str, Any], app: str, group: str, activity: Optional[str], is_game: bool) -> str:
+    """The category a labelled app belongs to.
+
+    Limits find a category by its name, so an app stays in the one that already
+    covers it, as long as that is the same kind of thing. A game joins the user's
+    category for games, as Classifier.decide() does.
+    """
+    def activity_of(category: Dict[str, Any]) -> Optional[str]:
+        fitting = [a for a, parent in ACTIVITIES.items() if parent == group]
+        return normalize_activity(category.get("activity")) or activity_in_name(category.get("name"), fitting)
+
+    own = [c for c in cfg["categories"] if isinstance(c, dict) and c.get("name") and normalize_group(c.get("group")) == group
+           and not str(c.get("id") or "").startswith(APP_LABEL_ID)]
+    own.sort(key=lambda c: -int(c.get("priority") or 0))
+    for category in own:
+        try:
+            covers = bool(category.get("appRegex")) and re.search(category["appRegex"], app) is not None
+        except re.error:
+            continue
+        if covers and activity in (None, activity_of(category)):
+            return str(category["name"])
+    if is_game and activity == "playing":
+        games = next((c for c in own if activity_of(c) == "playing"), None)
+        if games is not None:
+            return str(games["name"])
+    label = app_names().label(app)
+    name = label if group == "neutral" else f"{GROUPS[group][0]} > {label}"
+    # The activity belongs to the name, so no two apps may share one.
+    taken = {c.get("name") for c in cfg["categories"] if isinstance(c, dict)}
+    return f"{name} ({app})" if name in taken else name
+
+
+def _set_app_label(cfg: Dict[str, Any], app: str, label: Optional[str], is_game: bool = False) -> None:
     """Keep a whole app's label as an app rule, or remove it with label None."""
     app = app.strip()
     key = APP_LABEL_ID + app.lower()
@@ -452,16 +505,16 @@ def _set_app_label(cfg: Dict[str, Any], app: str, label: Optional[str]) -> None:
     if label is None:
         return
     group = normalize_group(label) or "neutral"
-    name = app_names().label(app)
+    activity = normalize_activity(label)
     category: Dict[str, Any] = {
         "id": key,
-        "name": name if group == "neutral" else f"{GROUPS[group][0]} > {name}",
+        "app": app,
+        "name": _app_label_category(cfg, app, group, activity, is_game),
         "group": group,
         "priority": APP_LABEL_PRIORITY,
         "appRegex": f"(?i)^{re.escape(app)}$",
         "titleRegex": "",
     }
-    activity = normalize_activity(label)
     if activity is not None:
         category["activity"] = activity
     cfg["categories"].append(category)
@@ -493,7 +546,7 @@ def _query_apps(store: ActivityStore, ml: Optional[Any], cfg: Dict[str, Any], st
     apps: Dict[str, Dict[str, Any]] = {}
     for row in rows:
         app, title, seconds = row["app"], row["title"], float(row["dur"] or 0.0)
-        label = (row["group_name"], row["activity"])
+        label = (row["group_name"], settled_activity(row["activity"], row["group_name"]))
         item = apps.setdefault(app, {"seconds": 0.0, "unsorted": 0.0, "parts": {}, "pages": {}})
         # Unread counters and spinners change a title, not the page.
         key = ml.window_key(app, title) if ml is not None else title.lower()
@@ -1214,6 +1267,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             seen = [r[0] for r in store.conn.execute(
                 "SELECT app FROM spans WHERE is_afk = 0 AND app != '' GROUP BY app ORDER BY SUM(end_ts - start_ts) DESC LIMIT 200"
             )]
+        # A labelled app stays on the list when its history is gone, or its label could not be found again.
+        known = {app.strip().lower() for app in seen}
+        for category in cfg.get("categories", []):
+            key = str(category.get("id") or "") if isinstance(category, dict) else ""
+            if key.startswith(APP_LABEL_ID) and key.removeprefix(APP_LABEL_ID) not in known:
+                seen.append(str(category.get("app") or key.removeprefix(APP_LABEL_ID)))
         self._send_json({"apps": [
             {"app": app, "name": names.label(app), "browser": is_browser(app), "label": app_label(cfg, app)} for app in seen
         ]})
@@ -1308,6 +1367,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 same = {row[0] for row in store.conn.execute("SELECT DISTINCT title FROM spans WHERE app = ? AND is_afk = 0", (app,))
                         if ml.window_key(app, row[0]) == key} | {title}
                 if forget:
+                    # Labelled while guessing was off, time is marked by hand and would be skipped.
+                    store.conn.executemany(
+                        "UPDATE spans SET override_group = NULL WHERE app = ? AND title = ? AND category NOT LIKE '% Session'",
+                        [(app, t) for t in same],
+                    )
                     relabeled += sum(store.rescore_uncertain(clf, ml, cfg.get("ml"), 0.0, (app, t)) for t in same)
                 else:
                     decision = clf.decide(app, title, ml_model=ml, ml_config=cfg.get("ml"))
@@ -1329,10 +1393,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("'app' is required to label a whole app.")
         if is_browser(app):
             raise ValueError("A browser shows many different pages, so label the page instead.")
+        with ActivityStore() as store:
+            ml = _make_ml(store)
+            is_game = ml is not None and ml.known_game(app)
         with config_lock():
             cfg = ensure_config()
             previous = app_label(cfg, app)
-            _set_app_label(cfg, app, label)
+            _set_app_label(cfg, app, label, is_game)
             save_config(cfg)
 
         relabeled = kept = 0

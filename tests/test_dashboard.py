@@ -42,9 +42,10 @@ def _load_dashboard():
     return mod
 
 
-TEN = {
-    "working": "work", "studying": "work", "coding": "work", "writing": "work", "planning": "work",
-    "playing": "play", "chilling": "play", "watching": "play", "socializing": "play", "errands": "neutral",
+# Not today's activities: nothing in the Dashboard may count on particular ones.
+OTHERS = {
+    "drawing": "work", "reading": "work", "teaching": "work", "planning": "work", "coding": "work",
+    "playing": "play", "resting": "play", "dancing": "play", "cooking": "neutral",
 }
 
 
@@ -215,18 +216,19 @@ class TestTheme(TempDirCase):
                 self.assertGreaterEqual(dash._contrast(theme["on-accent"], theme["accent"]), 4.5)
         self.assertEqual(parsed["green accent"]["neutral"], "#6c8c81", "the theme's own gray, not a loud color")
         for name, theme in parsed.items():
-            for count in (4, 10):
-                with self.subTest(name, count=count), fake_activities(TEN if count == 10 else core.ACTIVITIES):
+            for other in (False, True):
+                with self.subTest(name, other=other), fake_activities(OTHERS if other else core.ACTIVITIES):
                     out = dash.activity_list(theme)
                     self.assertEqual([g["label"] for g in out["groups"]], ["Focus", "Chill", "Not counted"])
                     listed = {a["id"]: a for a in out["activities"]}
                     self.assertEqual({k: a["group"] for k, a in listed.items()}, dict(core.ACTIVITIES))
-                    for group, key in (("work", "green"), ("play", "red")):
+                    for group in ("work", "play", "neutral"):
                         colors = [a["color"] for a in out["activities"] if a["group"] == group]
                         for i, color in enumerate(colors):
                             self.assertGreaterEqual(dash._contrast(color, theme["surface"]), 3, color)
-                            for other in colors[:i]:
-                                self.assertGreaterEqual(dash._color_distance(color, other), 15 if count == 4 else 6, colors)
+                            for seen in colors[:i]:
+                                # Every color sits beside its name; this only keeps neighbours from looking alike.
+                                self.assertGreaterEqual(dash._color_distance(color, seen), 6, colors)
 
     def test_labels_come_from_the_core_when_it_has_them(self) -> None:
         dash = _load_dashboard()
@@ -371,7 +373,7 @@ class TestServer(TempDirCase):
         rule = {"name": "Games", "matchType": "group"}
         for i, pattern in enumerate(("playing", "Chilling", "studying|neutral")):
             self.assertEqual(self.edit(list="limits", op="add", item={**rule, "id": f"g{i}", "pattern": pattern})[0], 200, pattern)
-        status, out = self.edit(list="limits", op="add", item={**rule, "id": "bad", "pattern": "gaming"})
+        status, out = self.edit(list="limits", op="add", item={**rule, "id": "bad", "pattern": "gardening"})
         self.assertEqual(status, 400)
         self.assertIn("playing", out["error"])
 
@@ -380,7 +382,7 @@ class TestServer(TempDirCase):
             return next(c for c in self.config()["categories"] if c["name"] == name)
 
         item = {"name": "Mine", "group": "work", "appRegex": "a"}
-        for bad in ("playing", "gaming", 3):
+        for bad in ("playing", "gardening", 3):
             self.assertEqual(self.edit(list="categories", op="add", item={**item, "activity": bad})[0], 400, bad)
         self.assertEqual(self.edit(list="categories", op="add", item={**item, "group": "neutral", "activity": "working"})[0], 400)
         self.assertEqual(self.edit(list="categories", op="add", item={**item, "group": "studying"})[0], 400)
@@ -410,7 +412,7 @@ class TestServer(TempDirCase):
         start = max(core.local_day_bounds(now)[0], now - 600)
         with ActivityStore(self.db_path) as store:
             store.record_span(start, now, "brave", "Quiet evening zzz", "Uncategorized", "neutral", False)
-        cases = [("studying", "work", "studying"), ("Chilling", "play", "chilling"), ("neutral", "neutral", None), ("focus", "work", None)]
+        cases = [("studying", "work", "studying"), ("Watching", "play", "watching"), ("gaming", "play", "playing"), ("worship", "neutral", "worship"), ("neutral", "neutral", None), ("focus", "work", None)]
         for label, group, activity in cases:
             status, out = self.request("POST", "/api/ml/teach", {"app": "brave", "title": "Quiet evening zzz", "label": label})
             self.assertEqual(status, 200, out)
@@ -423,7 +425,7 @@ class TestServer(TempDirCase):
                 self.assertEqual(out["ml"]["activityCounts"][activity], 1)
                 self.assertGreater(seen["summary"]["activities"][activity], 0)
                 self.assertEqual(seen["daily"][-1]["activities"], seen["summary"]["activities"])
-        self.assertEqual(self.request("POST", "/api/ml/teach", {"app": "brave", "title": "x", "label": "gaming"})[0], 400)
+        self.assertEqual(self.request("POST", "/api/ml/teach", {"app": "brave", "title": "x", "label": "gardening"})[0], 400)
 
     def record(self, *spans) -> None:
         """Spans of (app, title, seconds), not sorted yet, one after the other up to now."""
@@ -457,7 +459,7 @@ class TestServer(TempDirCase):
         self.assertEqual(labels[("other", "Level one")][0], "neutral")
         rules = [c for c in self.config()["categories"] if str(c.get("id")).startswith("app-label:")]
         self.assertEqual([(r["name"], r["group"], r["activity"], r["appRegex"]) for r in rules],
-                         [("Chill > Game", "play", "playing", r"(?i)^Game\.x86_64$")])
+                         [("Chill > Gaming", "play", "playing", r"(?i)^Game\.x86_64$")], "a game joins the games, limits included")
 
         # New windows of the app follow it, and a second label replaces the first.
         self.assertEqual(self.request("POST", "/api/ml/test", {"app": "Game.x86_64", "title": "Level nine"})[1]["group"], "play")
@@ -475,11 +477,11 @@ class TestServer(TempDirCase):
     def test_whole_app_labels_are_refused_where_they_make_no_sense(self) -> None:
         for body in (
             {"app": "brave-browser", "label": "playing"}, {"app": "", "title": "x", "label": "playing"},
-            {"app": "game", "label": "gaming"}, {"app": "game", "label": "playing", "scope": "all"},
+            {"app": "game", "label": "gardening"}, {"app": "game", "label": "playing", "scope": "all"},
         ):
             self.assertEqual(self.teach(**{"scope": "app", **body})[0], 400, body)
         # One site in its own window is an app like any other.
-        self.assertEqual(self.teach(app="brave-chat.example.com__-Default", label="chilling", scope="app")[0], 200)
+        self.assertEqual(self.teach(app="brave-chat.example.com__-Default", label="messaging", scope="app")[0], 200)
 
     def test_a_page_label_covers_its_counters_and_can_be_taken_back(self) -> None:
         self.record(("brave-browser", "Zzyzx page", 20), ("brave-browser", "(3) Zzyzx page", 10))
@@ -494,6 +496,36 @@ class TestServer(TempDirCase):
         self.assertEqual((status, out["previous"], out["ml"]["totalExamples"]), (200, "working", 0))
         self.assertEqual({v[0] for v in self.labels().values()}, {"neutral"})
 
+    def test_a_labelled_app_keeps_the_limits_that_fit(self) -> None:
+        def name_after(app, label):
+            self.assertEqual(self.teach(app=app, label=label, scope="app")[0], 200)
+            return next(c["name"] for c in self.config()["categories"] if c.get("id") == "app-label:" + app.lower())
+
+        self.assertEqual(name_after("steam", "playing"), "Chill > Gaming")
+        self.assertEqual(name_after("mpv", "watching"), "Chill > Video")
+        self.assertEqual(name_after("steam", "browsing"), "Chill > Steam", "no longer a game, so no longer a gaming limit")
+        self.assertEqual(name_after("mpv", "studying"), "Focus > Mpv")
+        # Two apps with one name must not share one activity.
+        self.assertEqual(name_after("steam_app_1", "browsing"), "Chill > Steam game")
+        self.assertEqual(name_after("steam_app_2", "watching"), "Chill > Steam game (steam_app_2)")
+        for app, activity in (("steam_app_1", "browsing"), ("steam_app_2", "watching"), ("steam", "browsing")):
+            self.assertEqual(self.request("POST", "/api/ml/test", {"app": app, "title": "Zzyzx"})[1]["activity"], activity, app)
+
+    def test_a_labelled_app_outlives_its_history(self) -> None:
+        self.record(("My.Tool", "Main", 20))
+        self.teach(app="My.Tool", label="coding", scope="app")
+        self.request("POST", "/api/data/clear", {"target": "history"})
+        _, out = self.request("GET", "/api/apps")
+        self.assertEqual([(a["app"], a["label"]) for a in out["apps"]], [("My.Tool", "coding")])
+
+    def test_a_label_given_while_guessing_is_off_can_be_taken_back(self) -> None:
+        self.record(("brave-browser", "Zzyzx page", 20))
+        self.request("POST", "/api/ml/settings", {"enabled": False})
+        self.teach(app="brave-browser", title="Zzyzx page", label="playing")
+        self.assertEqual({v[0] for v in self.labels().values()}, {"play"})
+        self.teach(app="brave-browser", title="Zzyzx page", label="auto")
+        self.assertEqual({v[0] for v in self.labels().values()}, {"neutral"})
+
     def test_forgetting_the_labels_forgets_whole_apps_too(self) -> None:
         for target in ("model", "all"):
             self.teach(app="game", label="playing", scope="app")
@@ -503,18 +535,19 @@ class TestServer(TempDirCase):
             self.assertEqual((status, out["ml"]["totalExamples"]), (200, 0))
             self.assertEqual(self.config()["categories"], before)
 
-    def test_ten_activities(self) -> None:
-        with fake_activities(TEN):
-            _, out = self.request("GET", "/api/activities")
-            self.assertEqual([a["id"] for a in out["activities"]], list(TEN))
-            self.record(("editor", "main", 20))
-            for label in ("coding", "errands"):
-                self.assertEqual(self.teach(app="editor", label=label, scope="app")[0], 200, label)
-                self.assertEqual(self.request("GET", "/api/apps")[1]["apps"][0]["label"], label)
-            status, out = self.edit(list="categories", op="add", item={"name": "C", "group": "play", "activity": "coding"})
-            self.assertEqual(status, 400)
-            self.assertIn("playing or chilling or watching or socializing", out["error"])
-            self.assertEqual(self.edit(list="limits", op="add", item={"id": "w", "name": "W", "matchType": "group", "pattern": "watching"})[0], 200)
+    def test_every_activity_can_be_chosen(self) -> None:
+        _, out = self.request("GET", "/api/activities")
+        self.assertEqual([a["id"] for a in out["activities"]], list(core.ACTIVITIES))
+        self.record(("editor", "Zzyzx", 20))
+        for activity, group in core.ACTIVITIES.items():
+            self.assertEqual(self.teach(app="editor", label=activity, scope="app")[0], 200, activity)
+            self.assertEqual(self.request("GET", "/api/apps")[1]["apps"][0]["label"], activity)
+            self.assertEqual(self.labels()[("editor", "Zzyzx")], (group, activity))
+            _, seen = self.request("GET", "/api/overview?range=today")
+            self.assertEqual({k for k, v in seen["summary"]["activities"].items() if v}, {activity})
+        status, out = self.edit(list="categories", op="add", item={"name": "C", "group": "play", "activity": "coding"})
+        self.assertEqual(status, 400)
+        self.assertIn("playing or watching or browsing", out["error"])
 
     def test_away_settings(self) -> None:
         def save(**changes):
