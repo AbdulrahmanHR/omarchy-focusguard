@@ -219,8 +219,12 @@ def update_legacy_activities(config: Dict[str, Any]) -> bool:
     for entry in categories if isinstance(categories, list) else []:
         old = str(entry.get("activity") or "").strip().lower() if isinstance(entry, dict) else ""
         if old in successors:
-            # The category's name may say which one; else the group's "anything else".
-            entry["activity"] = activity_in_name(entry.get("name"), successors[old]) or successors[old][-1]
+            # The category's name may say which one; without the field, the window does.
+            named = activity_in_name(entry.get("name"), successors[old])
+            if named is None:
+                del entry["activity"]
+            else:
+                entry["activity"] = named
     for rule in limits if isinstance(limits, list) else []:
         if not isinstance(rule, dict) or rule.get("matchType") != "group" or not isinstance(rule.get("pattern"), str):
             continue
@@ -509,9 +513,9 @@ _CATEGORY_ACTIVITY = (
     ("coding", re.compile(r"(?i)\bcod(e|ing)|program|develop|software")),
     ("writing", re.compile(r"(?i)writ|document|thesis")),
     ("working", re.compile(r"(?i)work|office|project|admin|meeting|design")),
-    ("playing", re.compile(r"(?i)\bgam(e|es|ing)\b|\bplay(ing)?\b")),
-    ("watching", re.compile(r"(?i)video|music|media|player|playlist|sport|series|film|movie|stream")),
+    ("playing", re.compile(r"(?i)gam(e|es|ing)\b|\bplay(ing|station)?\b")),
     ("browsing", re.compile(r"(?i)social|news|forum|shop|brows")),
+    ("watching", re.compile(r"(?i)video|music|media|player|playlist|sport|series|film|movie|stream")),
     ("messaging", re.compile(r"(?i)communicat|messag|chat|mail")),
     ("worship", re.compile(r"(?i)worship|pray|relig|quran|bible|faith")),
     ("errands", re.compile(r"(?i)errand|bank|bills|personal")),
@@ -608,7 +612,7 @@ class Classifier:
         strength = 6.0 if firm else (CATEGORY_ACTIVITY_STRENGTH if named else CATEGORY_NAME_STRENGTH)
         out["activity"], sure = ml_model.activity(app or "", title or "", group, hint, strength)
         out["activityUnsure"] = out["activity"] is not None and sure < ACTIVITY_SURE
-        out["activityGuessed"] = out["activity"] is not None and sure < 1.0 and not firm
+        out["activityGuessed"] = out["activity"] is not None and sure < 1.0 and not (firm and out["activity"] == hint)
         return out
 
     def _decide_group(
@@ -710,8 +714,11 @@ class Classifier:
 
         if verdict["taught"]:
             name = name_for(group)
-            if name.endswith(AI_CATEGORY_SUFFIX) and ml_model.activity(app_s, title_s, group)[0] == "playing":
-                name = games_category() or name
+            if name.endswith(AI_CATEGORY_SUFFIX):
+                activity, sure = ml_model.activity(app_s, title_s, group)
+                if activity == "playing" and games_category():
+                    # A label that only says Chill leaves the game to the model.
+                    name, seen["remindOnly"] = str(games_category()), sure < 1.0
             return result(name, group, "taught", **seen)
         # An app with one clear purpose (an editor, a game) is that, whatever its title.
         if app_rule is not None:
@@ -964,13 +971,13 @@ class LimitEvaluator:
                 best = cand
             else:
                 cand_key = (
-                    cls._SEVERITY[cand["status"]],
                     1 if cand["should_close"] else 0,
+                    cls._SEVERITY[cand["status"]],
                     -(cand["remaining_sec"] if cand["remaining_sec"] is not None else float("inf")),
                 )
                 best_key = (
-                    cls._SEVERITY[best["status"]],
                     1 if best["should_close"] else 0,
+                    cls._SEVERITY[best["status"]],
                     -(best["remaining_sec"] if best["remaining_sec"] is not None else float("inf")),
                 )
                 if cand_key > best_key:

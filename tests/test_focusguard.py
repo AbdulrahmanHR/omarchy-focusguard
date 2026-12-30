@@ -32,6 +32,7 @@ from focusguard_core import (  # noqa: E402
     DEFAULT_ACTIVITY,
     ActivityStore,
     Classifier,
+    activity_in_name,
     LimitEvaluator,
     PlayBank,
     ensure_config,
@@ -637,6 +638,8 @@ class TestActivities(unittest.TestCase):
                     {"name": "Mine", "group": "work", "appRegex": "^y$", "activity": "studying"},
                     {"name": "Chill > Media Players", "group": "play", "appRegex": "^z$", "activity": "chilling"},
                     {"name": "Focus > Work Notes", "group": "work", "appRegex": "^w$", "activity": "working"},
+                    {"name": "Chill > Social Media", "group": "play", "appRegex": "^s$", "activity": "chilling"},
+                    {"name": "Chill > Relax", "group": "play", "appRegex": "^r$", "activity": "chilling"},
                 ],
                 "limits": [
                     {"id": "a", "matchType": "group", "pattern": "working"},
@@ -646,7 +649,10 @@ class TestActivities(unittest.TestCase):
                 ],
             }), encoding="utf-8")
             cfg = ensure_config(path)
-            self.assertEqual([c["activity"] for c in cfg["categories"]], ["coding", "studying", "watching", "working"])
+            self.assertEqual([c.get("activity") for c in cfg["categories"]],
+                             ["coding", "studying", "watching", "working", "browsing", None])
+            for name, want in (("Chill > Videogames", "playing"), ("Chill > PlayStation", "playing"), ("Chill > Playlists", "watching")):
+                self.assertEqual(activity_in_name(name, ACTIVITIES), want, name)
 
             def hits(i):
                 return [a for a, g in ACTIVITIES.items() if rule_matches(cfg["limits"][i], "", "", "", g, a)]
@@ -1156,7 +1162,37 @@ class TestDaemonLearning(unittest.TestCase):
             self.assertEqual(self.daemon.active_activity, "playing")
             self.daemon._evaluate_limits()
             close.assert_not_called()
+            self.daemon.config["categories"].append({"name": "Chill > Fun", "group": "play", "appRegex": "^funapp$"})
+            self.daemon.classifier = Classifier(self.daemon.config["categories"])
+            self.show("funapp", "Zelda boss fight")
+            self.assertEqual(self.daemon.active_activity, "playing")
+            self.daemon._evaluate_limits()
+            close.assert_not_called()
+            # A label that only says Chill does not make it a game either.
+            self.daemon.config["limits"][0].update(matchType="category", pattern="^Chill > Gaming$")
+            self.daemon.ml_model.learn_app("zxqv.exe", "playing")
+            self.daemon.ml_model.train_example("zxqv.exe", "Zxqv", "play")
+            self.show("zxqv.exe", "Zxqv")
+            self.assertEqual(self.daemon.active_category, "Chill > Gaming")
+            self.daemon._evaluate_limits()
+            close.assert_not_called()
             self.daemon._handle_command({"cmd": "override", "group": "playing"})
+            close.assert_called_once()
+
+    def test_a_reminder_does_not_hide_a_limit_that_closes(self) -> None:
+        now = time.time()
+        self.daemon.store.record_span(now - 120, now - 1, "zxqv.exe", "Zxqv", "Uncategorized", "neutral", False)
+        self.daemon.ml_model.learn_app("zxqv.exe", "playing")
+        rule = {"name": "x", "enabled": True, "usePlayBank": False, "schedule": None, "action": "close"}
+        self.daemon.config["limits"] = [
+            {**rule, "id": "g", "matchType": "category", "pattern": "^Chill > Gaming$", "mode": "block", "dailyMinutes": 0},
+            {**rule, "id": "a", "matchType": "app", "pattern": "^zxqv", "mode": "timer", "dailyMinutes": 1},
+        ]
+        with mock.patch.object(self.mod, "_close_window", return_value=True) as close, mock.patch.object(
+            self.mod, "_send_notification"
+        ):
+            self.show("zxqv.exe", "Zxqv")
+            self.daemon._evaluate_limits()
             close.assert_called_once()
 
     def test_an_app_is_looked_up_once_its_address_is_known(self) -> None:

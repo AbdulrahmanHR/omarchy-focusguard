@@ -625,9 +625,7 @@ class FocusGuardDaemon:
         if match_type not in ("category", "group"):
             return True
         reason = self.active_reason
-        if reason.get("source") == "ml" and (
-            self.active_category.endswith(AI_CATEGORY_SUFFIX) or bool(reason.get("remindOnly"))
-        ):
+        if reason.get("remindOnly") or (reason.get("source") == "ml" and self.active_category.endswith(AI_CATEGORY_SUFFIX)):
             return False
         if match_type == "group" and reason.get("activityGuessed"):
             # Does it still match when only the group is known?
