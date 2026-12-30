@@ -120,6 +120,28 @@ class TestMidnight(LimitCase):
                     self.assertGreater(desk.closed()[0], 300 + minutes * 60 - 5)
 
 
+class TestSeveralLimits(LimitCase):
+    REMINDER = {"id": "r", "name": "Break", "pattern": "^steam$", "dailyMinutes": 2, "mode": "remind", "action": "notify"}
+
+    def test_a_used_up_reminder_does_not_hide_the_warnings_of_a_limit_that_closes(self) -> None:
+        for limits in ((self.REMINDER, GAMES), (GAMES, self.REMINDER), ({**self.REMINDER, "mode": "block"}, GAMES)):
+            with self.subTest(limits=[x["name"] for x in limits]), Desk(*limits) as desk:
+                desk.use("steam", seconds=1000)
+                self.assertEqual([e.text for e in desk.said("Games")][:2], ["Games: 5m remaining", "Games: 1m remaining"])
+                self.assertNear(desk.closed()[0], 600)
+                desk.edit(lambda cfg: next(x for x in cfg["limits"] if x["id"] == "g").update(dailyMinutes=30))
+                back = desk.at
+                desk.use("steam", seconds=1300)
+                self.told_before(desk, desk.closed(since=back)[0], back + 30)
+
+    def test_the_reminder_still_reminds_while_the_other_is_about_to_close(self) -> None:
+        with Desk({**self.REMINDER, "dailyMinutes": 7}, GAMES) as desk:
+            desk.use("steam", seconds=590)
+            self.assertIn("Break daily limit reached", [e.text for e in desk.said("Break")])
+            self.assertEqual([e.text for e in desk.said("Games")], ["Games: 5m remaining", "Games: 1m remaining"])
+            self.assertEqual(desk.daemon.last_alert["ruleName"], "Games")
+
+
 class TestLimitsWithoutAnId(LimitCase):
     BLOCK = {"name": "No games", "matchType": "group", "pattern": "playing", "mode": "block"}
 
