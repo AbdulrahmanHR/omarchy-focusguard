@@ -301,6 +301,15 @@ class TestWebFiles(unittest.TestCase):
         strings = json.loads((PLUGIN_DIR / "i18n/en.json").read_text("utf-8"))
         self.assertIn(f'press {strings["session.start"]}."', app)
 
+    def test_undo_puts_the_keyboard_back_on_what_was_labelled(self) -> None:
+        app = (PLUGIN_DIR / "web/app.js").read_text("utf-8")
+        teach = re.search(r"\n  async function teach\(.*?\n  \}\n", app, re.S).group(0)
+        # Both messages an Undo ends in take its button away, so both must move the keyboard.
+        self.assertEqual(len(re.findall(r"focusTarget\(target, true\)", teach)), 2)
+        for row in ('el("li", { class: "app"', 'el("section", { class: "ask"', 'el("section", { class: "review"'):
+            line = next(line for line in app.splitlines() if row in line)
+            self.assertIn("data: { app: ", line, "found again when the label's own button is gone")
+
 
 class TestServer(TempDirCase):
     def setUp(self) -> None:

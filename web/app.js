@@ -440,12 +440,14 @@
       out = await api("/api/ml/teach", { app: target.app, title: target.title || "", scope: target.scope, label, undo });
     } catch (err) {
       toast(err.message, { error: true });
+      if (undo) focusTarget(target, true); // The new message took the Undo button away.
       return false;
     }
     await Promise.all([loadDay(), loadReview(), state.trends ? loadTrends() : null, target.scope === "app" ? loadSettings() : null]);
     const name = target.scope === "app" ? target.name : "This page";
     if (undo) {
       toast("Undone");
+      focusTarget(target, true);
     } else {
       const text = label === "auto" ? "FocusGuard decides again" : name + " now counts as " + inline(byId(label).label);
       const kept = out.keptPages ? ". " + plural(out.keptPages, "page keeps", "pages keep") + " the label you gave " + (out.keptPages === 1 ? "it" : "them") : "";
@@ -479,9 +481,8 @@
     const item = (id, label, color) => el("button", {
       type: "button", role: "menuitemradio", "aria-checked": String(id === current), tabindex: -1, data: { label: id },
       onclick: () => {
-        const key = targetKey(target);
         closeMenu(true);
-        busy(anchor, () => teach(target, id)).then(() => focusTarget(key));
+        busy(anchor, () => teach(target, id)).then(() => focusTarget(target));
       },
     }, color ? swatch(color) : icon("undo"), el("span", { dir: "auto" }, label), id === current ? icon("check") : null);
 
@@ -567,10 +568,30 @@
     guide.focus();
   }
 
-  function focusTarget(key) {
+  const ownControl = (view, target) => [...view.querySelectorAll("[data-key]")].find((n) => n.dataset.key === targetKey(target));
+
+  // What stands in for an app or page whose own row is not in the page shown.
+  function nearControl(view, target) {
+    const find = (selector, wanted) => [...view.querySelectorAll(selector)].find(wanted);
+    const same = (n) => n.dataset.app === target.app;
+    const asked = find(".ask, .review", (n) => same(n) && (target.scope === "app" || n.dataset.title === target.title));
+    const app = find(".app", same); // A page is out of sight while its browser is closed.
+    return asked?.querySelector(".choice")
+      || app?.querySelector(".app-row button.pill") || app?.querySelector("button.app-open")
+      || view.querySelector("input[type=search]")
+      || view.querySelector(".block-head [aria-pressed=true], [data-focus=teach-all], .choice");
+  }
+
+  // Gives the keyboard a place again when what it was on is gone. Never leaves it on nothing.
+  function focusTarget(target, undone) {
     if (document.activeElement && document.activeElement !== document.body) return;
     const view = $("view-" + state.view);
-    ([...view.querySelectorAll("[data-key]")].find((n) => n.dataset.key === key) || $("main")).focus({ preventScroll: true });
+    const node = ownControl(view, target) || (undone && nearControl(view, target)) || $("main");
+    node.focus({ preventScroll: true });
+    // Undo sits at the bottom, so the keyboard may have come a long way from the row.
+    if (!undone || node === $("main") || !node.matches(":focus-visible")) return;
+    const box = node.getBoundingClientRect();
+    if (box.top < 76 || box.bottom > window.innerHeight - 84) node.scrollIntoView({ block: "center" });
   }
 
   // The label of an app or page. Press it to change it.
@@ -677,7 +698,7 @@
       const bar = partsBar(parts, app.seconds);
       bar.style.width = Math.max(1, (app.seconds / most) * 100) + "%";
       const name = [el("span", { class: "app-name", dir: "auto" }, app.name), app.pageCount > 1 ? el("span", { class: "quiet" }, app.browser ? plural(app.pageCount, "page") : plural(app.pageCount, "window")) : null];
-      return el("li", { class: "app" + (open ? " open" : "") },
+      return el("li", { class: "app" + (open ? " open" : ""), data: { app: app.app } },
         el("div", { class: "app-row" },
           canOpen ? el("button", { type: "button", class: "app-open", "aria-expanded": String(open), data: { open: app.app }, title: app.app, onclick: flip }, icon("chevron"), name)
             : el("span", { class: "app-open still" }, name),
@@ -816,11 +837,11 @@
     }
     const ask = asks.filter((a) => a.seconds >= 300 && !state.dismissed.has(targetKey(a))).sort((a, b) => b.seconds - a.seconds)[0];
     if (ask) {
-      return el("section", { class: "ask", "aria-label": "Question" },
+      return el("section", { class: "ask", "aria-label": "Question", data: { app: ask.app, title: ask.title || "" } },
         el("div", { class: "ask-head" },
           el("p", null, el("strong", { dir: "auto" }, pageName(ask.title, ask.name) || ask.name), " took " + duration(ask.seconds) + ". What was it?"),
           button("Not now", () => { state.dismissed.add(targetKey(ask)); renderToday(); $("main").focus({ preventScroll: true }); }, { kind: "bare" })),
-        choices((label) => teach(ask, label).then(() => focusTarget(targetKey(ask))), ask.guess, state.activities.length > 6));
+        choices((label) => teach(ask, label).then(() => focusTarget(ask)), ask.guess, state.activities.length > 6));
     }
     const bank = data.playBank;
     if (bank.enabled !== false && bank.remainingSec <= 0 && bank.usedSec > 0) {
@@ -1134,7 +1155,7 @@
     });
     const because = (item.because || []).join(", ");
     const title = pageName(item.title, item.name) || item.name;
-    return el("section", { class: "review", "aria-label": "Window to check" },
+    return el("section", { class: "review", "aria-label": "Window to check", data: { app: item.app, title: item.title } },
       el("div", { class: "review-what" },
         el("h2", { dir: "auto", title: item.title }, title),
         el("p", { class: "quiet" }, (title === item.name ? "" : item.name + ", ") + duration(item.seconds) + " this week")),
