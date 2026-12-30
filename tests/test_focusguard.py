@@ -6,6 +6,8 @@ import csv
 import datetime as dt
 import importlib.util
 import json
+import os
+import re
 import sys
 import tempfile
 import time
@@ -18,24 +20,35 @@ BIN_DIR = PLUGIN_DIR / "bin"
 if str(BIN_DIR) not in sys.path:
     sys.path.insert(0, str(BIN_DIR))
 
+import focusguard_apps  # noqa: E402
 import focusguard_sound  # noqa: E402
 from focusguard_coach import Coach, clean_settings  # noqa: E402
 from focusguard_core import (  # noqa: E402
     PRIVATE_WINDOW_TITLE,
     ACTIVITIES,
+    ACTIVITY_LABELS,
+    ACTIVITY_SURE,
+    CONFIG_SCHEMA,
+    DEFAULT_ACTIVITY,
     ActivityStore,
     Classifier,
+    activity_in_name,
     LimitEvaluator,
     PlayBank,
     ensure_config,
     is_in_schedule,
     is_private_window,
     load_default_config,
+    normalize_activity,
     normalize_group,
     redact_title_if_private,
+    rule_matches,
 )
 from focusguard_ml import PersonalClassifier, extract_features  # noqa: E402
 
+
+# The apps installed here must not change what the tests see.
+os.environ["XDG_DATA_HOME"] = os.environ["XDG_DATA_DIRS"] = "/nonexistent"
 
 # Tests must never make a sound: no player can be found.
 focusguard_sound.shutil = mock.Mock(which=lambda _name: None)
@@ -457,7 +470,7 @@ class TestConfigBootstrap(unittest.TestCase):
             cfg_path = Path(tmp) / "focusguard" / "config.json"
             cfg = ensure_config(cfg_path, PLUGIN_DIR / "default-config.json")
             self.assertTrue(cfg_path.exists())
-            self.assertEqual(cfg["schemaVersion"], 1)
+            self.assertEqual(cfg["schemaVersion"], CONFIG_SCHEMA)
             self.assertEqual(cfg["minDwellSeconds"], 3)
             self.assertEqual(cfg["enforcementMode"], "enforce")
             self.assertEqual(cfg["studyKeywords"], [])
@@ -586,6 +599,117 @@ class TestDaemonAppOverride(unittest.TestCase):
             self.assertEqual(self.daemon.active_group, "play")
 
 
+class TestActivities(unittest.TestCase):
+    def test_the_popup_shows_exactly_the_known_activities(self) -> None:
+        self.assertLessEqual(len(ACTIVITIES), 10)
+        self.assertEqual(set(ACTIVITY_LABELS), set(ACTIVITIES))
+        rows = re.findall(r'group: "(\w+)", ids: \[([^\]]*)\]', (PLUGIN_DIR / "Shared.js").read_text(encoding="utf-8"))
+        shown = {name: group for group, names in rows for name in re.findall(r'"(\w+)"', names)}
+        self.assertEqual(shown, ACTIVITIES)
+        words = json.loads((PLUGIN_DIR / "i18n" / "en.json").read_text(encoding="utf-8"))
+        for name, label in ACTIVITY_LABELS.items():
+            self.assertEqual(words[f"activity.{name}"], label)
+            self.assertTrue(words[f"activity.{name}.hint"])
+        for name in re.findall(r'strings\.t\("([\w.]+)"\)', (PLUGIN_DIR / "Panel.qml").read_text(encoding="utf-8")):
+            self.assertIn(name, words)
+        for group, name in DEFAULT_ACTIVITY.items():
+            self.assertEqual(ACTIVITIES[name], group)
+
+    def test_names_from_before(self) -> None:
+        self.assertEqual((normalize_activity("Gaming"), normalize_group("gaming")), ("playing", "play"))
+        self.assertEqual((normalize_activity("chilling"), normalize_group("chilling")), (None, "play"))
+
+        def hit(pattern, activity):
+            return rule_matches({"matchType": "group", "pattern": pattern}, "", "", "", ACTIVITIES[activity], activity)
+
+        for pattern in ("chilling", "^Chilling$"):
+            self.assertEqual([a for a in ACTIVITIES if hit(pattern, a)], ["watching", "browsing"])
+        self.assertEqual([a for a in ACTIVITIES if hit("gaming", a)], ["playing"])
+        self.assertEqual([a for a in ACTIVITIES if hit("neutral", a)], ["messaging", "worship", "errands"])
+        self.assertEqual([a for a in ACTIVITIES if hit("^(studying|play)$", a)], ["studying", "playing", "watching", "browsing"])
+
+    def test_config_moves_to_the_new_names_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({
+                "schemaVersion": 1,
+                "categories": [
+                    {"name": "Focus > Coding", "group": "work", "appRegex": "^x$", "activity": "working"},
+                    {"name": "Mine", "group": "work", "appRegex": "^y$", "activity": "studying"},
+                    {"name": "Chill > Media Players", "group": "play", "appRegex": "^z$", "activity": "chilling"},
+                    {"name": "Focus > Work Notes", "group": "work", "appRegex": "^w$", "activity": "working"},
+                    {"name": "Chill > Social Media", "group": "play", "appRegex": "^s$", "activity": "chilling"},
+                    {"name": "Chill > Relax", "group": "play", "appRegex": "^r$", "activity": "chilling"},
+                ],
+                "limits": [
+                    {"id": "a", "matchType": "group", "pattern": "working"},
+                    {"id": "b", "matchType": "group", "pattern": "^(playing|chilling)$"},
+                    {"id": "c", "matchType": "category", "pattern": "working"},
+                    {"id": "e", "matchType": "group", "pattern": "\\bchilling\\b"},
+                ],
+            }), encoding="utf-8")
+            cfg = ensure_config(path)
+            self.assertEqual([c.get("activity") for c in cfg["categories"]],
+                             ["coding", "studying", "watching", "working", "browsing", None])
+            for name, want in (("Chill > Videogames", "playing"), ("Chill > PlayStation", "playing"), ("Chill > Playlists", "watching")):
+                self.assertEqual(activity_in_name(name, ACTIVITIES), want, name)
+
+            def hits(i):
+                return [a for a, g in ACTIVITIES.items() if rule_matches(cfg["limits"][i], "", "", "", g, a)]
+
+            self.assertEqual(hits(0), ["coding", "writing", "working"])
+            self.assertEqual(hits(1), ["playing", "watching", "browsing"])
+            self.assertEqual(cfg["limits"][2]["pattern"], "working")
+            self.assertEqual(hits(3), ["watching", "browsing"])
+            saved = path.read_text(encoding="utf-8")
+            self.assertEqual(json.loads(saved)["schemaVersion"], CONFIG_SCHEMA)
+            # From now on "working" means only that.
+            fresh = json.loads(saved)
+            fresh["limits"] = [{"id": "d", "matchType": "group", "pattern": "working"}]
+            path.write_text(json.dumps(fresh), encoding="utf-8")
+            cfg = ensure_config(path)
+            self.assertEqual(hits(0), ["working"])
+
+
+class TestApps(unittest.TestCase):
+    def test_desktop_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "applications"
+            folder.mkdir()
+
+            def entry(file, name, categories, wm=""):
+                (folder / f"{file}.desktop").write_text(
+                    f"[Desktop Entry]\nName={name}\nCategories={categories}\nStartupWMClass={wm}\n"
+                    "[Desktop Action x]\nName=Other\nCategories=Game;\n", encoding="utf-8")
+
+            entry("some-launcher", "Some Launcher", "Game;", "SomeLauncher")
+            entry("Space Trip", "Space Trip", "Game;")
+            entry("org.x.Chat", "Chat", "Network;InstantMessaging;")
+            entry("browser", "Browser", "Network;WebBrowser;Game;")
+            entry("tool", "Tool", "Utility;")
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": tmp}):
+                apps = focusguard_apps.DesktopApps()
+                for app, want in (("SomeLauncher", "playing"), ("SpaceTrip.x86_64", "playing"), ("org.x.Chat", "messaging"),
+                                  ("browser", None), ("tool", None), ("zxqv", None), ("", None)):
+                    self.assertEqual(apps.activity(app), want, app)
+
+    def test_game_processes_carry_their_launchers_marks(self) -> None:
+        def ask(env, args=b"", app="zxqv.exe"):
+            files = {"environ": env, "cmdline": args}
+            with mock.patch.object(Path, "read_bytes", lambda p: files[p.name]):
+                return focusguard_apps.is_game_process(app, 4242)
+
+        for categories, want in (("Graphics;RasterGraphics;Viewer", None), ("Office;Viewer", None), ("AudioVideo;Video;Recorder", None),
+                                 ("Graphics;RasterGraphics", "working"), ("AudioVideo;Player", "watching")):
+            self.assertEqual(focusguard_apps.activity_of_categories(categories.split(";")), want, categories)
+        self.assertTrue(ask(b"A=1\0SteamAppId=42\0"))
+        self.assertFalse(ask(b"A=1\0SteamAppId=0\0"))
+        self.assertTrue(ask(b"", b"game.exe\0-epicapp=abc\0"))
+        self.assertFalse(ask(b"SteamAppId=42\0", app="brave-browser"), "a page opened from a game is not one")
+        self.assertFalse(ask(b"WINEPREFIX=/x\0"), "not every Windows program is a game")
+        self.assertFalse(focusguard_apps.is_game_process("zxqv.exe", None))
+
+
 class TestPersonalClassifier(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -657,9 +781,15 @@ class TestPersonalClassifier(unittest.TestCase):
     def test_activity_within_the_group(self) -> None:
         for title, want in (
             ("Hash Tables Lecture 4 - YouTube - Brave", "studying"),
-            ("fix: merge pull request #12 - GitHub - Brave", "working"),
+            ("fix: merge pull request #12 - GitHub - Brave", "coding"),
+            ("Weekly standup meeting agenda - Brave", "working"),
+            ("Thesis draft.docx - Google Docs - Brave", "writing"),
             ("Minecraft gameplay walkthrough - YouTube - Brave", "playing"),
-            ("Galatasaray maç özeti - YouTube - Brave", "chilling"),
+            ("Galatasaray maç özeti - YouTube - Brave", "watching"),
+            ("r/linux subreddit - Reddit - Brave", "browsing"),
+            ("Inbox (3) - Gmail - Brave", "messaging"),
+            ("سورة الكهف تلاوة خاشعة - YouTube - Brave", "worship"),
+            ("Flight booking and hotel reservation - Brave", "errands"),
         ):
             got = self.judge(title)
             self.assertEqual((got["activity"], got["activityUnsure"]), (want, False), title)
@@ -674,11 +804,48 @@ class TestPersonalClassifier(unittest.TestCase):
             self.assertEqual(model.activity("brave-browser", title, "work"), ("studying", 1.0))
             self.assertEqual(model.activity("brave-browser", "Zorblax Weekly 13", "work")[0], "studying")
         self.assertEqual(self.judge(title)["group"], "work")
-        self.model.train_example("brave-browser", title, "chilling")
-        self.assertEqual((self.judge(title)["group"], self.judge(title)["activity"]), ("play", "chilling"))
+        self.model.train_example("brave-browser", title, "worship")
+        self.assertEqual((self.judge(title)["group"], self.judge(title)["activity"]), ("neutral", "worship"))
         self.model.forget("brave-browser", title)
         self.assertEqual(self.model.stats()["activityCounts"], dict.fromkeys(ACTIVITIES, 0))
         self.assertEqual(self.model._user_activity, {})
+
+    def test_confidence_is_a_share_of_every_choice(self) -> None:
+        # Nothing to go on: the group's general activity, and no more than an even share.
+        self.assertEqual(self.model.activity("brave-browser", "Zxqv", "work"), ("working", 0.25))
+        self.assertEqual(self.model.activity("brave-browser", "Zxqv", "play")[0], "browsing")
+        self.assertIsNone(self.model.activity("brave-browser", "Zxqv", "neutral")[0])
+        self.assertEqual(self.model.activity("brave-browser", "Zxqv", None), (None, 0.0))
+        # Words for two activities cancel out.
+        self.assertLess(self.model.activity("brave-browser", "docker invoice", "work")[1], ACTIVITY_SURE)
+        self.assertGreater(self.model.activity("brave-browser", "docker kubernetes", "work")[1], ACTIVITY_SURE)
+
+    def test_one_label_does_not_turn_a_common_word(self) -> None:
+        self.model.train_example("org.example.agent", "Epic Games missing game icons", "work")
+        self.assertNotEqual(self.judge("Epic Games Launcher", app="somelauncher")["group"], "work")
+
+    def test_the_system_knows_games(self) -> None:
+        for app in ("Foo Bar.x86_64", "steam_app_42", "Thing-Win64-Shipping.exe"):
+            got = self.judge("Zxqv", app=app)
+            self.assertEqual((got["group"], got["activity"], got["category"]), ("play", "playing", "Chill > Gaming"), app)
+        unknown = self.judge("Zxqv", app="zxqv.exe")
+        self.assertEqual((unknown["group"], unknown["unsure"], unknown["mlGroup"]), ("neutral", True, "play"))
+        self.assertTrue(self.model.learn_app("zxqv.exe", "playing"))
+        self.assertFalse(self.model.learn_app("zxqv.exe", "playing"))
+        self.assertEqual(PersonalClassifier(self.store.conn).app_activity("ZXQV.exe"), "playing")
+        got = self.judge("Zxqv", app="zxqv.exe")
+        self.assertEqual((got["activity"], got["remindOnly"]), ("playing", True))
+        # The user knows better than the system.
+        self.model.train_example("zxqv.exe", "Zxqv", "coding")
+        self.assertEqual(self.judge("Other", app="zxqv.exe")["group"], "work")
+
+    def test_the_app_says_more_than_a_mixed_category(self) -> None:
+        for app, title, want in (
+            ("libreoffice-writer", "Untitled 1", "writing"), ("org.gnome.Evince", "a.pdf", "studying"),
+            ("code", "main.py", "coding"), ("code", "chapter2.tex - paper", "writing"),
+            ("ONLYOFFICE", "notes.pdf", "studying"), ("ONLYOFFICE", "a.docx", "writing"),
+        ):
+            self.assertEqual(self.judge(title, app=app)["activity"], want, (app, title))
 
     def test_app_rules_keywords_and_switch_off(self) -> None:
         self.assertEqual(self.judge("Funny pranks", app="kitty")["category"], "Focus > Coding")
@@ -930,6 +1097,122 @@ class TestDaemonLearning(unittest.TestCase):
         self.daemon._handle_command({"cmd": "override", "group": "auto"})
         self.assertFalse(self.sent[-1]["active"]["chosen"])
 
+    def test_neutral_activity_is_tracked_but_earns_nothing(self) -> None:
+        self.show("brave-browser", "Zorblax 1 - Brave")
+        self.daemon._handle_command({"cmd": "override", "group": "worship"})
+        active = self.sent[-1]["active"]
+        self.assertEqual((active["activity"], active["group"], active["chosen"], active["activityUnsure"]),
+                         ("worship", "neutral", True, False))
+        now = time.time()
+        self.daemon.span_start_ts = now - 90
+        self.daemon._flush_span(now)
+        self.daemon._emit_status(now)
+        today = self.sent[-1]["today"]
+        self.assertEqual((today["activities"]["worship"], today["neutralSec"]), (90, 90))
+        self.assertEqual((today["workSec"], today["playSec"]), (0, 0))
+        rule = {"matchType": "group", "pattern": "worship"}
+        self.assertGreater(self.daemon.store.usage_for_rule_today(rule, now), 80)
+        self.assertEqual(self.daemon.store.usage_for_rule_today({**rule, "pattern": "errands"}, now), 0)
+        self.daemon._handle_command({"cmd": "app_override", "app": "brave-browser", "group": "messaging", "minutes": 5})
+        self.assertEqual(self.sent[-1]["active"]["activity"], "messaging")
+
+    def test_old_name_still_works_as_a_command(self) -> None:
+        self.show("brave-browser", "Zorblax 1 - Brave")
+        self.daemon._handle_command({"cmd": "override", "group": "chilling"})
+        active = self.sent[-1]["active"]
+        self.assertEqual((active["group"], active["chosen"]), ("play", True))
+        self.assertIn(active["activity"], ("watching", "browsing"))
+
+    def test_a_game_the_system_found_is_reminded_about_not_closed(self) -> None:
+        self.daemon.config["limits"] = [
+            {"id": "g", "name": "Games", "enabled": True, "matchType": "category", "pattern": "^Chill > Gaming$",
+             "mode": "block", "dailyMinutes": 0, "usePlayBank": False, "schedule": None, "action": "close"}
+        ]
+        with mock.patch.object(self.mod, "_close_window") as close, mock.patch.object(
+            self.mod, "_send_notification"
+        ) as note, mock.patch.object(self.mod, "is_game_process", return_value=True) as asked:
+            self.show("zxqv.exe", "Zxqv")
+            self.show("zxqv.exe", "Zxqv level 2")
+            self.assertEqual(asked.call_count, 1, "each app is looked up once")
+            self.assertEqual(self.daemon.active_category, "Chill > Gaming")
+            self.daemon._evaluate_limits()
+            note.assert_called_once()
+            close.assert_not_called()
+            # A limit of the user's on this very app is not hidden by that one.
+            self.daemon.config["limits"].append({**self.daemon.config["limits"][0], "id": "a", "matchType": "app", "pattern": "^zxqv"})
+            self.daemon._evaluate_limits()
+            close.assert_called_once()
+            # Saying it is a game keeps it under the limit for games.
+            self.daemon._handle_command({"cmd": "override", "group": "playing"})
+            self.assertEqual(self.daemon.active_category, "Chill > Gaming")
+            # Clearing history clears what was stored about apps, not what is true.
+            self.daemon.store.clear_history("all")
+            self.daemon._refresh_classification()
+            self.assertTrue(self.daemon.ml_model.known_game("zxqv.exe"))
+
+    def test_a_guessed_activity_never_closes_a_window(self) -> None:
+        self.daemon.config["limits"] = [
+            {"id": "g", "name": "Games", "enabled": True, "matchType": "group", "pattern": "playing",
+             "mode": "block", "dailyMinutes": 0, "usePlayBank": False, "schedule": None, "action": "close"}
+        ]
+        with mock.patch.object(self.mod, "_close_window", return_value=True) as close, mock.patch.object(
+            self.mod, "_send_notification"
+        ):
+            self.show("brave-browser", "Zelda boss fight - YouTube - Brave")
+            self.assertEqual(self.daemon.active_activity, "playing")
+            self.daemon._evaluate_limits()
+            close.assert_not_called()
+            self.daemon.config["categories"].append({"name": "Chill > Fun", "group": "play", "appRegex": "^funapp$"})
+            self.daemon.classifier = Classifier(self.daemon.config["categories"])
+            self.show("funapp", "Zelda boss fight")
+            self.assertEqual(self.daemon.active_activity, "playing")
+            self.daemon._evaluate_limits()
+            close.assert_not_called()
+            # A label that only says Chill does not make it a game either.
+            self.daemon.config["limits"][0].update(matchType="category", pattern="^Chill > Gaming$")
+            self.daemon.ml_model.learn_app("zxqv.exe", "playing")
+            self.daemon.ml_model.train_example("zxqv.exe", "Zxqv", "play")
+            self.show("zxqv.exe", "Zxqv")
+            self.assertEqual(self.daemon.active_category, "Chill > Gaming")
+            self.daemon._evaluate_limits()
+            close.assert_not_called()
+            self.daemon._handle_command({"cmd": "override", "group": "playing"})
+            close.assert_called_once()
+
+    def test_a_reminder_does_not_hide_a_limit_that_closes(self) -> None:
+        now = time.time()
+        self.daemon.store.record_span(now - 120, now - 1, "zxqv.exe", "Zxqv", "Uncategorized", "neutral", False)
+        self.daemon.ml_model.learn_app("zxqv.exe", "playing")
+        rule = {"name": "x", "enabled": True, "usePlayBank": False, "schedule": None, "action": "close"}
+        self.daemon.config["limits"] = [
+            {**rule, "id": "g", "matchType": "category", "pattern": "^Chill > Gaming$", "mode": "block", "dailyMinutes": 0},
+            {**rule, "id": "a", "matchType": "app", "pattern": "^zxqv", "mode": "timer", "dailyMinutes": 1},
+        ]
+        with mock.patch.object(self.mod, "_close_window", return_value=True) as close, mock.patch.object(
+            self.mod, "_send_notification"
+        ):
+            self.show("zxqv.exe", "Zxqv")
+            self.daemon._evaluate_limits()
+            close.assert_called_once()
+
+    def test_an_app_is_looked_up_once_its_address_is_known(self) -> None:
+        self.daemon.config["minDwellSeconds"] = 0
+        with mock.patch.object(self.mod, "is_game_process", side_effect=lambda _a, pid: pid == 7), mock.patch.object(
+            self.mod, "_query_pid", side_effect=lambda a: 7 if a == "b7" else None
+        ):
+            self.daemon._handle_hypr_line("activewindow>>zxqv.exe,Zxqv", now_ts=time.time())
+            self.daemon._handle_hypr_line("activewindowv2>>b7", now_ts=time.time())
+        self.assertEqual(self.daemon.active_activity, "playing")
+
+    def test_updating_history_leaves_todays_groups_alone(self) -> None:
+        now, store = time.time(), self.daemon.store
+        today = self.mod.local_day_bounds(now)[0]
+        for start in (today - 500, today + 1):
+            store.record_span(start, start + 60, "Zxqv.x86_64", "Zxqv", "Uncategorized", "neutral", False)
+        store.conn.execute("PRAGMA user_version = 4")
+        self.daemon._update_history()
+        self.assertEqual([r[0] for r in store.conn.execute("SELECT group_name FROM spans ORDER BY start_ts")], ["play", "neutral"])
+
     def test_plain_group_labels_stay_open_until_an_activity_is_chosen(self) -> None:
         self.show("brave-browser", "Zorblax 1 - Brave")
         self.daemon._handle_command({"cmd": "override", "group": "focus"})
@@ -941,9 +1224,9 @@ class TestDaemonLearning(unittest.TestCase):
 
     def test_relabel_never_mixes_groups(self) -> None:
         store = self.daemon.store
-        store.record_span(100, 200, "brave-browser", "Clip", "Chill > Video", "play", False, None, "chilling")
+        store.record_span(100, 200, "brave-browser", "Clip", "Chill > Video", "play", False, None, "watching")
         for group in ("work", "neutral"):
-            store.relabel_events("brave-browser", "Clip", group, None, "chilling")
+            store.relabel_events("brave-browser", "Clip", group, None, "watching")
             row = store.conn.execute("SELECT group_name, activity FROM spans").fetchone()
             self.assertEqual(tuple(row), (group, None))
 
@@ -954,6 +1237,63 @@ class TestDaemonLearning(unittest.TestCase):
         store.fill_activities(self.daemon.classifier, self.daemon.ml_model, self.daemon.config["ml"])
         got = [tuple(r) for r in store.conn.execute("SELECT activity, override_group FROM spans ORDER BY start_ts")]
         self.assertEqual(got, [("studying", "work"), ("playing", None)])
+
+    def test_history_from_the_four_activities_moves_once(self) -> None:
+        store, model = self.daemon.store, self.daemon.ml_model
+        old = [  # app, title, group, override, old activity, expected
+            ("brave-browser", "fix: merge pull request - GitHub", "work", "work", "working", "coding"),
+            ("brave-browser", "Zorblax", "work", "work", "working", "working"),
+            ("brave-browser", "Hash Tables Lecture", "work", None, "studying", "studying"),
+            ("steam", "Steam", "play", None, "playing", "playing"),
+            ("brave-browser", "Galatasaray maç özeti", "play", "play", "chilling", "watching"),
+            ("brave-browser", "Quuxly", "play", "play", "chilling", None),
+            ("quran-reader", "Quran Reader", "neutral", "neutral", None, "worship"),
+            ("brave-browser", "Blorp", "neutral", "neutral", None, None),
+        ]
+        for i, (app, title, group, override, activity, _want) in enumerate(old):
+            store.conn.execute(
+                "INSERT INTO spans (start_ts, end_ts, app, title, category, group_name, is_afk, override_group, activity)"
+                " VALUES (?, ?, ?, ?, 'Focus > Study Session', ?, 0, ?, ?)",
+                (100 * i, 100 * i + 60, app, title, group, override, activity),
+            )
+        for title, label, activity in (("Galatasaray maç özeti", "play", "chilling"), ("Zorblax", "work", "working")):
+            store.conn.execute(
+                "INSERT INTO ml_examples (ts, app, title, label, activity) VALUES (1, 'brave-browser', ?, ?, ?)",
+                (title, label, activity),
+            )
+        store.conn.execute("PRAGMA user_version = 4")
+        store.conn.commit()
+
+        # Another process may read before the daemon has moved anything.
+        with ActivityStore(store.db_path) as other:
+            totals = other.query_summary(0, 1000)
+            self.assertEqual(sum(totals["activities"][a] for a in ("playing", "watching", "browsing")), totals["playSec"])
+            self.assertEqual(PersonalClassifier(other.conn).activity("brave-browser", "Galatasaray maç özeti", "play"),
+                             ("watching", 1.0))
+
+        rows = lambda: [tuple(r) for r in store.conn.execute(  # noqa: E731
+            "SELECT title, group_name, start_ts, end_ts, activity FROM spans ORDER BY start_ts")]
+        before = rows()
+        self.daemon._update_history()
+        after = rows()
+        self.assertEqual([r[:4] for r in after], [r[:4] for r in before], "no time or group is lost")
+        for (_a, title, *_rest, want), row in zip(old, after):
+            if title == "Quuxly":
+                self.assertIn(row[4], ("watching", "browsing"))
+            else:
+                self.assertEqual(row[4], want, title)
+        labels = lambda: store.conn.execute("SELECT activity FROM ml_examples ORDER BY id").fetchall()  # noqa: E731
+        self.assertEqual([r[0] for r in labels()], ["watching", "working"])
+
+        store.conn.execute("PRAGMA user_version = 4")
+        self.daemon._update_history()
+        self.assertEqual(rows(), after, "a second run changes nothing")
+
+        # An older FocusGuard that is still open can write an old name later.
+        store.conn.execute("UPDATE spans SET activity = 'chilling' WHERE title = 'Steam'")
+        self.daemon._update_history()
+        self.assertFalse(store.has_legacy_activities())
+        self.assertEqual(model.stats()["activityCounts"]["watching"], 1)
 
     def test_app_limit_still_closes_a_page_the_model_decided(self) -> None:
         self.daemon.config["limits"] = [

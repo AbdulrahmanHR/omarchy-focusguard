@@ -49,6 +49,8 @@ Panel {
   readonly property bool switchedOn: !fg || fg.switchedOn !== false
   readonly property bool live: daemonReady && switchedOn
   readonly property bool isAfk: fg ? Boolean(fg.afk) : false
+  // Nothing typed for a while, but a video is playing.
+  readonly property bool isWatching: !isAfk && Boolean(fg) && String(fg.presence || "") === "watching"
   readonly property string enforcementMode: fg && fg.enforcementMode ? String(fg.enforcementMode) : "enforce"
   readonly property var activeInfo: fg && fg.active
     ? fg.active
@@ -100,7 +102,7 @@ Panel {
   readonly property string statusNote: {
     if (activeInfo.source === "privacy") return strings.t("note.private")
     if (unsure) return strings.t("note.unsure")
-    return activeGroup === "neutral" ? strings.t("note.neutral") : ""
+    return activity === "" ? strings.t("note.neutral") : ""
   }
 
   readonly property bool hasActiveApp: live && !isAfk && activeAppName !== ""
@@ -230,25 +232,30 @@ Panel {
     if (root.fg) root.fg.setEnforcement(root.enforcementMode === "remind" ? "enforce" : "remind")
   }
 
-  // One cursor shared by keyboard and mouse.
-  readonly property var activities: ["working", "studying", "playing", "chilling"]
+  // One cursor shared by keyboard and mouse. Its targets lie in rows, as they
+  // do on screen. Left and right change a length instead of moving off it.
   property bool cursorActive: false
   property string cursorTarget: "dashboard"
-  property int activityCursor: 0
-  readonly property var cursorTargets: {
-    var targets = ["dashboard"]
-    if (daemonReady) targets.push("power")
-    if (isAlerting) targets.push("snooze")
-    if (hasActiveApp) targets.push("activity")
-    if (live) {
-      targets.push("session")
-      if (phase === "idle") targets.push("focusLength", "breakLength")
-      else if (phase === "break") targets.push("extend")
-      targets.push("enforce")
+  readonly property var cursorRows: {
+    var rows = [daemonReady ? ["dashboard", "power"] : ["dashboard"]]
+    if (isAlerting) rows.push(["snooze"])
+    if (hasActiveApp) {
+      for (var i = 0; i < Shared.activityRows.length; i++)
+        rows.push(Shared.activityRows[i].ids.map(function(id) { return "activity:" + id }))
     }
-    return targets
+    if (live) {
+      rows.push(phase === "break" ? ["session", "extend"] : ["session"])
+      if (phase === "idle") rows.push(["focusLength"], ["breakLength"])
+      rows.push(["enforce"])
+    }
+    return rows
   }
-  onCursorTargetsChanged: if (cursorTargets.indexOf(cursorTarget) < 0) cursorTarget = "dashboard"
+  onCursorRowsChanged: if (rowOf(cursorTarget) < 0) cursorTarget = "dashboard"
+
+  function rowOf(target) {
+    for (var i = 0; i < cursorRows.length; i++) if (cursorRows[i].indexOf(target) >= 0) return i
+    return -1
+  }
 
   function cursorOn(target) { return cursorActive && cursorTarget === target }
 
@@ -259,15 +266,24 @@ Panel {
 
   function moveCursor(dx, dy) {
     if (!cursorActive) { cursorActive = true; return }
-    if (dy !== 0) {
-      var next = cursorTargets.indexOf(cursorTarget) + dy
-      cursorTarget = cursorTargets[Math.max(0, Math.min(cursorTargets.length - 1, next))]
-      if (cursorTarget === "activity") activityCursor = Math.max(0, activities.indexOf(activity))
-    } else if (cursorTarget === "activity") {
-      activityCursor = Math.max(0, Math.min(activities.length - 1, activityCursor + dx))
-    } else if (cursorTarget === "focusLength" || cursorTarget === "breakLength") {
+    if (dx !== 0 && (cursorTarget === "focusLength" || cursorTarget === "breakLength")) {
       stepLength(cursorTarget, dx)
+      return
     }
+    var at = rowOf(cursorTarget)
+    var row = cursorRows[at]
+    var column = row.indexOf(cursorTarget)
+    if (dy === 0) {
+      cursorTarget = row[Math.max(0, Math.min(row.length - 1, column + dx))]
+      return
+    }
+    var next = cursorRows[Math.max(0, Math.min(cursorRows.length - 1, at + dy))]
+    if (next === row) return
+    // Straight up or down between activities; from elsewhere, to the lit one.
+    var fromActivity = cursorTarget.indexOf("activity:") === 0
+    var lit = next.indexOf("activity:" + activity)
+    cursorTarget = next[fromActivity && next[0].indexOf("activity:") === 0
+      ? Math.min(column, next.length - 1) : Math.max(0, lit)]
   }
 
   function activateCursor() {
@@ -275,7 +291,7 @@ Panel {
     if (cursorTarget === "dashboard") launchDashboard()
     else if (cursorTarget === "power") togglePower()
     else if (cursorTarget === "snooze") snooze()
-    else if (cursorTarget === "activity") chooseActivity(activities[activityCursor])
+    else if (cursorTarget.indexOf("activity:") === 0) chooseActivity(cursorTarget.slice(9))
     else if (cursorTarget === "session") toggleSession()
     else if (cursorTarget === "extend") extendSession()
     else if (cursorTarget === "enforce") toggleEnforcement()
@@ -289,12 +305,42 @@ Panel {
     elide: Text.ElideRight
   }
 
+  // Every text button in the popup.
+  component TextButton: Button {
+    property string target: ""
+    fontFamily: root.fontFamily
+    fontSize: Style.font.bodySmall
+    foreground: root.foreground
+    bordered: true
+    hasCursor: root.cursorOn(target)
+    onHovered: function(on) { if (on) root.pointAt(target) }
+  }
+
+  // The bold line that opens a section, with a quiet one under it.
+  component SectionLabels: Column {
+    property alias title: titleLabel.text
+    property alias hint: hintLabel.text
+    property alias titleColor: titleLabel.color
+    property real titleInset: 0  // room for a note beside the title
+    spacing: Style.space(2)
+
+    Label { id: titleLabel; width: parent.width - parent.titleInset; font.bold: true }
+    Label {
+      id: hintLabel
+      visible: text !== ""
+      width: parent.width
+      maximumLineCount: 1
+      color: root.dim
+      font.pixelSize: Style.font.bodySmall
+    }
+  }
+
   // "-  Focus 50m  +"
   component LengthPicker: CursorSurface {
     id: picker
     property string target: ""
     property string label: ""
-    implicitHeight: lessButton.implicitHeight + Style.space(6)
+    implicitHeight: startButton.implicitHeight
     foreground: root.foreground
     bordered: true
     hasCursor: root.cursorOn(target)
@@ -304,8 +350,9 @@ Panel {
     PanelActionButton {
       id: lessButton
       anchors.left: parent.left
-      anchors.leftMargin: Style.space(3)
+      anchors.leftMargin: Style.space(1)
       anchors.verticalCenter: parent.verticalCenter
+      size: parent.height - Style.space(2)
       iconText: "󰍴"
       foreground: root.foreground
       fontFamily: root.fontFamily
@@ -316,13 +363,15 @@ Panel {
       anchors.right: moreButton.left
       anchors.verticalCenter: parent.verticalCenter
       horizontalAlignment: Text.AlignHCenter
+      font.pixelSize: Style.font.bodySmall
       text: picker.label
     }
     PanelActionButton {
       id: moreButton
       anchors.right: parent.right
-      anchors.rightMargin: Style.space(3)
+      anchors.rightMargin: Style.space(1)
       anchors.verticalCenter: parent.verticalCenter
+      size: parent.height - Style.space(2)
       iconText: "󰐕"
       foreground: root.foreground
       fontFamily: root.fontFamily
@@ -341,27 +390,20 @@ Panel {
 
     // The highlight reaches past the text, so the text lines up with the rest.
     x: -Style.space(8)
-    width: parent ? parent.width + Style.space(16) : implicitWidth
-    implicitHeight: switchLabels.implicitHeight + Style.space(12)
+    width: parent ? parent.width + Style.space(8) * 2 : implicitWidth
+    implicitHeight: switchLabels.implicitHeight + Style.space(6) * 2
     foreground: root.foreground
     hasCursor: root.cursorOn(target)
 
-    Column {
+    SectionLabels {
       id: switchLabels
       anchors.left: parent.left
       anchors.leftMargin: Style.space(8)
       anchors.right: rowSwitch.left
       anchors.rightMargin: Style.space(12)
       anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(2)
-
-      Label { width: parent.width; text: switchRow.title }
-      Label {
-        width: parent.width
-        text: switchRow.hint
-        color: root.dim
-        font.pixelSize: Style.font.bodySmall
-      }
+      title: switchRow.title
+      hint: switchRow.hint
     }
 
     ToggleSwitch {
@@ -457,6 +499,9 @@ Panel {
           trailingControl: Component {
             Row {
               spacing: Style.space(4)
+              // The switch keeps room for its cursor ring; without this it would
+              // sit left of everything else on the right edge.
+              rightPadding: powerSwitch.visible ? -powerSwitch.cursorPad : 0
 
               PanelActionButton {
                 anchors.verticalCenter: parent.verticalCenter
@@ -504,7 +549,7 @@ Panel {
 
           Label {
             anchors.left: parent.left
-            anchors.leftMargin: Style.space(10)
+            anchors.leftMargin: Style.space(8)
             anchors.right: snoozeButton.left
             anchors.rightMargin: Style.space(8)
             anchors.verticalCenter: parent.verticalCenter
@@ -516,18 +561,13 @@ Panel {
                   .arg(Shared.formatDuration(root.alertInfo.remainingSec))
           }
 
-          Button {
+          TextButton {
             id: snoozeButton
+            target: "snooze"
             anchors.right: parent.right
             anchors.rightMargin: Style.space(6)
             anchors.verticalCenter: parent.verticalCenter
             text: strings.t("alert.snooze5")
-            fontFamily: root.fontFamily
-            fontSize: Style.font.bodySmall
-            foreground: root.foreground
-            bordered: true
-            hasCursor: root.cursorOn("snooze")
-            onHovered: function(on) { if (on) root.pointAt("snooze") }
             onClicked: root.snooze()
           }
         }
@@ -592,76 +632,92 @@ Panel {
           width: parent.width
           spacing: Style.space(8)
 
-          Column {
+          Item {
             width: parent.width
-            spacing: Style.space(2)
+            implicitHeight: windowLabels.implicitHeight
 
-            Item {
+            SectionLabels {
+              id: windowLabels
               width: parent.width
-              implicitHeight: appLabel.implicitHeight
+              titleInset: notes.width > 0 ? notes.width + Style.space(8) : 0
+              titleColor: root.hasActiveApp ? root.foreground : root.dim
+              title: root.isAfk
+                ? strings.t("panel.afk")
+                : (root.activeAppLabel || strings.t("panel.noActiveWindow"))
+              // Not when it only repeats the app's name.
+              hint: root.hasActiveApp && root.activeWindowTitle.toLowerCase() !== root.activeAppLabel.toLowerCase()
+                ? root.activeWindowTitle : ""
+            }
+            Row {
+              id: notes
+              visible: root.hasActiveApp
+              anchors.right: parent.right
+              spacing: Style.space(8)
 
               Label {
-                id: appLabel
-                anchors.left: parent.left
-                anchors.right: noteText.visible ? noteText.left : parent.right
-                anchors.rightMargin: noteText.visible ? Style.space(8) : 0
-                font.bold: true
-                color: root.hasActiveApp ? root.foreground : root.dim
-                text: root.isAfk
-                  ? strings.t("panel.afk")
-                  : (root.activeAppLabel || strings.t("panel.noActiveWindow"))
+                // The Watching button already says it when it is lit.
+                visible: root.isWatching && (root.activity !== "watching" || root.unsure)
+                elide: Text.ElideNone
+                text: strings.t("note.watching")
+                color: root.dim
+                font.pixelSize: Style.font.bodySmall
               }
               Label {
-                id: noteText
-                visible: root.hasActiveApp && root.statusNote !== ""
+                visible: text !== ""
                 elide: Text.ElideNone
-                anchors.right: parent.right
-                anchors.baseline: appLabel.baseline
                 text: root.statusNote
                 color: root.unsure ? root.playTint : root.dim
                 font.pixelSize: Style.font.bodySmall
               }
             }
-
-            Label {
-              visible: root.hasActiveApp && root.activeWindowTitle !== ""
-              width: parent.width
-              maximumLineCount: 1
-              text: root.activeWindowTitle
-              color: root.dim
-              font.pixelSize: Style.font.bodySmall
-            }
           }
 
-          Row {
-            id: activityRow
+          Column {
+            id: activityGrid
+            readonly property real gap: Style.space(6)
+            readonly property real cellWidth: Math.floor((width - Style.space(44) - gap * 4) / 4)
+            // The names take what the buttons leave, so both edges line up.
+            readonly property real nameWidth: width - (cellWidth + gap) * 4
             visible: root.hasActiveApp
             width: parent.width
-            spacing: Style.space(6)
+            spacing: gap
 
             Repeater {
-              model: root.activities
+              model: Shared.activityRows
 
-              Button {
-                required property string modelData
-                required property int index
-                width: (activityRow.width - activityRow.spacing * 3) / 4
-                horizontalPadding: Style.space(4)
-                text: strings.t("activity." + modelData)
-                fontFamily: root.fontFamily
-                fontSize: Style.font.bodySmall
-                foreground: root.foreground
-                bordered: true
-                readonly property bool isNow: root.activity === modelData && !root.unsure
-                selected: isNow
-                tooltipText: isNow && root.activeInfo.chosen === true ? strings.t("activity.undo") : ""
-                hasCursor: root.cursorOn("activity") && root.activityCursor === index
-                onHovered: function(on) {
-                  if (!on) return
-                  root.activityCursor = index
-                  root.pointAt("activity")
+              Row {
+                id: activityRow
+                required property var modelData
+                spacing: activityGrid.gap
+
+                Label {
+                  width: activityGrid.nameWidth
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: strings.t("group." + activityRow.modelData.group)
+                  wrapMode: Text.WordWrap
+                  maximumLineCount: 2
+                  lineHeight: 0.9
+                  color: activityRow.modelData.group === "work" ? root.workTint
+                    : (activityRow.modelData.group === "play" ? root.playTint : root.dim)
+                  font.pixelSize: Style.font.caption
                 }
-                onClicked: root.chooseActivity(modelData)
+
+                Repeater {
+                  model: activityRow.modelData.ids
+
+                  TextButton {
+                    required property string modelData
+                    readonly property bool isNow: root.activity === modelData && !root.unsure
+                    target: "activity:" + modelData
+                    width: activityGrid.cellWidth
+                    horizontalPadding: Style.space(4)
+                    text: strings.t("activity." + modelData)
+                    selected: isNow
+                    tooltipText: isNow && root.activeInfo.chosen === true
+                      ? strings.t("activity.undo") : strings.t("activity." + modelData + ".hint")
+                    onClicked: root.chooseActivity(modelData)
+                  }
+                }
               }
             }
           }
@@ -683,27 +739,16 @@ Panel {
             width: parent.width
             implicitHeight: Math.max(sessionLabels.implicitHeight, sessionButtons.implicitHeight)
 
-            Column {
+            SectionLabels {
               id: sessionLabels
               anchors.left: parent.left
               anchors.right: sessionButtons.left
               anchors.rightMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(2)
-
-              Label {
-                width: parent.width
-                font.bold: true
-                text: root.phase === "break" ? strings.t("session.break") : strings.t("session.title")
-              }
-              Label {
-                width: parent.width
-                color: root.dim
-                font.pixelSize: Style.font.bodySmall
-                text: root.phase === "idle"
-                  ? strings.t("session.idle")
-                  : strings.t("session.of").arg(root.countdown(Number(root.coachInfo.totalSec || 0)))
-              }
+              title: root.phase === "break" ? strings.t("session.break") : strings.t("session.title")
+              hint: root.phase === "idle"
+                ? strings.t("session.idle")
+                : strings.t("session.of").arg(root.countdown(Number(root.coachInfo.totalSec || 0)))
             }
 
             Row {
@@ -712,28 +757,19 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(6)
 
-              Button {
+              TextButton {
+                id: startButton
+                target: "session"
+                width: Math.max(implicitWidth, Style.space(64))
                 text: root.phase === "idle"
                   ? strings.t("session.start")
                   : (root.phase === "break" ? strings.t("session.skip") : strings.t("session.stop"))
-                fontFamily: root.fontFamily
-                fontSize: Style.font.bodySmall
-                foreground: root.foreground
-                bordered: true
-                selected: root.phase === "idle"
-                hasCursor: root.cursorOn("session")
-                onHovered: function(on) { if (on) root.pointAt("session") }
                 onClicked: root.toggleSession()
               }
-              Button {
+              TextButton {
                 visible: root.phase === "break"
+                target: "extend"
                 text: strings.t("session.extend")
-                fontFamily: root.fontFamily
-                fontSize: Style.font.bodySmall
-                foreground: root.foreground
-                bordered: true
-                hasCursor: root.cursorOn("extend")
-                onHovered: function(on) { if (on) root.pointAt("extend") }
                 onClicked: root.extendSession()
               }
             }
@@ -781,13 +817,15 @@ Panel {
           foreground: root.foreground
         }
 
-        Column {
+        // As tall as its text, so its highlight adds no space of its own.
+        Item {
           visible: root.live
           width: parent.width
-          spacing: Style.space(2)
+          implicitHeight: enforceRow.implicitHeight - Style.space(6) * 2
 
           SwitchRow {
-            visible: root.live
+            id: enforceRow
+            y: -Style.space(6)
             target: "enforce"
             title: strings.t("limits.title")
             hint: root.enforcementMode === "remind" ? strings.t("limits.off") : strings.t("limits.on")

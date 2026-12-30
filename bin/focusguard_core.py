@@ -39,8 +39,26 @@ VALID_GROUPS = ("work", "play", "neutral")
 from focusguard_coach import KINDS as COACH_KINDS, SCHEMA as COACH_SCHEMA  # noqa: E402
 
 # What the user can say they are doing, and the group each one counts toward.
-ACTIVITIES = {"working": "work", "studying": "work", "playing": "play", "chilling": "play"}
-GROUP_ALIASES = {"focus": "work", "productivity": "work", "chill": "play", "leisure": "play", **ACTIVITIES}
+# Neutral ones are tracked but never earn, spend, or interrupt anything.
+ACTIVITIES = {
+    "coding": "work", "writing": "work", "studying": "work", "working": "work",
+    "playing": "play", "watching": "play", "browsing": "play",
+    "messaging": "neutral", "worship": "neutral", "errands": "neutral",
+}
+ACTIVITY_LABELS = {name: "Gaming" if name == "playing" else name.capitalize() for name in ACTIVITIES}
+# What time counts as when only its group is known: the group's "anything else".
+DEFAULT_ACTIVITY = {"work": "working", "play": "browsing"}
+ACTIVITY_ALIASES = {"gaming": "playing"}
+# From 1.6.0 there were four activities. "chilling" was split up, and
+# "working" also covered what is now coding and writing.
+LEGACY_ACTIVITIES = {"chilling": ("watching", "browsing")}
+FORMER_WORKING = ("coding", "writing", "working")
+GROUP_ALIASES = {
+    "focus": "work", "productivity": "work", "chill": "play", "leisure": "play", **ACTIVITIES,
+    **{alias: ACTIVITIES[name] for alias, name in ACTIVITY_ALIASES.items()},
+    **{old: ACTIVITIES[new[0]] for old, new in LEGACY_ACTIVITIES.items()},
+}
+CONFIG_SCHEMA = 2
 
 # Category prefixes used before 1.6.0, and what they are called now.
 LEGACY_CATEGORY_PREFIXES = (("Productivity > ", "Focus > "), ("Play > ", "Chill > "), ("Leisure > ", "Chill > "))
@@ -99,9 +117,16 @@ def normalize_group(group: Optional[str]) -> Optional[str]:
 
 
 def normalize_activity(name: Any) -> Optional[str]:
-    """Return a known activity name, or None (also for plain groups)."""
+    """Return a known activity name, or None (also for plain groups and names no longer used)."""
     norm = str(name or "").strip().lower()
+    norm = ACTIVITY_ALIASES.get(norm, norm)
     return norm if norm in ACTIVITIES else None
+
+
+def settled_activity(name: Any, group: str) -> Optional[str]:
+    """The activity stored time counts toward, for any name ever stored with that group."""
+    act = normalize_activity(name) or LEGACY_ACTIVITIES.get(str(name or ""), (None,))[0]
+    return act if act is not None and ACTIVITIES[act] == group else DEFAULT_ACTIVITY.get(group)
 
 
 def local_day_bounds(now_ts: Optional[float] = None) -> Tuple[float, float]:
@@ -173,6 +198,44 @@ def rename_legacy_categories(config: Dict[str, Any]) -> bool:
     return changed
 
 
+def activity_in_name(category: Any, choices: Iterable[str]) -> Optional[str]:
+    """The first activity, among choices, that a category's own name speaks of."""
+    allowed, name = set(choices), str(category or "").split(">")[-1]
+    return next((a for a, words in _CATEGORY_ACTIVITY if a in allowed and words.search(name)), None)
+
+
+def update_legacy_activities(config: Dict[str, Any]) -> bool:
+    """Bring a config from when there were four activities up to date, in place.
+
+    Done once per config, because "working" is still a name but means less now.
+    """
+    try:
+        if not config or int(config.get("schemaVersion") or 1) >= CONFIG_SCHEMA:
+            return False
+    except (TypeError, ValueError):
+        pass
+    categories, limits = config.get("categories"), config.get("limits")
+    successors = {"working": FORMER_WORKING, **LEGACY_ACTIVITIES}
+    for entry in categories if isinstance(categories, list) else []:
+        old = str(entry.get("activity") or "").strip().lower() if isinstance(entry, dict) else ""
+        if old in successors:
+            # The category's name may say which one; without the field, the window does.
+            named = activity_in_name(entry.get("name"), successors[old])
+            if named is None:
+                del entry["activity"]
+            else:
+                entry["activity"] = named
+    for rule in limits if isinstance(limits, list) else []:
+        if not isinstance(rule, dict) or rule.get("matchType") != "group" or not isinstance(rule.get("pattern"), str):
+            continue
+        for old, new in successors.items():
+            rule["pattern"] = re.sub(
+                rf"(?:(?<!\w)|(?<=\\b)|(?<=\\A)){old}(?!\w)", lambda _m, names=new: f"(?:{'|'.join(names)})", rule["pattern"], flags=re.IGNORECASE
+            )
+    config["schemaVersion"] = CONFIG_SCHEMA
+    return True
+
+
 def ensure_config(
     config_path: Optional[Path] = None,
     default_config_path: Optional[Path] = None,
@@ -194,7 +257,8 @@ def ensure_config(
     except (OSError, ValueError):  # Unreadable: defaults in memory; save_config keeps the file.
         user_cfg = {}
 
-    if rename_legacy_categories(user_cfg):
+    renamed = rename_legacy_categories(user_cfg)
+    if update_legacy_activities(user_cfg) or renamed:
         try:
             save_config(user_cfg, cfg_path)
         except OSError:
@@ -368,7 +432,7 @@ def _compile_regex(pattern: Optional[str], flags: int = 0) -> Optional[re.Patter
 def group_names(group: Optional[str]) -> Tuple[str, ...]:
     """Every name a group goes by: the current one and the ones used before."""
     norm = normalize_group(group) or "neutral"
-    return (norm, *(alias for alias, name in GROUP_ALIASES.items() if name == norm and alias not in ACTIVITIES))
+    return (norm, *(a for a in ("focus", "productivity", "chill", "leisure") if GROUP_ALIASES[a] == norm))
 
 
 def rule_matches(
@@ -387,6 +451,8 @@ def rule_matches(
     pattern = rule.get("pattern") or ""
     if not pattern:
         return False
+    if activity in LEGACY_ACTIVITIES:
+        activity = LEGACY_ACTIVITIES[activity][0]
     match_type = rule.get("matchType", "category")
     if match_type == "group":
         if normalize_group(group) is None:
@@ -394,6 +460,8 @@ def rule_matches(
         plain = str(pattern).strip().removeprefix("^").removesuffix("$")
         if normalize_activity(plain) is not None:
             return normalize_activity(plain) == activity
+        if plain.lower() in LEGACY_ACTIVITIES:
+            return activity in LEGACY_ACTIVITIES[plain.lower()]
         named = normalize_group(plain)
         if named is not None:
             return named == normalize_group(group)
@@ -442,12 +510,23 @@ _AMBIGUOUS_CATEGORIES = frozenset({"Chill > Video", "Chill > Social", "Uncategor
 # Words in a category's name that say which activity it is.
 _CATEGORY_ACTIVITY = (
     ("studying", re.compile(r"(?i)stud|research|reading|notes|course|school")),
-    ("working", re.compile(r"(?i)cod|work|office|project|admin")),
-    ("playing", re.compile(r"(?i)gam|play")),
-    ("chilling", re.compile(r"(?i)video|social|music|sport|series|film")),
+    ("coding", re.compile(r"(?i)\bcod(e|ing)|program|develop|software")),
+    ("writing", re.compile(r"(?i)writ|document|thesis")),
+    ("working", re.compile(r"(?i)work|office|project|admin|meeting|design")),
+    ("playing", re.compile(r"(?i)gam(e|es|ing)\b|\bplay(ing|station)?\b")),
+    ("browsing", re.compile(r"(?i)social|news|forum|shop|brows")),
+    ("watching", re.compile(r"(?i)video|music|media|player|playlist|sport|series|film|movie|stream")),
+    ("messaging", re.compile(r"(?i)communicat|messag|chat|mail")),
+    ("worship", re.compile(r"(?i)worship|pray|relig|quran|bible|faith")),
+    ("errands", re.compile(r"(?i)errand|bank|bills|personal")),
 )
+# How much a category adds to the model's own evidence: when it names its
+# activity, and when the activity is only read from the category's name.
 CATEGORY_ACTIVITY_STRENGTH = 2.0
+CATEGORY_NAME_STRENGTH = 1.0
 ACTIVITY_SURE = 0.65
+# A document open in a code editor is being written, not coded.
+_DOCUMENT_FILE_RE = re.compile(r"(?i)[\w)\]]\.(tex|bib|typ|docx?|odt|rtf)\b")
 
 
 class Classifier:
@@ -468,17 +547,17 @@ class Classifier:
             key=lambda c: int(c.get("priority", 0)),
             reverse=True,
         )
-        self._category_activity: Dict[str, Optional[str]] = {}
+        # Category -> its activity, and whether the category names it itself.
+        self._category_activity: Dict[str, Tuple[Optional[str], bool]] = {}
         self._rules: List[
             Tuple[str, str, Optional[re.Pattern[str]], Optional[re.Pattern[str]], bool, bool]
         ] = []
         for cat in sorted_cats:
             name = str(cat.get("name") or "Uncategorized")
             group = normalize_group(cat.get("group")) or "neutral"
-            guess = next(
-                (a for a, words in _CATEGORY_ACTIVITY if ACTIVITIES[a] == group and words.search(name.split(">")[-1])), None
-            )
-            self._category_activity[name] = normalize_activity(cat.get("activity")) or guess
+            guess = activity_in_name(name, (a for a, parent in ACTIVITIES.items() if parent == group))
+            named = normalize_activity(cat.get("activity"))
+            self._category_activity[name] = (named or guess, named is not None)
             app_re = _compile_regex(cat.get("appRegex"))
             title_re = _compile_regex(cat.get("titleRegex"))
             match_all = bool(cat.get("matchAll", False))
@@ -498,12 +577,14 @@ class Classifier:
         """Decide what a window counts as (see _decide_group) and which activity it is.
 
         override_group may be a group or an activity. activityUnsure means the
-        group may be clear, but not which of its two activities this is.
+        group may be clear, but not which of its activities this is. Neutral
+        time needs no activity, so there it is None instead of a weak guess.
         """
         out = self._decide_group(app, title, override_group, ml_model, ml_config)
         group = out["group"]
-        out["activity"], out["activityUnsure"] = None, False
-        if group not in ("work", "play"):
+        # activityGuessed: only the model says so, which is too little to close a window.
+        out["activity"], out["activityUnsure"], out["activityGuessed"] = None, False, False
+        if group not in VALID_GROUPS or out["source"] in ("privacy", "default"):
             return out
         chosen = normalize_activity(override_group)
         if chosen is not None:
@@ -512,18 +593,26 @@ class Classifier:
         if out["source"] == "keyword":
             out["activity"] = "studying"
             return out
-        hint = self._category_activity.get(out["category"])
+        hint, named = self._category_activity.get(out["category"], (None, False))
         if hint is not None and ACTIVITIES[hint] != group:
             hint = None
         if ml_model is None or (isinstance(ml_config, dict) and ml_config.get("enabled") is False):
-            out["activity"] = hint or ("working" if group == "work" else "chilling")
-            out["activityUnsure"] = hint is None
+            out["activity"] = hint or DEFAULT_ACTIVITY.get(group)
+            out["activityUnsure"] = hint is None and group in DEFAULT_ACTIVITY
             return out
         # An app with one purpose (an editor, a game) outweighs any title.
         firm = out["source"] == "rule" and not out["unsure"]
-        strength = CATEGORY_ACTIVITY_STRENGTH * (3.0 if firm else 1.0)
+        if not named:
+            # A mixed category, such as "Notes & Reading", says less than the app itself.
+            known = ml_model.app_activity(app or "")
+            if hint is not None and known is not None and ACTIVITIES[known] == group:
+                hint = known
+            if hint == "coding" and _DOCUMENT_FILE_RE.search(title or ""):
+                hint = "writing"
+        strength = 6.0 if firm else (CATEGORY_ACTIVITY_STRENGTH if named else CATEGORY_NAME_STRENGTH)
         out["activity"], sure = ml_model.activity(app or "", title or "", group, hint, strength)
-        out["activityUnsure"] = sure < ACTIVITY_SURE
+        out["activityUnsure"] = out["activity"] is not None and sure < ACTIVITY_SURE
+        out["activityGuessed"] = out["activity"] is not None and sure < 1.0 and not (firm and out["activity"] == hint)
         return out
 
     def _decide_group(
@@ -591,8 +680,19 @@ class Classifier:
             else:
                 title_rule = title_rule or rule
 
+        def games_category() -> Optional[str]:
+            """The user's own category for games, when the system says this app is one."""
+            if ml_model is not None and ml_model.known_game(app_s):
+                for name, (activity, _named) in self._category_activity.items():
+                    if activity == "playing":
+                        return name
+            return None
+
         if norm_override is not None:
-            return result(first_rule[0] if first_rule else "Uncategorized", norm_override, "override")
+            name = first_rule[0] if first_rule else "Uncategorized"
+            if first_rule is None and normalize_activity(override_group) == "playing":
+                name = games_category() or name
+            return result(name, norm_override, "override")
 
         if not use_model:
             rule = first_firm or ambiguous_rule
@@ -613,12 +713,23 @@ class Classifier:
             return ai_category_for_group(chosen)
 
         if verdict["taught"]:
-            return result(name_for(group), group, "taught", **seen)
+            name = name_for(group)
+            if name.endswith(AI_CATEGORY_SUFFIX):
+                activity, sure = ml_model.activity(app_s, title_s, group)
+                if activity == "playing" and games_category():
+                    # A label that only says Chill leaves the game to the model.
+                    name, seen["remindOnly"] = str(games_category()), sure < 1.0
+            return result(name, group, "taught", **seen)
         # An app with one clear purpose (an editor, a game) is that, whatever its title.
         if app_rule is not None:
             return result(app_rule[0], app_rule[1], "rule")
         if group is not None and confidence >= float(ml_cfg.get("confidenceThreshold", 0.72)):
-            return result(name_for(group), group, "ml", **seen)
+            name = name_for(group)
+            if group == "play" and name.endswith(AI_CATEGORY_SUFFIX):
+                # No rule of the user's named this window, so its limits may only remind.
+                name = games_category() or name
+                seen["remindOnly"] = True
+            return result(name, group, "ml", **seen)
         if hint is not None:
             return result(hint[0], hint[1], "rule", unsure=True, **seen)
         return result("Uncategorized", "neutral", "default", unsure=bool(title_s), **seen)
@@ -713,8 +824,12 @@ class LimitEvaluator:
         warnings_minutes: Optional[Iterable[Union[int, float]]] = None,
         play_bank_enabled: bool = True,
         activity: Optional[str] = None,
+        may_close: Callable[[Dict[str, Any]], bool] = lambda _rule: True,
     ) -> Dict[str, Any]:
-        """Evaluate rules and return structured decision dict."""
+        """Evaluate rules and return structured decision dict.
+
+        A rule that may not close only reminds, and does not hide one that may.
+        """
         now_ts = now_dt.timestamp()
         snoozed_map = snoozed_until_map or {}
         warn_thresholds_sec = sorted(
@@ -769,7 +884,7 @@ class LimitEvaluator:
                         "reason": f"{rule_name} snoozed",
                     }
                 else:
-                    should_close = (enforcement_mode == "enforce") and (action == "close")
+                    should_close = (enforcement_mode == "enforce") and (action == "close") and may_close(rule)
                     cand = {
                         "status": "blocked",
                         "should_close": should_close,
@@ -810,6 +925,7 @@ class LimitEvaluator:
                             (enforcement_mode == "enforce")
                             and (mode == "timer")
                             and (action == "close")
+                            and may_close(rule)
                         )
                         cand = {
                             "status": "exceeded",
@@ -855,13 +971,13 @@ class LimitEvaluator:
                 best = cand
             else:
                 cand_key = (
-                    cls._SEVERITY[cand["status"]],
                     1 if cand["should_close"] else 0,
+                    cls._SEVERITY[cand["status"]],
                     -(cand["remaining_sec"] if cand["remaining_sec"] is not None else float("inf")),
                 )
                 best_key = (
-                    cls._SEVERITY[best["status"]],
                     1 if best["should_close"] else 0,
+                    cls._SEVERITY[best["status"]],
                     -(best["remaining_sec"] if best["remaining_sec"] is not None else float("inf")),
                 )
                 if cand_key > best_key:
@@ -934,6 +1050,7 @@ class ActivityStore:
             CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(start_ts, end_ts);
             CREATE INDEX IF NOT EXISTS idx_spans_end ON spans(end_ts);
             CREATE INDEX IF NOT EXISTS idx_spans_window ON spans(app, title);
+            CREATE TABLE IF NOT EXISTS app_hints (app TEXT PRIMARY KEY, activity TEXT NOT NULL);
             """
             + COACH_SCHEMA
         )
@@ -946,7 +1063,7 @@ class ActivityStore:
                     (new, len(old) + 1, len(old), old),
                 )
             # 1 was the first rename, 2 the pass over history after 1.4.0; the
-            # daemon moves 3 to 4 once it has gone over history again.
+            # daemon moves 3 on once it has gone over history (4 in 1.6.0, now 5).
             self._conn.execute("PRAGMA user_version = 3;")
         self._conn.commit()
 
@@ -1050,8 +1167,9 @@ class ActivityStore:
             else:
                 grp = row["group_name"] if row["group_name"] in VALID_GROUPS else "neutral"
                 totals[grp] += dur
-                if grp != "neutral":
-                    act = normalize_activity(row["activity"]) or ("working" if grp == "work" else "chilling")
+                # Neutral time without an activity is only in the group's total.
+                act = settled_activity(row["activity"], grp)
+                if act is not None:
                     activities[act] += dur
 
         work_sec = int(round(totals["work"]))
@@ -1473,9 +1591,9 @@ class ActivityStore:
                 pred_group, pred_conf, because = d["mlGroup"], float(d["confidence"]), d["because"]
                 if pred_group == d["group"]:
                     pred_activity, pred_unsure = d["activity"], d["activityUnsure"]
-                elif pred_group in ("work", "play"):
+                elif pred_group in VALID_GROUPS:
                     pred_activity, sure = ml_model.activity(app_s, title_s, pred_group)
-                    pred_unsure = sure < ACTIVITY_SURE
+                    pred_unsure = pred_activity is not None and sure < ACTIVITY_SURE
             elif ml_model is not None and ml_model.has_user_label(app_s, title_s):
                 continue
             elif str(r["category"] or "") not in _AMBIGUOUS_CATEGORIES and not _BROWSER_APP_RE.search(app_s):
@@ -1566,6 +1684,7 @@ class ActivityStore:
         ml_config: Optional[Dict[str, Any]],
         since_ts: float,
         window: Optional[Tuple[str, str]] = None,
+        until_ts: float = float("inf"),
     ) -> int:
         """Decide again about past windows with what the model knows now.
 
@@ -1575,10 +1694,11 @@ class ActivityStore:
         rows = self._conn.execute(
             """
             SELECT DISTINCT app, title, category, group_name, activity FROM spans
-            WHERE is_afk = 0 AND override_group IS NULL AND end_ts > ? AND title != ? AND category NOT LIKE '% Session'
+            WHERE is_afk = 0 AND override_group IS NULL AND end_ts > ? AND end_ts <= ? AND title != ?
+              AND category NOT LIKE '% Session'
             """
             + (" AND app = ? AND title = ?" if window else ""),
-            (float(since_ts), PRIVATE_WINDOW_TITLE, *(window or ())),
+            (float(since_ts), float(until_ts), PRIVATE_WINDOW_TITLE, *(window or ())),
         ).fetchall()
         changed = 0
         for row in rows:
@@ -1589,30 +1709,51 @@ class ActivityStore:
                 """
                 UPDATE spans SET category = ?, group_name = ?, activity = ?
                 WHERE app = ? AND title = ? AND category = ? AND group_name = ? AND activity IS ?
-                  AND is_afk = 0 AND override_group IS NULL AND end_ts > ?
+                  AND is_afk = 0 AND override_group IS NULL AND end_ts > ? AND end_ts <= ?
                 """,
                 (
                     d["category"], d["group"], d["activity"],
                     row["app"], row["title"], row["category"], row["group_name"], row["activity"], float(since_ts),
+                    float(until_ts),
                 ),
             ).rowcount
         self._conn.commit()
         return changed
 
     def fill_activities(self, classifier: "Classifier", ml_model: Any, ml_config: Optional[Dict[str, Any]]) -> None:
-        """Give an activity to spans from before 1.6.0 whose group is settled."""
+        """Give a current activity to spans without one, or with one from when there were four.
+
+        Their group never changes. "working" is still true of old work time, so
+        it only becomes something closer where that is clear; an activity the
+        user chose is a label, which the model repeats.
+        """
         rows = self._conn.execute(
-            "SELECT DISTINCT app, title, group_name FROM spans "
-            "WHERE activity IS NULL AND is_afk = 0 AND group_name IN ('work', 'play')"
+            "SELECT DISTINCT app, title, group_name, activity FROM spans "
+            "WHERE is_afk = 0 AND (activity IS NULL OR activity IN ('working', 'chilling'))"
         ).fetchall()
         for row in rows:
-            d = classifier.decide(row["app"], row["title"], row["group_name"], ml_model, ml_config)
+            old, group = row["activity"], normalize_group(row["group_name"]) or "neutral"
+            d = classifier.decide(row["app"], row["title"], group, ml_model, ml_config)
+            new = d["activity"]
+            if old == "working" and (d["activityUnsure"] or new is None):
+                continue
+            if old in LEGACY_ACTIVITIES and new not in LEGACY_ACTIVITIES[old]:
+                new = LEGACY_ACTIVITIES[old][0]
+            if new == old:
+                continue
             self._conn.execute(
                 "UPDATE spans SET activity = ? "
-                "WHERE app = ? AND title = ? AND group_name = ? AND activity IS NULL AND is_afk = 0",
-                (d["activity"], row["app"], row["title"], row["group_name"]),
+                "WHERE app = ? AND title = ? AND group_name = ? AND activity IS ? AND is_afk = 0",
+                (new, row["app"], row["title"], row["group_name"], old),
             )
         self._conn.commit()
+
+    def has_legacy_activities(self) -> bool:
+        """Whether something, such as an older FocusGuard still open, stored a name no longer used."""
+        marks = ",".join("?" * len(LEGACY_ACTIVITIES))
+        return self._conn.execute(
+            f"SELECT 1 FROM spans WHERE activity IN ({marks}) LIMIT 1", tuple(LEGACY_ACTIVITIES)
+        ).fetchone() is not None
 
     def relabel_events(self, app: str, title: str, new_group: str, category: Optional[str] = None,
                        activity: Optional[str] = None) -> int:
@@ -1651,6 +1792,7 @@ class ActivityStore:
             cur = self._conn.execute("DELETE FROM spans")
             self._conn.execute("DELETE FROM coach_sessions")
             self._conn.execute("DELETE FROM coach_prompts")
+            self._conn.execute("DELETE FROM app_hints")
             self._conn.commit()
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             return int(cur.rowcount)

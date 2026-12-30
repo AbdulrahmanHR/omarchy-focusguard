@@ -111,8 +111,8 @@ Item {
 
   // A group or activity name the daemon knows, or "auto".
   function overrideName(name) {
-    var known = ["working", "studying", "playing", "chilling", "focus", "chill", "neutral",
-      "work", "play", "productivity", "leisure"]
+    var known = ["focus", "chill", "neutral", "gaming", "chilling", "work", "play", "productivity", "leisure"]
+    for (var i = 0; i < Shared.activityRows.length; i++) known = known.concat(Shared.activityRows[i].ids)
     var wanted = String(name || "").toLowerCase()
     return known.indexOf(wanted) < 0 ? "auto" : wanted
   }
