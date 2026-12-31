@@ -9,13 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - An on/off switch in the top bar of the Dashboard, the same as the one in the popup.
+- **Military with voice:** a second Military sound set, with spoken orders after the signals.
+
+### Changed
+- **Military** is now only signals: drum, bugle, and field radio, without speech.
+- A limit with a mistake in it, such as minutes that are not a number, is not used, and the Dashboard says so.
 
 ### Fixed
 - **A limit that closed a window could close the next one too,** whatever it was. Only the window the limit is about is closed now.
-- **No window closes without a word.** A limit now always says so and leaves five minutes to save: also after a little time earned back, after midnight, after an app or focus session ends, with `"warningsMinutes": []`, when another limit's reminder covers the same window, and when the only warning came seconds before the end.
-- A block leaves five minutes for windows that were already open when it began. Opening a blocked window still closes it at once.
-- The five minutes come once. Renaming a limit, switching it off and on, or labelling something else no longer starts them again.
-- Entries in `limits` or `categories` in `config.json` that are not objects are skipped, and stay in the file as you wrote them. A limit with a mistake in its minutes no longer counts as zero minutes.
+- **No window closes without a word.** A limit now always says so and leaves five minutes to save: also after a little time earned back, after chill time was spent on something else, after midnight, after an app or focus session ends, with `"warningsMinutes": []`, when another limit's reminder covers the same window, and when the only warning came seconds before the end.
+- A limit you change to cover another app, and a block, leave five minutes for windows that were already open. Opening a blocked window still closes it at once.
+- The five minutes come once. Renaming a limit or labelling something else no longer starts them again, and a limit switched off and on again within half an hour gives one minute.
+- A "Save changes?" window that opens because a limit closed its app is left open for five minutes.
+- Entries in `limits` or `categories` in `config.json` that are not objects are skipped, and stay in the file as you wrote them.
+- A `config.json` that cannot be read no longer brings back limits that close windows: until it can be read, FocusGuard only reminds.
 - Dashboard: the keyboard stays where it was after Undo, the top bar fits narrow windows, and the Guide is right about browser pages and about answers when guessing is off.
 
 ## [1.8.1] - 2026-12-30
