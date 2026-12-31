@@ -371,6 +371,56 @@ class TestALimitThatChanges(LimitCase):
                 desk.use("steam", seconds=30)
                 self.assertNear(desk.closed(since=opened)[0], opened + 3)
 
+    def test_pointed_at_something_else_and_back(self) -> None:
+        """What it covers again, it begins to close again."""
+        both = {**GAMES, "pattern": "^(steam|lutris)$"}
+        block = {"mode": "block", "dailyMinutes": 0}
+        for name, limit, app, title, away in (
+            ("one of two taken out", both, "lutris", "Dungeon", {"pattern": "^steam$"}),
+            ("a title", {**GAMES, "matchType": "title", "pattern": "dungeon|maze"}, "brave", "Maze : a guide", {"pattern": "dungeon"}),
+            ("all of it", {**GAMING, "usePlayBank": True}, "steam", "Dungeon", {"pattern": "^Chill > Video$"}),
+            ("a block", {**both, **block}, "lutris", "Dungeon", {"pattern": "^steam$"}),
+        ):
+            back = {"pattern": limit["pattern"]}
+            for later, opened_first in ((600, True), (600, False), (2400, True), (2400, False)):
+                with self.subTest(name, later=later, opened_first=opened_first), Desk(limit, playBank=BANK) as desk:
+                    desk.use("steam", "Dungeon", 605).use("discord", seconds=60)
+                    self.assertEqual(len(desk.closed()), 1)
+                    desk.edit(lambda cfg: cfg["limits"][0].update(away)).wait(5)
+                    if opened_first:
+                        desk.use(app, title, name="new")
+                    desk.wait(later).edit(lambda cfg: cfg["limits"][0].update(back))
+                    began = desk.at
+                    if not opened_first and limit.get("mode") == "block":
+                        desk.use(app, title, 5, name="new")
+                        self.assertEqual(len(desk.closed(since=began)), 1, "a block closes what is opened")
+                        continue
+                    minutes = 1 if later == 600 else 5
+                    desk.use(app, title, minutes * 60 - 5, name="new")
+                    self.assertEqual(desk.closed(since=began), [])
+                    self.assertIn(f"closes in {minutes} min", desk.said(since=began)[0].text)
+                    desk.wait(15)
+                    self.assertEqual(len(desk.closed(since=began)), 1)
+
+    def test_it_is_said_once(self) -> None:
+        """After a command the main loop looks again, by the time it was when it woke: a moment before the notice."""
+        with Desk({**GAMES, "enabled": False}) as desk:
+            desk.use("steam", seconds=900).do("toggle_rule", ruleId="g")
+            desk.daemon._evaluate_limits(desk.now - 0.01)
+            self.assertEqual(len(desk.said()), 1)
+
+    def test_a_block_that_becomes_a_timer(self) -> None:
+        with Desk({**GAMES, "mode": "block", "dailyMinutes": 0}) as desk:
+            desk.use("code").use("steam", seconds=5)
+            self.assertEqual(len(desk.closed()), 1)
+            desk.wait(3000).do("set_rule_mode", ruleId="g", mode="timer").wait(600)
+            opened = desk.at
+            desk.use("steam", seconds=295)
+            self.assertEqual(desk.closed(since=opened), [])
+            self.assertIn("closes in 5 min", desk.said(since=opened)[0].text)
+            desk.wait(20)
+            self.assertEqual(len(desk.closed(since=opened)), 1)
+
     OFF_AND_ON = {
         "switched": (lambda desk: desk.do("toggle_rule", ruleId="g"),) * 2,
         "reminding": (lambda desk: desk.do("set_enforcement", mode="remind"), lambda desk: desk.do("set_enforcement", mode="enforce")),
@@ -1123,7 +1173,7 @@ class TestWhatIsSaved(LimitCase):
 class TestNoDodging(LimitCase):
     """Five minutes to save, not five minutes again and again."""
 
-    SWITCHES = ("off and on in the file", "reminding and closing in the file", "enforcing switched", "main switch", "limit switched", "limit mode")
+    SWITCHES = ("off and on in the file", "reminding and closing in the file", "enforcing switched", "main switch", "limit switched", "limit mode", "another app and back")
 
     @staticmethod
     def tricks() -> dict:
@@ -1155,6 +1205,7 @@ class TestNoDodging(LimitCase):
             "enforcing switched": commands({"cmd": "set_enforcement", "mode": "remind"}, {"cmd": "set_enforcement", "mode": "enforce"}),
             "main switch": commands({"cmd": "power", "on": False}, {"cmd": "power", "on": True}),
             "limit switched": commands({"cmd": "toggle_rule", "ruleId": "g", "enabled": False}, {"cmd": "toggle_rule", "ruleId": "g", "enabled": True}),
+            "another app and back": by_hand(lambda cfg, _n, first: cfg["limits"][0].update(pattern="^other$" if first else GAMES["pattern"])),
             "limit mode": commands({"cmd": "set_rule_mode", "ruleId": "g", "mode": "remind"}, {"cmd": "set_rule_mode", "ruleId": "g", "mode": "timer"}),
         }
 

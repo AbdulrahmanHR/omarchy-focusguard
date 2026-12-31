@@ -353,8 +353,8 @@ class FocusGuardDaemon:
         # Limit -> when the user was last told about it today, and from when it may close windows.
         self.close_from: Dict[str, Tuple[float, float]] = {}
         # Limit -> when it last said that it closes a window, or closed one; at which look, and at which one
-        # the first time was of those that came not long after each other; and what it covered then.
-        self.heard: Dict[str, Tuple[float, int, int, Dict[str, str]]] = {}
+        # the first time was of those that came not long after each other; and what it covered then and since.
+        self.heard: Dict[str, Tuple[float, int, int, List[Dict[str, str]]]] = {}
         # Window -> limit -> until when it stays open, as the user was told, and the look at which that was
         # settled. Below zero: they have yet to be told, and it then stays open for that many seconds.
         self.promised: Dict[str, Dict[str, Tuple[float, int]]] = {}
@@ -759,7 +759,7 @@ class FocusGuardDaemon:
             ):
                 kept.update({str(k): kind(v) for k, v in extra.get(name, {}).items()})
             for kept, name, kinds in (
-                (self.heard, "heard", (float, int, int, dict)), (self.began, "began", (str, bool, int, int)),
+                (self.heard, "heard", (float, int, int, list)), (self.began, "began", (str, bool, int, int)),
                 (self.last_in_front, "lastInFront", (float, float)), (self.known_at, "knownAt", (int, int)), (self.brought_by, "broughtBy", (float, int)),
             ):
                 kept.update({str(k): tuple(kind(v) for kind, v in zip(kinds, values)) for k, values in extra.get(name, {}).items()})
@@ -1099,12 +1099,12 @@ class FocusGuardDaemon:
         if until > now:
             self.promised[window][limit_key] = (until, self.looks)  # That wait goes on.
             return 0.0
-        return AGAIN_SECONDS if known_at < in_force_since and self._may_give_a_minute(limit_key, now) else 0.0
+        return AGAIN_SECONDS if known_at < self._closes_since(limit_key) and self._may_give_a_minute(limit_key, now) else 0.0
 
     def _first_heard(self, limit_key: str, now: float) -> int:
         """At which look the user first heard of this limit, if not long ago and about windows like the one in front."""
-        _, _, first, covers = self.heard.get(limit_key, (0.0, 0, 0, {}))
-        return first if self._heard_lately(limit_key, now) and rule_matches(covers, *self._view()) else 0
+        _, _, first, covers = self.heard.get(limit_key, (0.0, 0, 0, [{}]))
+        return first if self._heard_lately(limit_key, now) and rule_matches(covers[0], *self._view()) else 0
 
     def _may_give_a_minute(self, limit_key: str, now: float) -> bool:
         return now - self.again_at.get(limit_key, 0.0) >= STANDS_SECONDS
@@ -1147,8 +1147,17 @@ class FocusGuardDaemon:
         covers = f"{'block' if rule.get('mode') == 'block' else ''}:{rule.get('matchType')}:{rule.get('pattern')}"
         covered, was_in_force, covers_since, in_force_since = self.began.get(limit_key, ("", False, 0, 0))
         self.began[limit_key] = (covers, in_force, covers_since if covers == covered else self.looks, in_force_since)
-        if in_force and not was_in_force:
+        heard, now_covers = self.heard.get(limit_key), self._what_it_covers(rule)
+        if heard and now_covers not in heard[3]:
+            heard[3].append(now_covers)
+        if in_force and (not was_in_force or covers.startswith("block:") != covered.startswith("block:")):
             self._begin_again(limit_key, now)
+
+    def _closes_since(self, limit_key: str) -> int:
+        """The look since which this limit closes windows like the one in front."""
+        _, _, covers_since, in_force_since = self.began.get(limit_key, ("", False, 0, 0))
+        always = all(rule_matches(covers, *self._view()) for covers in self.heard.get(limit_key, (0.0, 0, 0, []))[3])
+        return in_force_since if always else max(covers_since, in_force_since)
 
     def _heard_lately(self, limit_key: str, now: float) -> bool:
         """Whether this limit said not long ago that it closes a window, or closed one."""
@@ -1203,11 +1212,11 @@ class FocusGuardDaemon:
         """
         limit_key = self.limit_keys[id(rule)]
         told = self.close_from.get(limit_key, (0.0, 0.0))[0]
-        if not local_day_bounds(now)[0] <= told <= now or self.given_back.get(limit_key, 0.0) > LIMIT_JUMP_SECONDS:
+        if not local_day_bounds(now)[0] <= told <= now + LIMIT_JUMP_SECONDS or self.given_back.get(limit_key, 0.0) > LIMIT_JUMP_SECONDS:
             return False
-        _, look, _, covers = self.heard.get(limit_key, (0.0, self.looks, 0, self._what_it_covers(rule)))
-        changed = max(self.began.get(limit_key, ("", False, 0, 0))[3], self.began.get("", ("", False, 0, 0))[2])
-        return rule_matches(covers, *self._view()) and (look >= changed or self._heard_lately(limit_key, now))
+        _, look, _, covers = self.heard.get(limit_key, (0.0, self.looks, 0, [self._what_it_covers(rule)]))
+        changed = max(self._closes_since(limit_key), self.began.get("", ("", False, 0, 0))[2])
+        return rule_matches(covers[0], *self._view()) and (look >= changed or self._heard_lately(limit_key, now))
 
     @staticmethod
     def _what_it_covers(rule: Dict[str, Any]) -> Dict[str, str]:
@@ -1230,7 +1239,7 @@ class FocusGuardDaemon:
         first = self.heard[limit_key][2] if self._heard_lately(limit_key, now) else self.looks
         for rule in self._limits():
             if self.limit_keys.get(id(rule)) == limit_key:
-                self.heard[limit_key] = (now, self.looks, first, self._what_it_covers(rule))
+                self.heard[limit_key] = (now, self.looks, first, [self._what_it_covers(rule)])
 
     def _closes_in(self, rule: Dict[str, Any], now: float) -> Optional[float]:
         """Seconds until this used-up limit may close the window in front, or None if the user has to be told first.
@@ -1255,7 +1264,7 @@ class FocusGuardDaemon:
 
     def _is_back(self, limit_key: str) -> bool:
         """Whether this limit began to close windows again since the user last heard of it."""
-        return self.began.get(limit_key, ("", False, 0, 0))[3] > self.heard.get(limit_key, (0.0, self.looks))[1]
+        return self._closes_since(limit_key) > self.heard.get(limit_key, (0.0, self.looks))[1]
 
     def _time_to_save(self, rule: Dict[str, Any], now: float) -> float:
         """How long the window in front stays open after a notice that this limit closes it.
