@@ -19,16 +19,18 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from http import HTTPStatus
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -36,6 +38,7 @@ from typing import Any, Dict, List, Optional, Tuple
 SCRIPT_DIR = Path(__file__).resolve().parent
 PLUGIN_DIR = SCRIPT_DIR.parent
 WEB_DIR = PLUGIN_DIR / "web"
+ASSETS_DIR = PLUGIN_DIR / "assets"
 
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -46,6 +49,7 @@ from focusguard_core import (  # noqa: E402
     ACTIVITIES,
     ACTIVITY_SURE,
     APP_LABEL_ID,
+    BAR_ICONS,
     CHECKED_LISTS,
     DB_PATH,
     PRIVATE_WINDOW_TITLE,
@@ -57,6 +61,7 @@ from focusguard_core import (  # noqa: E402
     VALID_MATCH_TYPES,
     VALID_RULE_MODES,
     activity_in_name,
+    bar_icon,
     category_priority,
     config_lock,
     edit_labels,
@@ -93,12 +98,21 @@ DEFAULT_PORT = 47621
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 IDLE_TIMEOUT_SEC = 45.0
 WATCHDOG_POLL_SEC = 10.0
+CONNECTION_TIMEOUT_SEC = 60.0  # The page is heard from every 15 seconds.
 MAX_UNDO = 20  # Labels that can still be taken back exactly.
+
+# The page needs nothing from elsewhere, and no other site may show or load it.
+PAGE_HEADERS: Dict[str, str] = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
 
 STATIC_ROUTES: Dict[str, Tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/guide.js": ("guide.js", "application/javascript; charset=utf-8"),
 }
 
 THEME_PATH = next(
@@ -947,6 +961,8 @@ def _validate_new_values(data: Dict[str, Any]) -> Optional[str]:
         return "Config 'snoozeMinutes' must be a number between 1 and 1440."
     if data.get("enforcementMode", "remind") not in VALID_ENFORCEMENT_MODES:
         return f"Config 'enforcementMode' must be one of: {', '.join(VALID_ENFORCEMENT_MODES)}."
+    if data.get("barIcon", BAR_ICONS[0]) not in BAR_ICONS:
+        return f"Config 'barIcon' must be one of: {', '.join(BAR_ICONS)}."
     return None
 
 
@@ -1134,6 +1150,21 @@ def _apply_config_edit(config: Dict[str, Any], edit: Any) -> Optional[str]:
     return None
 
 
+def _socket_owner(local: Tuple[str, int], remote: Tuple[str, int]) -> Optional[int]:
+    """The id of the user whose IPv4 TCP socket goes from local to remote, as the kernel lists it."""
+    ends = [f"{struct.unpack('=I', socket.inet_aton(host))[0]:08X}:{port:04X}" for host, port in (local, remote)]
+    for table, prefix in (("tcp", ""), ("tcp6", "0000000000000000FFFF0000")):  # IPv6 sockets can speak IPv4.
+        try:
+            with open(f"/proc/net/{table}", encoding="ascii") as fh:
+                for line in fh:
+                    fields = line.split()
+                    if fields[1:3] == [prefix + end for end in ends]:
+                        return int(fields[7])
+        except OSError:
+            continue
+    return None
+
+
 class DashboardServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -1148,6 +1179,11 @@ class DashboardServer(ThreadingHTTPServer):
         self._undo: Dict[str, Dict[str, Any]] = {}
         super().__init__(server_address, DashboardRequestHandler)
         self.port = self.server_address[1]  # The real one when asked for port 0.
+
+    def verify_request(self, request: Any, client_address: Tuple[str, int]) -> bool:
+        """Answer this user only: any account on the computer can reach 127.0.0.1."""
+        # Looked up twice if need be: the list may change while it is read.
+        return any(_socket_owner(client_address, (DEFAULT_HOST, self.port)) == os.getuid() for _ in range(2))
 
     def touch(self) -> None:
         with self._activity_lock:
@@ -1175,6 +1211,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 class DashboardRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = CONNECTION_TIMEOUT_SEC
     server: DashboardServer
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -1183,8 +1220,6 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
     def _check_host(self) -> bool:
         host = (self.headers.get("Host") or "").strip().lower()
-        if not host:
-            return True
         port = self.server.port
         allowed = {
             "127.0.0.1",
@@ -1214,10 +1249,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
+        for k, v in {**PAGE_HEADERS, **(extra_headers or {})}.items():
+            self.send_header(k, v)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         if body:
             self.wfile.write(body)
@@ -1232,9 +1267,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _send_error_json(self, status: int, message: str) -> None:
+        # Part of the body may be unread, and must not be taken for the next request:
+        # a site could hide one in there that looks like it comes from this computer.
+        self.close_connection = True
         self._send_json({"ok": False, "error": message}, status=status)
 
     def _read_json_body(self) -> Tuple[Optional[Any], Optional[Tuple[int, str]]]:
+        if self.headers.get("Transfer-Encoding") is not None:
+            return None, (HTTPStatus.LENGTH_REQUIRED, "Send the body with a Content-Length.")
         raw_len = self.headers.get("Content-Length")
         if raw_len is None or raw_len.strip() == "":
             return {}, None
@@ -1267,6 +1307,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         try:
             if path in STATIC_ROUTES:
                 self._serve_static(path)
+                return
+            if path == "/icon.svg":  # The page's own icon, in the browser's tab: the one the user chose.
+                self._send_file(ASSETS_DIR / f"{bar_icon(ensure_config())}.svg", "image/svg+xml")
                 return
             if path == "/api/health":
                 self._send_json({"ok": True})
@@ -1319,7 +1362,6 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.FORBIDDEN, "Forbidden Host header.")
             return
         if not self._check_origin():
-            self.close_connection = True  # The body was not read.
             self._send_error_json(HTTPStatus.FORBIDDEN, "Requests from other sites are not allowed.")
             return
 
@@ -1327,27 +1369,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         try:
-            if path == "/api/heartbeat":
-                # Drain any small body without requiring valid JSON
-                raw_len = self.headers.get("Content-Length")
-                if raw_len:
-                    try:
-                        n = int(raw_len)
-                        if n > MAX_BODY_BYTES:
-                            self._send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body exceeds 1 MB limit.")
-                            return
-                        if n > 0:
-                            self.rfile.read(n)
-                    except ValueError:
-                        pass
-                self._send_json({"ok": True})
-                return
-
             body, err = self._read_json_body()
             if err is not None:
                 self._send_error_json(err[0], err[1])
                 return
 
+            if path == "/api/heartbeat":
+                self._send_json({"ok": True})
+                return
             if path == "/api/sound":
                 # Plays here rather than in the page, so it sounds like the real reminder.
                 if not isinstance(body, dict):
@@ -1394,8 +1423,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_error_json(HTTPStatus.FORBIDDEN, "Invalid static path.")
             return
+        self._send_file(target, content_type)
+
+    def _send_file(self, target: Path, content_type: str) -> None:
         if not target.is_file():
-            self._send_error_json(HTTPStatus.NOT_FOUND, f"Dashboard asset missing: {filename}")
+            self._send_error_json(HTTPStatus.NOT_FOUND, f"Dashboard asset missing: {target.name}")
             return
         data = target.read_bytes()
         self._send_bytes(
@@ -1808,15 +1840,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
 
 def _health_check(port: int, timeout: float = 0.4) -> bool:
-    url = f"http://{DEFAULT_HOST}:{port}/api/health"
-    req = urllib.request.Request(url, method="GET")
+    """Whether this user's Dashboard answers there. Somebody else's program may have taken the port."""
+    if _socket_owner((DEFAULT_HOST, port), ("0.0.0.0", 0)) != os.getuid():
+        return False
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # Never through a proxy.
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status != 200:
-                return False
-            data = json.loads(resp.read().decode("utf-8"))
-            return bool(data.get("ok"))
-    except (OSError, urllib.error.URLError, ValueError, TimeoutError):
+        with opener.open(f"http://{DEFAULT_HOST}:{port}/api/health", timeout=timeout) as resp:
+            return json.loads(resp.read(1024)) == {"ok": True}
+    except (OSError, ValueError, HTTPException):
         return False
 
 

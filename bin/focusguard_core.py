@@ -1,4 +1,4 @@
-"""Core library for FocusGuard (abdo.focusguard).
+"""Core library for FocusGuard (io.github.abdulrahmanhr.focusguard).
 
 Pure Python 3 standard library implementation providing:
 - Configuration loading/saving with automatic default bootstrap
@@ -20,7 +20,6 @@ import math
 import os
 import re
 import secrets
-import shutil
 import socket
 import sqlite3
 import stat
@@ -61,6 +60,7 @@ CONFIG_SCHEMA = 2
 # Category prefixes used before 1.6.0, and what they are called now.
 LEGACY_CATEGORY_PREFIXES = (("Productivity > ", "Focus > "), ("Play > ", "Chill > "), ("Leisure > ", "Chill > "))
 VALID_ENFORCEMENT_MODES = ("enforce", "remind")
+BAR_ICONS = ("peak", "badge")  # FocusGuard's own icon, as assets/<name>.svg.
 VALID_RULE_MODES = ("remind", "timer", "block")
 VALID_MATCH_TYPES = ("app", "title", "category", "group")
 VALID_ACTIONS = ("notify", "close")
@@ -348,6 +348,12 @@ def skipped_limits(config: Dict[str, Any]) -> List[int]:
     return [i for i, rule in enumerate(config["limits"]) if id(rule) not in good and isinstance(rule, dict)] if isinstance(config.get("limits"), list) else []
 
 
+def bar_icon(config: Dict[str, Any]) -> str:
+    """The icon the user chose. Anything else in the file stays there and means the first one."""
+    name = config.get("barIcon")
+    return name if name in BAR_ICONS else BAR_ICONS[0]
+
+
 def category_priority(category: Dict[str, Any]) -> int:
     try:
         return int(category.get("priority") or 0)
@@ -367,9 +373,10 @@ def ensure_config(
     cfg_path = Path(config_path) if config_path else CONFIG_PATH
     def_path = Path(default_config_path) if default_config_path else DEFAULT_CONFIG_PATH
 
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
     if not cfg_path.exists():
-        shutil.copyfile(def_path, cfg_path)
+        with config_lock(cfg_path):  # Another process may be starting for the first time too.
+            if not cfg_path.exists():
+                save_config(load_default_config(def_path), cfg_path)
 
     defaults = load_default_config(def_path)
     try:
@@ -440,7 +447,7 @@ def config_lock(config_path: Optional[Path] = None) -> Iterator[None]:
     """
     cfg_path = Path(config_path) if config_path else CONFIG_PATH
     folder = cfg_path.parent
-    folder.mkdir(parents=True, exist_ok=True)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     held = _locks_held.__dict__.setdefault("folders", set())
     if folder in held:
         yield
@@ -488,7 +495,7 @@ def save_config(config: Dict[str, Any], config_path: Optional[Path] = None) -> N
     that could not be parsed instead of overwriting it.
     """
     cfg_path = Path(config_path) if config_path else CONFIG_PATH
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = cfg_path.resolve()
     text = json.dumps(config, indent=2, ensure_ascii=False) + "\n"
     try:
@@ -498,7 +505,7 @@ def save_config(config: Dict[str, Any], config_path: Optional[Path] = None) -> N
     try:
         mode = stat.S_IMODE(target.stat().st_mode)
     except FileNotFoundError:
-        mode = 0o644
+        mode = 0o600
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -1051,19 +1058,29 @@ class PlayBank:
 
     @staticmethod
     def compute(work_sec: float, play_sec: float, config: Dict[str, Any]) -> Dict[str, Any]:
-        pb = config.get("playBank") or {}
+        pb = config.get("playBank")
+        pb = pb if isinstance(pb, dict) else {}
+
+        def minutes(key: str, default: float) -> float:
+            """A number from the file, or the default if something else was written there by hand."""
+            try:
+                value = float(pb.get(key, default))
+            except (TypeError, ValueError, OverflowError):
+                return default
+            return max(0.0, value) if math.isfinite(value) else default
+
         enabled = bool(pb.get("enabled", True))
         mode = str(pb.get("mode", "ratio"))
-        cap_sec = max(0.0, float(pb.get("dailyMaxPlayMinutes", 120)) * 60.0)
+        cap_sec = minutes("dailyMaxPlayMinutes", 120) * 60.0
         work = max(0.0, float(work_sec))
         used = max(0.0, float(play_sec))
 
         if mode == "fixed":
-            earned_sec = max(0.0, float(pb.get("fixedDailyPlayMinutes", 60)) * 60.0)
+            earned_sec = minutes("fixedDailyPlayMinutes", 60) * 60.0
             effective_cap = earned_sec
         else:
-            base_sec = max(0.0, float(pb.get("dailyBasePlayMinutes", 15)) * 60.0)
-            earn_per_hour_min = max(0.0, float(pb.get("earnMinutesPerWorkHour", 20)))
+            base_sec = minutes("dailyBasePlayMinutes", 15) * 60.0
+            earn_per_hour_min = minutes("earnMinutesPerWorkHour", 20)
             earned_raw = base_sec + work * (earn_per_hour_min / 60.0)
             earned_sec = min(cap_sec, earned_raw)
             effective_cap = cap_sec
@@ -1272,6 +1289,17 @@ class LimitEvaluator:
         return cand["should_close"], cand["closes"] and cand["status"] == "warn", cls._SEVERITY[cand["status"]], -left
 
 
+def _open_private(path: Path, newline: Optional[str] = None) -> Any:
+    """Open an export for writing; a new one can be read by the user only."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return open(path, "w", encoding="utf-8", newline=newline, opener=lambda name, flags: os.open(name, flags, 0o600))
+
+
+def _csv_text(text: str) -> str:
+    """Text that a spreadsheet does not run as a formula: a page chooses its own title."""
+    return f"'{text}" if text.startswith(("=", "+", "-", "@", "\t", "\r")) else text
+
+
 def add_activity_column(conn: sqlite3.Connection, table: str) -> None:
     """Add the activity column to a table from before 1.6.0."""
     if any(row[1] == "activity" for row in conn.execute(f"PRAGMA table_info({table})")):
@@ -1288,7 +1316,11 @@ class ActivityStore:
 
     def __init__(self, db_path: Optional[Path] = None) -> None:
         self.db_path = Path(db_path) if db_path else DB_PATH
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Made here so that it is private from the start. Never opened besides
+        # SQLite: closing it again would drop the locks of this process.
+        with contextlib.suppress(OSError):
+            os.mknod(self.db_path, 0o600)
         self._conn = sqlite3.connect(str(self.db_path))
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=5000;")
@@ -1305,6 +1337,18 @@ class ActivityStore:
                     raise
                 self._conn.rollback()
                 time.sleep(0.05)
+        self._keep_private()
+
+    def _keep_private(self) -> None:
+        """Window titles are nobody else's business, also in files an earlier version made."""
+        paths = [Path(f"{self.db_path}{end}") for end in ("", "-wal", "-shm")]
+        if self.db_path == DB_PATH:
+            paths.append(self.db_path.parent)
+        for path in paths:
+            with contextlib.suppress(OSError):
+                mode = stat.S_IMODE(path.stat().st_mode)
+                if mode & 0o077:
+                    path.chmod(mode & 0o700)
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -2132,7 +2176,6 @@ class ActivityStore:
     def export_aw_json(self, start_ts: float, end_ts: float, out_path: Union[str, Path]) -> Path:
         """Export activity in ActivityWatch bucket JSON format (window + afk buckets)."""
         out = Path(out_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
         hostname = socket.gethostname()
         created = _dt.datetime.now(_dt.timezone.utc).isoformat()
         rows = self._fetch_clamped_spans(start_ts, end_ts)
@@ -2190,7 +2233,7 @@ class ActivityStore:
                 },
             }
         }
-        with out.open("w", encoding="utf-8") as fh:
+        with _open_private(out) as fh:
             json.dump(payload, fh, indent=2, ensure_ascii=False)
             fh.write("\n")
         return out
@@ -2198,10 +2241,9 @@ class ActivityStore:
     def export_csv(self, start_ts: float, end_ts: float, out_path: Union[str, Path]) -> Path:
         """Export activity spans as CSV."""
         out = Path(out_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
         rows = self._fetch_clamped_spans(start_ts, end_ts)
 
-        with out.open("w", encoding="utf-8", newline="") as fh:
+        with _open_private(out, newline="") as fh:
             writer = csv.writer(fh)
             writer.writerow(
                 [
@@ -2228,11 +2270,11 @@ class ActivityStore:
                         _dt.datetime.fromtimestamp(s, tz=_dt.timezone.utc).isoformat(),
                         _dt.datetime.fromtimestamp(e, tz=_dt.timezone.utc).isoformat(),
                         dur,
-                        row["app"],
-                        row["title"],
-                        row["category"],
+                        _csv_text(row["app"]),
+                        _csv_text(row["title"]),
+                        _csv_text(row["category"]),
                         row["group_name"],
-                        labels().text(shown_activity(row["activity"], row["group_name"])),
+                        _csv_text(labels().text(shown_activity(row["activity"], row["group_name"]))),
                         bool(row["is_afk"]),
                         row["override_group"] or "",
                     ]

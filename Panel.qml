@@ -11,9 +11,9 @@ import "Shared.js" as Shared
 Panel {
   id: root
 
-  moduleName: "abdo.focusguard"
-  ipcTarget: "abdo.focusguard"
-  readonly property string pluginId: "abdo.focusguard"
+  moduleName: "io.github.abdulrahmanhr.focusguard"
+  ipcTarget: "io.github.abdulrahmanhr.focusguard"
+  readonly property string pluginId: "io.github.abdulrahmanhr.focusguard"
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -37,9 +37,10 @@ Panel {
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
   // Material Design Nerd Font glyphs
-  readonly property string iconGlyph: "󰓾"
   readonly property string breakGlyph: "󰅶"
   readonly property string dashboardGlyph: "󰄨"
+
+  readonly property string barIcon: Shared.barIcon(fg ? fg.barIcon : "")
 
   // Right-click on the bar icon flips this and saves it with the widget.
   readonly property bool minutesVisible: Boolean(setting("showMinutes", true))
@@ -469,16 +470,23 @@ Panel {
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
+  Component {
+    id: barMark
+    Mark { icon: root.barIcon; color: button.foreground }
+  }
+
   BarIconButton {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.phase === "break" ? root.breakGlyph : root.iconGlyph
+    text: root.phase === "break" ? root.breakGlyph : ""
+    iconComponent: root.phase === "break" ? null : barMark
     labelText: !vertical && (root.minutesVisible || root.alertLevel === "blocked") ? root.barLabel : ""
     active: root.isAlerting
     useActiveColor: true
     activeColor: root.urgent
-    foreground: root.isAlerting ? root.urgent : root.foreground
+    // The bar's own, which stays readable on the wallpaper. The popup has root.foreground.
+    foreground: root.isAlerting ? root.urgent : (root.bar && root.bar.barForeground ? root.bar.barForeground : root.foreground)
     dimmed: !root.live
     tooltipText: root.barTooltip
     onPressed: function(buttonCode) {
@@ -521,10 +529,24 @@ Panel {
           meta: root.heroMeta
           iconOpacity: root.live ? 1.0 : 0.5
           iconComponent: Component {
-            Label {
-              text: root.phase === "break" ? root.breakGlyph : root.iconGlyph
-              color: root.isAlerting ? root.alertTint : root.foreground
-              font.pixelSize: Style.font.display
+            Item {
+              readonly property color tint: root.isAlerting ? root.alertTint : root.foreground
+              implicitWidth: Style.font.display * 1.15
+              implicitHeight: implicitWidth
+              Mark {
+                anchors.centerIn: parent
+                visible: root.phase !== "break"
+                icon: root.barIcon
+                size: parent.implicitWidth
+                color: parent.tint
+              }
+              Label {
+                anchors.centerIn: parent
+                visible: root.phase === "break"
+                text: root.breakGlyph
+                color: parent.tint
+                font.pixelSize: Style.font.display
+              }
             }
           }
           trailingControl: Component {

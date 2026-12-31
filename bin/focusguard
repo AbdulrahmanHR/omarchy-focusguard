@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI utility for FocusGuard (abdo.focusguard)."""
+"""CLI utility for FocusGuard (io.github.abdulrahmanhr.focusguard)."""
 
 from __future__ import annotations
 

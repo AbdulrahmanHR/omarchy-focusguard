@@ -2,7 +2,7 @@
 
 (() => {
   const SVG_NS = "http://www.w3.org/2000/svg";
-  const VIEWS = ["today", "trends", "teach", "settings"];
+  const VIEWS = ["today", "trends", "teach", "settings", "guide"];
 
   const state = {
     view: "",
@@ -14,6 +14,8 @@
     removed: [],
     labelRules: {},
     section: "",
+    topic: "",
+    guideFrom: { address: "today", scroll: 0 }, // Where the way back from the Guide leads.
     config: null,
     skippedLimits: [], // Places in the list of limits, of the ones the server does not use.
     sounds: null,
@@ -85,6 +87,24 @@
     }
     return svg;
   }
+
+  // FocusGuard's own icon: the same drawings as assets/*.svg and Mark.qml. The first one is the usual one.
+  const PEAK = "M3.628 14.554A0.506 0.506 0 0 1 3.224 13.743L10.859 3.624A1.426 1.426 0 0 1 13.141 3.624L20.776 13.743A0.506 0.506 0 0 1 20.372 14.554z";
+  const WATER = "M6.204 16.532H17.796A0.828 0.828 0 0 1 17.796 18.188H6.204A0.828 0.828 0 0 1 6.204 16.532zM9.332 19.476H14.668A0.828 0.828 0 0 1 14.668 21.132H9.332A0.828 0.828 0 0 1 9.332 19.476z";
+  const DISC = "M12 0A12 12 0 0 1 12 24A12 12 0 0 1 12 0z";
+  const MARKS = { peak: [{ d: PEAK }, { d: WATER, opacity: 0.6 }], badge: [{ d: DISC + PEAK + WATER }] };
+
+  function mark(name, size) {
+    const make = (tag, attrs) => {
+      const node = document.createElementNS(SVG_NS, tag);
+      for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+      return node;
+    };
+    const svg = make("svg", { viewBox: "0 0 24 24", width: size, height: size, fill: "currentColor", "fill-rule": "evenodd", "aria-hidden": "true" });
+    return append(svg, MARKS[name].map((part) => make("path", part)));
+  }
+
+  const markIn = (cfg) => (Object.keys(MARKS).includes(cfg.barIcon) ? cfg.barIcon : Object.keys(MARKS)[0]);
 
   const swatch = (color) => el("i", { class: "swatch", style: { background: color } });
 
@@ -422,6 +442,7 @@
     state.sounds = await api("/api/sounds").catch(() => state.sounds);
     renderSettings();
     syncSettings();
+    renderGuide();
     renderTeach();
   };
 
@@ -430,6 +451,7 @@
     if (state.onToday) state.date = today(); // Past midnight, today is another day.
     await loadLabels().catch(() => {}); // First, because everything is drawn with them.
     await Promise.all([loadDay(), loadReview(), state.trends || state.view === "trends" ? loadTrends() : null, loadSettings()]);
+    renderGuide();
   }
 
   async function loadLabels() {
@@ -539,42 +561,6 @@
       evt.preventDefault();
       closeMenu(true);
     }
-  }
-
-  // ---------- Guide: only opens when asked ----------
-  const GUIDE = {
-    today: "The bars show when you focused and when you chilled. If a label with an arrow is wrong, press it. For a browser, press Label pages.",
-    trends: "How your week or month went. There is nothing to do here.",
-    teach: "Answer as many or as few as you like. Each answer also corrects past time.",
-    settings: "Only for when something bothers you. Notifications, Sounds, Labels and Limits are the ones worth knowing.",
-  };
-
-  function closeGuide() {
-    const guide = $("guide");
-    if (guide.hidden) return;
-    if (guide.contains(document.activeElement)) $("btn-guide").focus();
-    guide.hidden = true;
-    $("btn-guide").setAttribute("aria-expanded", "false");
-  }
-
-  function toggleGuide() {
-    const guide = $("guide");
-    if (!guide.hidden) {
-      closeGuide();
-      return;
-    }
-    clear(guide,
-      el("h2", { id: "guide-title" }, "You can ignore most of this"),
-      el("p", null, "FocusGuard counts by itself. Nothing here has to be done."),
-      el("ol", null,
-        el("li", null, "To see your day, open Today. The big number is your focus time."),
-        el("li", null, "If it asks what something was, press one button. Skipping is fine."),
-        el("li", null, "To start working, click the target icon in the bar and press Start.")),
-      el("div", { class: "guide-page" }, el("h3", null, "On this page"), el("p", null, GUIDE[state.view])));
-    guide.hidden = false;
-    guide.scrollTop = 0;
-    $("btn-guide").setAttribute("aria-expanded", "true");
-    guide.focus();
   }
 
   const ownControl = (view, target) => [...view.querySelectorAll("[data-key]")].find((n) => n.dataset.key === targetKey(target));
@@ -705,7 +691,7 @@
         [...body.querySelectorAll("[data-open]")].find((n) => n.dataset.open === app.app)?.focus();
       };
       const bar = partsBar(parts, app.seconds);
-      bar.style.width = Math.max(1, (app.seconds / most) * 100) + "%";
+      bar.style.setProperty("--share", Math.max(0.01, app.seconds / most));
       const name = [el("span", { class: "app-name", dir: "auto" }, app.name), app.pageCount > 1 ? el("span", { class: "quiet" }, app.browser ? plural(app.pageCount, "page") : plural(app.pageCount, "window")) : null];
       return el("li", { class: "app" + (open ? " open" : ""), data: { app: app.app } },
         el("div", { class: "app-row" },
@@ -1298,7 +1284,9 @@
   function syncSettings() {
     if (!state.config) return;
     showPower(state.config);
+    showMark(markIn(state.config));
     for (const sync of syncers) sync(state.config);
+    renderGuide();
   }
 
   // The words of the popup's switch, as in i18n/en.json.
@@ -1313,6 +1301,15 @@
     node.title = on ? POWER.turnOff : POWER.turnOn;
     $("off-line").hidden = on;
     document.body.classList.toggle("is-off", !on);
+  }
+
+  // The icon beside the name, and the one in the browser's tab, which the server picks.
+  function showMark(name) {
+    const node = $("brand-mark");
+    if (node.dataset.icon === name) return;
+    if (node.dataset.icon) $("favicon").setAttribute("href", "icon.svg?" + name); // A new address, or the browser keeps the old one.
+    node.dataset.icon = name;
+    clear(node, mark(name, 24));
   }
 
   const setPower = () => busy($("power"), async () => {
@@ -1427,6 +1424,7 @@
     ["sessions", "Focus sessions", sessionsSettings],
     ["notifications", "Notifications", notificationSettings],
     ["sounds", "Sounds", soundSettings],
+    ["icon", "Icon", iconSettings],
     ["labels", "Labels", labelSettings],
     ["limits", "Limits", limitSettings],
     ["bank", "Chill bank", bankSettings],
@@ -1454,8 +1452,13 @@
   // One section is on the page at a time. The others are only hidden, so a form left open keeps what is typed in it.
   function showSection() {
     for (const [id] of SECTIONS) if ($("set-" + id)) $("set-" + id).hidden = id !== state.section;
-    for (const link of document.querySelectorAll(".side a")) {
-      if (link.dataset.section !== state.section) {
+    markSide("settings", state.section);
+  }
+
+  // Shows in the list beside Settings or the Guide which part is open.
+  function markSide(view, current) {
+    for (const link of $("view-" + view).querySelectorAll(".side a")) {
+      if (link.dataset.section !== current) {
         link.removeAttribute("aria-current");
         continue;
       }
@@ -1537,6 +1540,19 @@
       under(numberRow("coach.driftMinutes", "After this much chill", "", 2, { min: 1, max: 30, unit: "min" }, off("driftEnabled"))),
       under(numberRow("coach.driftAgainMinutes", "At most once every", "", 10, { min: 5, max: 60, step: 5, unit: "min" }, off("driftEnabled"))),
     ];
+  }
+
+  // In a group of radio buttons the arrow keys move, and choose what they reach.
+  function radioKeys(group, pick) {
+    group.addEventListener("keydown", (evt) => {
+      const by = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[evt.key];
+      if (!by) return;
+      evt.preventDefault();
+      const all = [...group.children];
+      const next = all[(all.indexOf(document.activeElement) + by + all.length) % all.length];
+      next.focus();
+      pick(next);
+    });
   }
 
   function savedVolumes(cfg) {
@@ -1626,15 +1642,7 @@
       cards.querySelectorAll("button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.profile === id)));
       profileRow.save(() => saveConfig(change("coach.soundProfile", id)));
     };
-    cards.addEventListener("keydown", (evt) => {
-      const by = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[evt.key];
-      if (!by) return;
-      evt.preventDefault();
-      const all = [...cards.children];
-      const next = all[(all.indexOf(document.activeElement) + by + all.length) % all.length];
-      next.focus();
-      pick(next.dataset.profile);
-    });
+    radioKeys(cards, (card) => pick(card.dataset.profile));
     const area = el("div", { onfocusin: () => checkOutput().catch(() => {}), onpointerenter: () => checkOutput().catch(() => {}) },
       switchRow("coach.soundEnabled", "Play a sound with each reminder", "", true),
       volumeRow, profileRow, testRow,
@@ -2238,6 +2246,31 @@
     }) : null));
   }
 
+  // ---------- Icon ----------
+  function iconSettings() {
+    const names = { peak: "Peak", badge: "Badge" };
+    const cards = el("div", { class: "profiles marks", role: "radiogroup", "aria-label": "Icon" });
+    const node = row("For the bar and the popup", "", null);
+    node.classList.add("stacked");
+    node.appendChild(cards);
+    const show = (name) => {
+      for (const card of cards.children) {
+        card.setAttribute("aria-checked", String(card.dataset.icon === name));
+        card.tabIndex = card.dataset.icon === name ? 0 : -1;
+      }
+    };
+    const pick = (card) => {
+      if (card.getAttribute("aria-checked") === "true") return;
+      show(card.dataset.icon);
+      node.save(() => saveConfig(change("barIcon", card.dataset.icon)));
+    };
+    append(cards, Object.keys(MARKS).map((name) => el("button", { type: "button", role: "radio", data: { icon: name }, onclick: (evt) => pick(evt.currentTarget) },
+      mark(name, 64), el("strong", null, names[name]))));
+    radioKeys(cards, pick);
+    syncers.push((cfg) => show(markIn(cfg)));
+    return node;
+  }
+
   // ---------- Your data ----------
   function dataSettings() {
     const link = el("a", { class: "btn", download: true }, "Download");
@@ -2268,20 +2301,92 @@
     ];
   }
 
+  // ---------- Guide: opens only when asked. Its words are in guide.js ----------
+  // The topic about each page and part of Settings.
+  const TOPIC_OF = {
+    today: "today", trends: "trends", teach: "guesses", sessions: "sessions", notifications: "sessions", sounds: "sessions", labels: "labels",
+    limits: "limits", bank: "bank", tracking: "today", guessing: "guesses", icon: "bar", data: "data",
+  };
+
+  function topicFor(view) {
+    if (view === "today" && (!state.day?.firstDate || state.day.firstDate === today())) return "start"; // The first day.
+    return TOPIC_OF[view === "settings" ? state.section : view] || "start";
+  }
+
+  function topics() {
+    const cfg = state.config;
+    const on = entries(cfg, "limits").filter((rule) => rule.enabled !== false && !state.skippedLimits.includes(cfg.limits.indexOf(rule)));
+    const day = state.day;
+    return guideTopics({
+      el, swatch, disclosure, duration, plural, cfg, groupInfo, inGroup, ruleSentence, closesWindows, limits: on, warnings: warningTimes(cfg),
+      bankLeft: day?.date === today() && day.summary.activeSec && cfg.enabled !== false ? day.playBank.remainingSec : null,
+    });
+  }
+
+  function renderGuide() {
+    if (state.view !== "guide") return;
+    const view = $("view-guide");
+    if (!state.config) {
+      clear(view, state.failed.config ? problem(state.failed.config.what, state.failed.config.err, loadSettings) : loading());
+      return;
+    }
+    const all = topics();
+    const now = all.find((t) => t.id === state.topic) || all[0];
+    if (!view.querySelector(".settings")) {
+      clear(view,
+        el("header", { class: "view-head" }, el("div", null, el("h1", null, "Guide"), el("p", { class: "lead" }, "Read what you need. You do not have to read all of it.")),
+          el("a", { class: "btn", id: "guide-back", onclick: () => { state.goingBack = true; } }, icon("left"), el("span"))),
+        el("div", { class: "settings" },
+          el("nav", { class: "side", "aria-label": "Guide topics" }, all.map((t) => el("a", { href: "#guide/" + t.id, data: { section: t.id } }, t.name))),
+          el("article", { class: "group", id: "guide-topic", tabindex: -1 }, el("div"))));
+    }
+    const { address } = state.guideFrom;
+    $("guide-back").setAttribute("href", "#" + address);
+    $("guide-back").lastChild.textContent = "Back to " + document.querySelector(".tab[data-view=" + address.split("/")[0] + "]").textContent;
+    markSide("guide", now.id);
+    const article = $("guide-topic");
+    const next = el("div", { class: "topic" }, el("h2", null, now.name), now.body());
+    if (article.getAttribute("aria-label") === now.name) { // What the reader opened stays open.
+      const opened = article.querySelectorAll("details");
+      next.querySelectorAll("details").forEach((d, i) => { d.open = Boolean(opened[i]?.open); });
+    }
+    if (article.firstChild.isEqualNode(next)) return; // Nothing new, so nothing moves under the reader.
+    const had = article !== document.activeElement && article.contains(document.activeElement);
+    article.setAttribute("aria-label", now.name);
+    article.replaceChildren(next);
+    if (had) article.focus({ preventScroll: true });
+  }
+
+  // "#guide" alone means the topic about the page it was opened from.
+  function openTopic(id, from, first) {
+    const topic = id || (from ? topicFor(from) : state.topic || "start");
+    if (!id) window.history.replaceState(null, "", "#guide/" + topic);
+    if (topic !== state.topic || !id) window.scrollTo(0, 0);
+    state.topic = topic;
+    renderGuide();
+    if (!first) ($("guide-topic") || $("main")).focus({ preventScroll: true });
+  }
+
   // ---------- Moving around ----------
   function route(first) {
     const [name, section] = window.location.hash.slice(1).split("/");
     const view = VIEWS.includes(name) ? name : "today";
+    const from = state.view;
+    const scroll = state.goingBack ? state.guideFrom.scroll : 0;
+    const back = state.goingBack && from === "guide";
+    state.goingBack = false;
     closeMenu();
     hideTip();
     if (view !== state.view) {
-      closeGuide();
+      if (view === "guide" && from) state.guideFrom = { address: from === "settings" ? from + "/" + state.section : from, scroll: window.scrollY };
       state.view = view;
       for (const v of VIEWS) $("view-" + v).hidden = v !== view;
       for (const tab of document.querySelectorAll(".tab")) {
         if (tab.dataset.view === view) tab.setAttribute("aria-current", "page");
         else tab.removeAttribute("aria-current");
       }
+      if (view === "guide") $("btn-guide").setAttribute("aria-current", "page");
+      else $("btn-guide").removeAttribute("aria-current");
       window.scrollTo(0, 0);
       if (view === "trends" && !state.trends && !first) {
         renderTrends();
@@ -2289,6 +2394,15 @@
       }
     }
     if (view === "settings") openSection(section, first);
+    if (view === "guide") openTopic(section, from === "guide" ? "" : from, first);
+    if (from !== "guide" || view === "guide") return;
+    // Back puts the page and the keyboard where they were. Another link hands the keyboard to the page it opened.
+    if (back) {
+      window.scrollTo(0, scroll);
+      $("btn-guide").focus({ preventScroll: true });
+    } else if (view !== "settings" && !document.activeElement?.closest(".tabs")) {
+      $("main").focus({ preventScroll: true });
+    }
   }
 
   // "#settings" alone means the section used last, and the address then says which one that is.
@@ -2312,22 +2426,11 @@
       $("main").focus();
     });
     $("menu").addEventListener("keydown", menuKeys);
-    $("btn-guide").addEventListener("click", toggleGuide);
     // One change at a time, without taking the keyboard off the switch as disabling it would.
     $("power").addEventListener("click", (evt) => { if (evt.currentTarget.getAttribute("aria-busy") === "true") evt.preventDefault(); });
     $("power").addEventListener("change", setPower);
-    document.addEventListener("keydown", (evt) => {
-      if (evt.key === "Escape") closeGuide();
-    });
-    for (const node of [$("guide"), $("btn-guide")]) {
-      node.addEventListener("focusout", (evt) => {
-        const to = evt.relatedTarget; // Nothing, when another window is in front.
-        if (to && to !== $("btn-guide") && !$("guide").contains(to)) closeGuide();
-      });
-    }
     document.addEventListener("pointerdown", (evt) => {
       if (!$("menu").contains(evt.target) && !menuAnchor?.contains(evt.target)) closeMenu();
-      if (!$("guide").contains(evt.target) && !$("btn-guide").contains(evt.target)) closeGuide();
     });
     window.addEventListener("scroll", () => { closeMenu(); hideTip(); }, { passive: true });
     window.addEventListener("resize", () => { closeMenu(); hideTip(); });

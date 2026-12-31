@@ -1,9 +1,33 @@
 # Changelog
 
-All notable changes to FocusGuard (`abdo.focusguard`) will be documented in this file.
+All notable changes to FocusGuard will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.8.4] - 2026-12-31
+
+### Added
+- **A new icon:** a peak for focus, and the water below it for chill. Choose between two drawings, *Peak* and *Badge*, in **Dashboard > Settings > Icon**. The bar, the popup, and the Dashboard change at once.
+- Pictures of the popup and the Dashboard in the README, made with invented data (`tools/make_screenshots.py`).
+
+### Changed
+- **Guide:** now a page of its own that explains each part, with examples from your own settings and links to the right place. It still opens only when you press it.
+- **A new installation only reminds.** No window is closed until you turn on *Enforce limits*. Your own setting stays as it is.
+- The plugin ID is now `io.github.abdulrahmanhr.focusguard`. Settings and history stay where they were.
+
+### Security
+- The Dashboard answers only programs of your own user, and a website can no longer slip a request past its checks.
+- History, exports, and their folder can be read only by you.
+
+### Fixed
+- The bar icon and its number stay readable when the bar has no background and the wallpaper does not match the theme, such as a light theme on a dark picture (alerts keep the red of the theme).
+- Limit notices now have an icon too, the same one as the other reminders.
+- `omarchy-shell focusguard mode` with an unknown word no longer turns closing on.
+- A chill bank setting in `config.json` that is not a number no longer stops FocusGuard.
+- With a used-up limit set to remind once a day, giving it more time (more minutes, or a larger chill bank) and using that up too now reminds you again.
+- If FocusGuard crashes right after saying that a limit is used up, it no longer says so twice.
+- Dashboard: the bars under the apps on Today are as long as their share of time; the longest ones all looked equal.
 
 ## [1.8.3] - 2026-12-31
 

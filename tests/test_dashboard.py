@@ -12,6 +12,9 @@ import io
 import json
 import os
 import re
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -126,6 +129,15 @@ class TestConfigFile(TempDirCase):
         self.assertTrue(self.cfg_path.is_symlink())
         self.assertEqual(json.loads(real.read_text()), {"a": 1})
         self.assertEqual(real.stat().st_mode & 0o777, 0o600)
+
+    def test_a_new_config_is_private_and_whole(self) -> None:
+        path = self.dir / "focusguard" / "config.json"
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            modes = {cfg["enforcementMode"] for cfg in pool.map(lambda _: ensure_config(path, DEFAULTS), range(32))}
+        self.assertEqual(modes, {json.loads(DEFAULTS.read_text())["enforcementMode"]})
+        self.assertEqual(json.loads(path.read_text()), json.loads(DEFAULTS.read_text()))
+        self.assertEqual((path.stat().st_mode & 0o777, path.parent.stat().st_mode & 0o777), (0o600, 0o700))
+        self.assertEqual([p.name for p in path.parent.iterdir()], ["config.json"])
 
     def test_config_lock_serializes_read_change_write(self) -> None:
         save_config({"n": 0}, self.cfg_path)
@@ -289,21 +301,17 @@ class TestWebFiles(unittest.TestCase):
             links = set(re.findall(r"https?://[^\s'\"]+", text)) - {"http://www.w3.org/2000/svg"}
             self.assertEqual(links, set(), name)
             self.assertNotRegex(text, r"@import|url\(\s*['\"]?//")
-        self.assertNotRegex(web["app.js"], r"\.innerHTML|\.outerHTML|insertAdjacentHTML|document\.write|window\.(confirm|alert|prompt)")
-        for activity in core.ACTIVITIES:
-            self.assertNotIn(f'"{activity}"', web["app.js"], "activities come from the server")
+        for name in ("app.js", "guide.js"):
+            self.assertNotRegex(web[name], r"\.innerHTML|\.outerHTML|insertAdjacentHTML|document\.write|window\.(confirm|alert|prompt)")
+            for activity in core.ACTIVITIES:
+                self.assertNotIn(f'"{activity}"', web[name], "activities come from the server")
 
-    def test_guide_covers_every_page_and_names_the_real_button(self) -> None:
-        views = re.findall(r'data-view="(\w+)"', (PLUGIN_DIR / "web/index.html").read_text("utf-8"))
-        app = (PLUGIN_DIR / "web/app.js").read_text("utf-8")
-        guide = re.search(r"const GUIDE = \{(.*?)\n  \};", app, re.S).group(1)
-        self.assertEqual(re.findall(r'^    (\w+): "\S', guide, re.M), views)
-        strings = json.loads((PLUGIN_DIR / "i18n/en.json").read_text("utf-8"))
-        self.assertIn(f'press {strings["session.start"]}."', app)
-        # A browser's row says this instead of showing a label.
-        self.assertIn("press Label pages.", guide)
-        self.assertIn('"Label pages"', app)
-        self.assertNotIn("later guesses", guide, "not so while guessing is off")
+    def test_the_page_gets_every_file_it_asks_for(self) -> None:
+        dash = _load_dashboard()
+        asked = re.findall(r'(?:src|href)="([\w.]+)"', (PLUGIN_DIR / "web/index.html").read_text("utf-8"))
+        self.assertEqual({"/", *("/" + name for name in asked)}, {*dash.STATIC_ROUTES, "/icon.svg"})
+        for name, _kind in dash.STATIC_ROUTES.values():
+            self.assertTrue((PLUGIN_DIR / "web" / name).is_file(), name)
 
     def test_undo_puts_the_keyboard_back_on_what_was_labelled(self) -> None:
         app = (PLUGIN_DIR / "web/app.js").read_text("utf-8")
@@ -321,6 +329,181 @@ class TestWebFiles(unittest.TestCase):
             self.assertIn(f'{name}: "{strings["power." + name]}"', app)
         page = (PLUGIN_DIR / "web/index.html").read_text("utf-8")
         self.assertIn('<input type="checkbox" role="switch" class="switch" id="power" aria-label="FocusGuard"', page)
+
+
+class TestIcon(unittest.TestCase):
+    """The icon is drawn three times: assets/*.svg, Mark.qml, and web/app.js. They have to be the same drawing."""
+
+    def setUp(self) -> None:
+        self.files = {}
+        for name in core.BAR_ICONS:
+            paths = re.findall(r"<path ([^>]*)/>", (PLUGIN_DIR / f"assets/{name}.svg").read_text("utf-8"))
+            self.files[name] = [dict(re.findall(r'([\w-]+)="([^"]*)"', path)) for path in paths]
+        self.peak, self.water = (path["d"] for path in self.files["peak"])
+
+    def test_both_icons_hold_the_same_mountain(self) -> None:
+        self.assertEqual(self.files["peak"], [{"d": self.peak}, {"d": self.water, "opacity": "0.6"}])
+        (badge,) = self.files["badge"]
+        self.assertEqual(badge["fill-rule"], "evenodd")
+        self.assertTrue(badge["d"].endswith("z" + self.peak + self.water))
+
+    def test_the_bar_and_the_dashboard_draw_what_the_files_show(self) -> None:
+        disc = self.files["badge"][0]["d"].removesuffix(self.peak + self.water)
+        shapes = {"peak": self.peak, "water": self.water, "disc": disc}
+        qml = (PLUGIN_DIR / "Mark.qml").read_text("utf-8")
+        self.assertEqual(dict(re.findall(r'readonly property string (\w+): "([^"]*)"', qml)), shapes)
+        inks = [dict(re.findall(r"^    (\w+): (.+)$", ink, re.M)) for ink in re.findall(r"^  Ink \{\n(.*?)^  \}", qml, re.M | re.S)]
+        self.assertEqual(inks, [
+            {"visible": 'root.icon !== "badge"', "path": "root.peak"},
+            {"visible": 'root.icon !== "badge"', "path": "root.water", "opacity": "0.6"},
+            {"visible": 'root.icon === "badge"', "path": "root.disc + root.peak + root.water"},
+        ])
+        app = (PLUGIN_DIR / "web/app.js").read_text("utf-8")
+        self.assertEqual({k.lower(): d for k, d in re.findall(r'^  const (PEAK|WATER|DISC) = "([^"]*)";$', app, re.M)}, shapes)
+        self.assertIn("  const MARKS = { peak: [{ d: PEAK }, { d: WATER, opacity: 0.6 }], badge: [{ d: DISC + PEAK + WATER }] };\n", app)
+
+    def test_every_part_knows_the_same_icons(self) -> None:
+        shared = (PLUGIN_DIR / "Shared.js").read_text("utf-8")
+        self.assertEqual(json.loads(re.search(r"BAR_ICONS = (\[.*?\])", shared).group(1)), list(core.BAR_ICONS))
+        self.assertEqual({p.stem for p in (PLUGIN_DIR / "assets").glob("*.svg")}, set(core.BAR_ICONS))
+
+    def test_anything_else_means_the_first(self) -> None:
+        self.assertEqual(json.loads(DEFAULTS.read_text("utf-8"))["barIcon"], "peak")
+        for value, icon in (("peak", "peak"), ("badge", "badge"), ("Badge", "peak"), ("", "peak"), (None, "peak"), (1, "peak"), (["badge"], "peak"), ({}, "peak")):
+            self.assertEqual(core.bar_icon({"barIcon": value}), icon)
+        self.assertEqual(core.bar_icon({}), "peak")
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_the_bar_reads_the_file_the_same_way(self) -> None:
+        script = (
+            "const code = require('fs').readFileSync(process.argv[1], 'utf8').replace(/^\\.pragma.*$/m, '');"
+            "const { barIconIn } = new Function(code + '; return { barIconIn };')();"
+            "console.log(JSON.stringify(JSON.parse(process.argv[2]).map(barIconIn)));"
+        )
+        given = ['{"barIcon": "badge"}', '{"barIcon": "peak"}', '{"barIcon": ["badge"]}', '{"barIcon": "x"}', "{}", "[]", "null", "", "{"]
+        done = subprocess.run(["node", "-e", script, str(PLUGIN_DIR / "Shared.js"), json.dumps(given)], capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), ["badge"] + ["peak"] * 8)
+
+
+# Runs web/guide.js with stand-ins for what app.js lends it, and prints each topic as plain text.
+GUIDE_AS_TEXT = r"""
+const { cfg, limits, left } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const text = (kids) => kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false).join("");
+const el = (tag, attrs, ...kids) => text(kids) + (/^(p|h3|li|dt|dd|div)$/.test(tag) ? "\n" : "");
+const plural = (n, one) => n + " " + one + (n === 1 ? "" : "s");
+const duration = (s) => Math.round(s / 60) + "m";
+const { guideTopics } = new Function(require("fs").readFileSync(process.argv[1], "utf8") + "; return { guideTopics };")();
+const topics = guideTopics({
+  el, swatch: () => "", disclosure: (title, ...kids) => title + "\n" + text(kids), duration, plural, cfg, limits, bankLeft: left,
+  groupInfo: (id) => ({ label: "<" + id + ">", color: "" }), inGroup: (id) => cfg.labels.filter((a) => a.group === id),
+  ruleSentence: () => "<what it does>", closesWindows: (r) => r.mode !== "remind" && r.action === "close" && cfg.enforcementMode !== "remind",
+  warnings: cfg.warningsMinutes,
+});
+console.log(JSON.stringify(Object.fromEntries(topics.map((t) => [t.id, text(t.body()).replace(/\n+/g, "\n")]))));
+"""
+
+
+class TestGuide(unittest.TestCase):
+    def setUp(self) -> None:
+        self.guide = (PLUGIN_DIR / "web/guide.js").read_text("utf-8")
+        self.app = (PLUGIN_DIR / "web/app.js").read_text("utf-8")
+        self.page = (PLUGIN_DIR / "web/index.html").read_text("utf-8")
+        self.topics = re.findall(r'^      id: "(\w+)", name: "', self.guide, re.M)
+        self.sections = dict(re.findall(r'^    \["(\w+)", "([^"]+)", \w+Settings\],', self.app, re.M))
+        self.views = dict(re.findall(r'data-view="(\w+)">([^<]+)<', self.page))
+
+    def test_every_page_has_a_topic_and_every_link_leads_somewhere(self) -> None:
+        self.assertGreater(len(self.sections), 5)
+        about = dict(re.findall(r'(\w+): "(\w+)"', re.search(r"const TOPIC_OF = \{(.*?)\};", self.app, re.S).group(1)))
+        self.assertEqual(set(about), ({*self.views} - {"settings"}) | set(self.sections))
+        self.assertLessEqual(set(about.values()), set(self.topics))
+        places = {**self.views, **{"settings/" + key: name for key, name in self.sections.items()}}
+        links = re.findall(r'\bopen\("([^"]+)", "([^"]+)"\)', self.guide)
+        self.assertGreater(len(links), len(self.topics))
+        for name, target in links:
+            self.assertEqual(places.get(target), name)
+        for target in re.findall(r'\btopic\("[^"]+", "([^"]+)"\)', self.guide):
+            self.assertIn(target, self.topics)
+
+    def test_it_uses_the_names_that_are_on_the_screen(self) -> None:
+        screen = self.app + self.page + "".join((PLUGIN_DIR / name).read_text("utf-8") for name in ("i18n/en.json", "bin/focusguard-daemon.py"))
+        words = "\n".join(line for line in self.guide.splitlines() if not line.lstrip().startswith("//"))
+        # Not the ones put together from a variable; those are given to reminder().
+        names = {n for n in re.findall(r"\*([A-Z][^*\n]+)\*", words)} | set(re.findall(r'reminder\("([^"]+)"', words)) | {"my guess"}
+        self.assertGreater(len(names), 30)
+        for name in names:
+            self.assertRegex(screen, r'[">. ]' + re.escape(name) + r'["<]', name)
+
+    def test_its_commands_exist(self) -> None:
+        service = (PLUGIN_DIR / "Service.qml").read_text("utf-8")
+        commands = re.findall(r"omarchy-shell focusguard (\w+)", self.guide)
+        self.assertGreater(len(commands), 2)
+        for command in commands:
+            self.assertIn(f"function {command}(", service)
+
+    def read(self, left=None, **changes):
+        cfg = {**json.loads(DEFAULTS.read_text("utf-8")), "enforcementMode": "enforce"}
+        for key, value in changes.items():
+            cfg[key] = {**cfg[key], **value} if isinstance(value, dict) else value
+        cfg["labels"] = [{"label": "<my label>", "group": "play"}]
+        given = {"cfg": cfg, "limits": [r for r in cfg["limits"] if r["enabled"]], "left": left}
+        done = subprocess.run(["node", "-e", GUIDE_AS_TEXT, str(PLUGIN_DIR / "web/guide.js")], input=json.dumps(given), capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        out = json.loads(done.stdout)
+        self.assertEqual(list(out), self.topics)
+        for name, text in out.items():
+            self.assertNotRegex(text, r"undefined|NaN|\[object|null|[*`]", name)
+        return out
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_its_numbers_are_the_users(self) -> None:
+        out = self.read(
+            left=1260, afkTimeoutSeconds=100, minDwellSeconds=7, warningsMinutes=[12, 3], limitRepeatMinutes=60, presence={"maxWatchMinutes": 90},
+            playBank={"earnMinutesPerWorkHour": 30, "dailyBasePlayMinutes": 25, "dailyMaxPlayMinutes": 80}, ml={"confidenceThreshold": 0.61},
+            coach={"focusMinutes": 35, "breakMinutes": 8, "driftMinutes": 4, "driftAgainMinutes": 15, "nudgeEnabled": False, "standMinutes": 75},
+        )
+        for topic, wanted in {
+            "today": ["After 1 minute 40 seconds without", "for up to 1 hour 30 minutes", "less than 7 seconds"],
+            "guesses": ["at least 61% sure"],
+            "bank": ["25mevery day", "+60m", "=80mbecause a day never gives more", "−30m", "=50m", "every 2 minutes of focus", "more than 1 hour 20 minutes", "have 21m left"],
+            "limits": ["12 minutes left", "3 minutes left", "again every hour if", "such as <my label>"],
+            "sessions": ["35 minutes means", "a break of 8 minutes", "After 4 minutes of chill", "once every 15 minutes", "something useful\nOff.", "After 1 hour 15 minutes without"],
+        }.items():
+            for text in wanted:
+                self.assertIn(text, out[topic])
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_it_is_true_with_things_switched_off(self) -> None:
+        usual = self.read()
+        self.assertIn("Gaming Limit can do that now", usual["start"])
+        self.assertIn("Not now. Only remind me is on", self.read(enforcementMode="remind")["start"])
+        self.assertIn("an empty bank can close a window", usual["bank"])
+        self.assertNotIn("Right now", usual["bank"], "nothing counted yet")
+
+        remind = self.read(enforcementMode="remind")
+        self.assertIn("Not now.", remind["start"])
+        self.assertIn("Used upA reminder. Nothing closes.", remind["limits"])
+        self.assertNotIn("can close a window", remind["bank"])
+
+        # Without a warning ahead there are five minutes to save, as CLOSE_GRACE_SECONDS in the daemon.
+        silent = self.read(warningsMinutes=[])["limits"]
+        self.assertIn("5 minutes laterThe window closes.", silent)
+        self.assertNotIn("minutes left", silent)
+        self.assertIn("CLOSE_GRACE_SECONDS = 300.0", (BIN_DIR / "focusguard-daemon.py").read_text("utf-8"))
+
+        bare = self.read(limits=[], playBank={"enabled": False}, ml={"enabled": False}, minDwellSeconds=0, presence={"detectWatching": False}, privacy={"redactPrivateWindows": False})
+        self.assertIn("No limit is on.", bare["limits"])
+        self.assertIn("The chill bank is off.", bare["bank"])
+        self.assertNotIn("earns", bare["start"])
+        self.assertNotIn("spend", bare["today"])
+        self.assertIn("Every window is saved", bare["today"])
+        self.assertNotIn("% sure", bare["guesses"])
+        self.assertIn("only corrects the past", bare["labels"])
+        self.assertIn("Their titles are saved like all others", bare["data"])
+
+        self.assertIn("60mevery day", self.read(playBank={"mode": "fixed"})["bank"])
+        self.assertIn("no chill time at all", self.read(playBank={"dailyMaxPlayMinutes": 0})["bank"])
 
 
 class TestServer(TempDirCase):
@@ -682,6 +865,33 @@ class TestServer(TempDirCase):
         for bad in ("false", "", 0, 1, None, [], {}):
             self.assertEqual(self.request("POST", "/api/config", {"changes": {"enabled": bad}})[0], 400, bad)
         self.assertEqual(self.config(), before)
+
+    def test_the_icon_is_the_one_that_was_chosen(self) -> None:
+        def shown():
+            conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=10)
+            try:
+                conn.request("GET", "/icon.svg?again")
+                resp = conn.getresponse()
+                self.assertEqual((resp.status, resp.getheader("Content-Type"), resp.getheader("Cache-Control")), (200, "image/svg+xml", "no-cache"))
+                return resp.read()
+            finally:
+                conn.close()
+
+        files = {name: (PLUGIN_DIR / f"assets/{name}.svg").read_bytes() for name in core.BAR_ICONS}
+        self.assertEqual(shown(), files["peak"])
+        for name in ("badge", "peak", "badge"):
+            status, body = self.request("POST", "/api/config", {"changes": {"barIcon": name}})
+            self.assertEqual((status, body["config"]["barIcon"], self.config()["barIcon"]), (200, name, name))
+            self.assertEqual(shown(), files[name])
+        for bad in ("Badge", "../peak", "", None, 1, ["badge"], {}):
+            self.assertEqual(self.request("POST", "/api/config", {"changes": {"barIcon": bad}})[0], 400, bad)
+        self.assertEqual(self.config()["barIcon"], "badge")
+
+        # Written by hand: shown as the first one, and left as it is when something else is saved.
+        save_config({**self.config(), "barIcon": "../badge"}, self.cfg_path)
+        self.assertEqual(shown(), files["peak"])
+        self.assertEqual(self.request("POST", "/api/config", {"changes": {"snoozeMinutes": 7}})[0], 200)
+        self.assertEqual(self.config()["barIcon"], "../badge")
 
     def test_notification_settings(self) -> None:
         def save(**changes):
@@ -1053,6 +1263,65 @@ class TestServer(TempDirCase):
         for origin in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
             self.assertEqual(self.request("POST", "/api/heartbeat", {}, {"Origin": origin})[0], 200, origin)
         self.assertEqual(self.request("POST", "/api/heartbeat", {})[0], 200)
+
+    def raw(self, data: bytes) -> bytes:
+        """Everything the server says to these bytes on one connection."""
+        with socket.create_connection(("127.0.0.1", self.server.port), timeout=2) as conn:
+            out = b""
+            with contextlib.suppress(OSError):  # It may hang up first.
+                conn.sendall(data)
+                conn.shutdown(socket.SHUT_WR)
+            with contextlib.suppress(ConnectionResetError):
+                while part := conn.recv(65536):
+                    out += part
+            return out
+
+    def test_a_refused_body_is_never_read_as_a_request(self) -> None:
+        """A site whose name leads to 127.0.0.1 could hide a request that looks local in the body of its own."""
+        ensure_config(self.cfg_path, DEFAULTS)
+        body = b'{"edit": {"list": "studyKeywords", "op": "add", "item": "evil"}}'
+        hidden = b"POST /api/config HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Length: %d\r\n\r\n" % (self.server.port, len(body)) + body
+        here = b"127.0.0.1:%d" % self.server.port
+        for name, host, extra in (
+            ("foreign host", b"evil.example:%d" % self.server.port, b"Content-Length: %d" % len(hidden)),
+            ("too large", here, b"Content-Length: 99999999"),
+            ("bad length", here, b"Content-Length: many"),
+            ("negative length", here, b"Content-Length: -1"),
+            ("chunked", here, b"Transfer-Encoding: chunked"),
+        ):
+            for path in (b"/api/config", b"/api/heartbeat"):
+                with self.subTest(name, path=path):
+                    out = self.raw(b"POST %s HTTP/1.1\r\nHost: %s\r\n%s\r\n\r\n" % (path, host, extra) + hidden)
+                    self.assertEqual(out.count(b"HTTP/1.1 "), 1, out)
+                    self.assertNotIn("evil", self.cfg_path.read_text())
+
+    def test_requests_name_this_server(self) -> None:
+        for host in (b"", b"Host:\r\n", b"Host: evil.example\r\n", b"Host: 127.0.0.1.evil.example\r\n"):
+            self.assertIn(b" 403 ", self.raw(b"GET /api/health HTTP/1.1\r\n" + host + b"\r\n").split(b"\r\n")[0], host)
+
+    def test_only_this_user_is_answered(self) -> None:
+        with socket.create_connection(("127.0.0.1", self.server.port), timeout=2) as conn:
+            self.assertEqual(self.dash._socket_owner(conn.getsockname(), conn.getpeername()), os.getuid())
+        self.assertEqual(self.request("GET", "/api/health"), (200, {"ok": True}))
+        self.assertTrue(self.dash._health_check(self.server.port))
+        for owner in (os.getuid() + 1, None):
+            with mock.patch.object(self.dash, "_socket_owner", return_value=owner):
+                self.assertEqual(self.raw(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"), b"")
+
+    def test_a_server_of_someone_else_is_not_opened(self) -> None:
+        with mock.patch.object(self.server, "verify_request", return_value=True), mock.patch.object(
+            self.dash, "_socket_owner", return_value=os.getuid() + 1
+        ):
+            self.assertFalse(self.dash._health_check(self.server.port))
+
+    def test_a_proxy_is_not_asked_for_the_local_server(self) -> None:
+        with mock.patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:1", "no_proxy": ""}):
+            self.assertTrue(self.dash._health_check(self.server.port))
+
+    def test_other_sites_cannot_show_the_pages(self) -> None:
+        head = self.raw(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").split(b"\r\n\r\n")[0]
+        self.assertIn(b"frame-ancestors 'none'", head)
+        self.assertIn(b"Cross-Origin-Resource-Policy: same-origin", head)
 
     def test_timeline_shows_today_in_every_range(self) -> None:
         now = _dt.datetime.now().timestamp()

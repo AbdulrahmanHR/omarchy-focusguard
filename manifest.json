@@ -1,11 +1,12 @@
 {
   "schemaVersion": 1,
-  "id": "abdo.focusguard",
+  "id": "io.github.abdulrahmanhr.focusguard",
   "name": "FocusGuard",
-  "version": "1.8.3",
-  "author": "Abdo",
+  "version": "1.8.4",
+  "author": "Abdulrahman Rahmouni",
   "license": "MIT",
-  "description": "Lightweight event-driven activity tracker, Chill Bank, and per-app reminder/timer/blocker for Hyprland.",
+  "description": "Tracks which window you use and sorts the time into focus and chill, on your computer only. Reminds you to focus, take breaks, and stop, and can close apps when a daily limit you allow runs out. Bar popup, focus sessions, and a local Dashboard.",
+  "homepage": "https://github.com/AbdulrahmanHR/omarchy-focusguard",
   "kinds": [
     "service",
     "bar-widget"
@@ -17,8 +18,14 @@
   },
   "barWidget": {
     "displayName": "FocusGuard",
-    "description": "Track focus vs chill time with flexible reminders, timers, and hard blocks.",
+    "description": "Focus and chill time today, a focus session timer, and a switch for limits.",
     "category": "Tools",
+    "aliases": [
+      "focus",
+      "screen-time",
+      "app-limits",
+      "pomodoro"
+    ],
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {

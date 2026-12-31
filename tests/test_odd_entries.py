@@ -93,7 +93,7 @@ class OddCase(unittest.TestCase):
             "limits": mixed([*NOT_OBJECTS, *BAD_LIMITS], BLOCK, SPARE) if default and limits is None else limits,
             "categories": mixed([*NOT_OBJECTS, *BAD_CATEGORIES], MINE) if default and categories is None else categories,
         }
-        self.path.write_text(json.dumps({"schemaVersion": core.CONFIG_SCHEMA, **self.wrote}))
+        self.path.write_text(json.dumps({"schemaVersion": core.CONFIG_SCHEMA, "enforcementMode": "enforce", **self.wrote}))
 
     def saved(self):
         return json.loads(self.path.read_text("utf-8"))
@@ -131,6 +131,17 @@ class TestCore(OddCase):
             self.assertEqual(core.Classifier(value).classify("quib", "x"), ("Uncategorized", "neutral"))
         # A priority that is no number counts as none; the rest of the entry still works.
         self.assertEqual(core.Classifier([{**MINE, "priority": "high"}]).classify("quib", "x")[1], "work")
+
+
+class TestChillBank(unittest.TestCase):
+    def test_what_is_not_a_number_counts_as_the_default(self) -> None:
+        keys = ("dailyMaxPlayMinutes", "dailyBasePlayMinutes", "earnMinutesPerWorkHour", "fixedDailyPlayMinutes")
+        for mode in ("ratio", "fixed"):
+            usual = core.PlayBank.compute(3600, 60, {"playBank": {"mode": mode}})
+            for odd in ("a", None, [1], {}, float("nan"), float("inf"), 10**400):
+                self.assertEqual(core.PlayBank.compute(3600, 60, {"playBank": {"mode": mode, **dict.fromkeys(keys, odd)}}), usual, odd)
+        for odd in ("oops", [1], 5, None):
+            self.assertEqual(core.PlayBank.compute(3600, 60, {"playBank": odd}), core.PlayBank.compute(3600, 60, {}))
 
 
 class TestDaemon(OddCase):

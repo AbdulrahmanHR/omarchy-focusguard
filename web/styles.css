@@ -61,7 +61,7 @@ p.error { color: var(--red-text); font-size: 14px; }
 }
 
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-main:focus, .group:focus, .guide:focus { outline: none; }
+main:focus, .group:focus { outline: none; }
 ::selection { background: color-mix(in srgb, var(--accent) 40%, transparent); }
 
 /* ---------- Page ---------- */
@@ -73,6 +73,8 @@ main:focus, .group:focus, .guide:focus { outline: none; }
 .topbar-in, main { max-width: 1160px; margin: 0 auto; padding-inline: 28px; }
 .topbar-in { position: relative; display: flex; align-items: center; gap: 24px; height: 56px; }
 .brand { display: flex; align-items: center; gap: 9px; color: var(--accent-text); }
+.brand-mark { flex: none; width: 24px; height: 24px; } /* Kept free until the settings say which icon. */
+.brand-mark svg { display: block; }
 .brand-name { color: var(--fg); font-weight: 600; }
 .tabs { display: flex; align-self: stretch; gap: 4px; margin-right: auto; }
 .tab {
@@ -141,6 +143,7 @@ button, select, summary, .switch, a.btn { cursor: pointer; }
 .btn.danger.armed { background: var(--red); color: var(--on-red); border-color: transparent; }
 .btn.bare, .btn.icon { background: transparent; border-color: transparent; color: var(--muted); }
 .btn.bare:hover, .btn.icon:hover { background: var(--raised); color: var(--fg); }
+#btn-guide[aria-current] { background: var(--chosen); color: var(--fg); }
 .btn.icon { width: var(--height); padding: 0; flex: none; }
 button:disabled, input:disabled, select:disabled { opacity: 0.42; cursor: default; pointer-events: none; }
 
@@ -252,17 +255,6 @@ select.input option, select.input optgroup { background: var(--surface); color: 
 .menu .icon-check { margin-left: auto; flex: none; color: var(--accent-text); }
 .menu .icon-undo { width: 12px; margin: 0 -1px; }
 
-/* Hangs from the top bar, so it stays in place while the page scrolls. */
-.guide {
-  position: absolute; top: calc(100% + 6px); right: 28px; width: 380px; max-width: calc(100% - 32px); max-height: calc(100vh - var(--bar) - 15px); overflow: auto;
-  display: grid; gap: 12px; padding: 18px 20px 20px;
-  background: var(--raised); border: 1px solid var(--edge); border-radius: 12px; box-shadow: 0 14px 40px rgb(0 0 0 / 0.38);
-  animation: arrive 110ms ease-out;
-}
-.guide ol { display: grid; gap: 8px; margin: 0; padding-left: 20px; }
-.guide li::marker { color: var(--muted); }
-.guide-page { display: grid; gap: 2px; padding-top: 12px; border-top: 1px solid var(--line); }
-
 /* ---------- Showing more ---------- */
 .more > summary {
   display: inline-flex; align-items: center; gap: 6px; min-height: var(--height); padding-right: 8px; margin-left: -3px;
@@ -341,7 +333,7 @@ tbody th { font-weight: 500; }
 .app-open .icon-chevron { color: var(--muted); }
 button.app-open:hover .icon-chevron { color: var(--fg); }
 .app-open .app-name { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
-.app > .parts { height: 4px; margin: 3px 0 0 24px; max-width: calc(100% - 196px); }
+.app > .parts { height: 4px; margin: 3px 0 0 24px; width: calc((100% - 196px) * var(--share, 1)); }
 .app > .parts i { border-radius: 2px; }
 .pages { padding: 6px 0 4px 24px; }
 .page { padding: 4px 0; }
@@ -446,6 +438,9 @@ label.row-label { cursor: pointer; }
 .profiles [aria-checked=true] { border-color: var(--accent); background: var(--chosen); }
 .profiles [aria-checked=true] strong::before { border: 4px solid var(--accent); }
 
+.marks { grid-template-columns: repeat(2, minmax(0, 200px)); }
+.marks button { justify-items: center; gap: 12px; padding: 22px 14px 14px; }
+
 .section-note { padding-top: 12px; }
 .label-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 26px 48px; padding: 20px 0 14px; }
 .label-groups h3 { padding-bottom: 4px; }
@@ -488,6 +483,40 @@ label.row-label { cursor: pointer; }
 .export .btn { min-height: 40px; }
 .export .input { min-height: 40px; }
 
+/* ---------- Guide ---------- */
+.topic { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; align-content: start; max-width: 660px; }
+.topic > h2 { margin-bottom: 4px; padding-bottom: 8px; border-bottom: 1px solid var(--edge); font-size: 20px; }
+.topic > h3 { padding-top: 16px; }
+.topic ol, .topic .points { display: grid; gap: 6px; margin: 0; padding-left: 22px; }
+.topic .points { list-style: disc; }
+.topic li::marker { color: var(--muted); }
+.topic dl { display: grid; gap: 10px; }
+.topic dt { font-weight: 550; }
+.topic dd { color: var(--muted); }
+.topic code { padding: 1px 5px; background: var(--surface); border-radius: 5px; }
+.topic .places { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 18px; }
+
+/* Small pictures between the words. */
+.topic .figure { display: grid; margin: 4px 0; padding: 16px 18px; background: var(--surface); border-radius: 12px; list-style: none; }
+.topic .kinds { gap: 16px; }
+.kinds li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 11px; }
+.kinds .swatch { margin-top: 6px; }
+.kinds .quiet { margin-left: 8px; }
+.figure > .ribbon { height: 76px; }
+.ribbon-names { display: grid; padding-top: 6px; color: var(--muted); font-size: 13px; text-align: center; }
+.topic .sum { justify-content: start; gap: 5px; }
+.sum li { display: grid; grid-template-columns: 14px minmax(52px, auto) minmax(0, 1fr); gap: 10px; }
+.sum li > :nth-child(2) { text-align: right; }
+.sum li > :last-child { color: var(--muted); }
+.sum .total { padding-top: 6px; border-top: 1px solid var(--edge); font-weight: 600; }
+.topic .line { gap: 0; }
+.line li { position: relative; display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 0 14px; padding: 0 0 14px 24px; }
+.line li:last-child { padding-bottom: 0; }
+.line li::before { content: ""; position: absolute; left: 1px; top: 7px; width: 9px; height: 9px; border-radius: 50%; background: var(--yellow); }
+.line li:not(:last-child)::after { content: ""; position: absolute; left: 5px; top: 19px; bottom: -5px; width: 1px; background: var(--edge); }
+.line .end::before { background: var(--red); }
+.line span { color: var(--muted); }
+
 /* ---------- Narrow ---------- */
 @media (max-width: 760px) {
   .brand-name { display: none; }
@@ -499,7 +528,6 @@ label.row-label { cursor: pointer; }
   .topbar-in { gap: 8px; }
   .brand-name { display: none; }
   #btn-guide { padding: 0 8px; }
-  .guide { right: 16px; }
   .tab { padding: 0 9px; }
   h1 { font-size: 28px; }
   main { padding-top: 22px; }
@@ -508,7 +536,7 @@ label.row-label { cursor: pointer; }
   .app-row, .page, #view-teach .columns .page { grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; }
   .app-row > :last-child, .page > :last-child { grid-column: 1 / -1; justify-self: start; margin-left: 24px; }
   .page > :last-child { margin-left: 0; }
-  .app > .parts { max-width: calc(100% - 24px); margin-top: 8px; }
+  .app > .parts { width: calc((100% - 24px) * var(--share, 1)); margin-top: 8px; }
   .input.search { width: 100%; }
   .choice-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .review { padding: 18px 16px; }
@@ -520,6 +548,7 @@ label.row-label { cursor: pointer; }
   .banner { flex-wrap: wrap; }
 }
 @media (max-width: 540px) {
+  .line li { grid-template-columns: minmax(0, 1fr); }
   .brand { display: none; }
   .tab { padding: 0 6px; }
 }

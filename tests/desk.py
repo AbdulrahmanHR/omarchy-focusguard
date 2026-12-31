@@ -68,6 +68,7 @@ class Desk:
                 "schedule": None, "action": "close"}
         cfg = focusguard_core.load_default_config()
         cfg["coach"] = {**cfg["coach"], "nudgeEnabled": False, "standEnabled": False, "driftEnabled": False}
+        cfg["enforcementMode"] = "enforce"  # A new installation only reminds.
         cfg.update(config)
         if limits:
             cfg["limits"] = [{**base, **limit} for limit in limits]

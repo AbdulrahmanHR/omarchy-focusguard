@@ -21,6 +21,22 @@ function unsubscribe(fn) {
   if (idx !== -1) listeners.splice(idx, 1)
 }
 
+// The icons there are, as BAR_ICONS in bin/focusguard_core.py. Anything else is the first.
+var BAR_ICONS = ["peak", "badge"]
+
+function barIcon(name) {
+  return BAR_ICONS.indexOf(name) < 0 ? BAR_ICONS[0] : name
+}
+
+// The one that config.json asks for, from the text of the file.
+function barIconIn(text) {
+  try {
+    return barIcon(JSON.parse(text).barIcon)
+  } catch (e) {
+    return BAR_ICONS[0]
+  }
+}
+
 // The built-in activities, in the order the popup shows its groups. The same
 // ids and groups as ACTIVITIES in bin/focusguard_core.py. The daemon says which
 // ones the user kept, renamed, or added.

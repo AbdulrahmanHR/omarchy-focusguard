@@ -47,6 +47,8 @@ Item {
   // The labels to choose from: { id, group, label }, label null for a built-in name.
   property var activities: Shared.builtinActivities()
   property string enforcementMode: "enforce"
+  // Which drawing the bar and the popup show: "peak" or "badge".
+  property string barIcon: Shared.BAR_ICONS[0]
   // The main switch. Off: nothing is tracked, limited, or reminded.
   property bool switchedOn: true
   property var coach: ({ phase: "idle", leftSec: 0, totalSec: 0, paused: "", focusMinutes: 50, breakMinutes: 10 })
@@ -276,6 +278,7 @@ Item {
     }
     if (typeof msg.presenceReason === "string") root.presenceReason = msg.presenceReason
     if (typeof msg.presence === "string") root.presence = msg.presence
+    if (msg.barIcon !== undefined) root.barIcon = Shared.barIcon(msg.barIcon)
     if (typeof msg.enabled === "boolean") root.switchedOn = msg.enabled
     if (msg.coach && typeof msg.coach === "object") {
       root.coach = {
@@ -401,7 +404,9 @@ Item {
   }
 
   FileView {
+    id: configFile
     path: root.configPath
+    blockLoading: true
     watchChanges: root.configPath !== ""
     printErrors: false
     onFileChanged: root.sendCommand({ cmd: "reload" })
@@ -426,9 +431,10 @@ Item {
     }
 
     function mode(m: string): string {
-      var normalized = String(m) === "remind" ? "remind" : "enforce"
-      root.setEnforcement(normalized)
-      return normalized
+      // Anything else must not turn closing on.
+      if (["enforce", "remind"].indexOf(m) < 0) return "use: enforce, remind"
+      root.setEnforcement(m)
+      return m
     }
 
     function override(g: string): string {
@@ -464,6 +470,8 @@ Item {
   }
 
   Component.onCompleted: {
+    // Read here once, so the bar does not start with the other icon until the daemon answers.
+    root.barIcon = Shared.barIconIn(configFile.text())
     Shared.setService(root)
     daemonProc.running = true
   }

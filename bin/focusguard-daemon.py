@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Event-driven, zero-polling Hyprland daemon for FocusGuard (abdo.focusguard).
+"""Event-driven, zero-polling Hyprland daemon for FocusGuard (io.github.abdulrahmanhr.focusguard).
 
 Communicates with Service.qml over newline-delimited JSON on stdin/stdout and
 listens to Hyprland's IPC socket2 using selectors.DefaultSelector().
@@ -15,6 +15,7 @@ import selectors
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -35,6 +36,7 @@ from focusguard_core import (  # noqa: E402
     VALID_GROUPS,
     VALID_RULE_MODES,
     ActivityStore,
+    bar_icon,
     Classifier,
     LimitEvaluator,
     PlayBank,
@@ -183,6 +185,10 @@ def _query_pid(address: str) -> Optional[int]:
     return pid if isinstance(pid, int) and pid > 0 else None
 
 
+# A mountain, for the peak in FocusGuard's icon. A card can only show an image file in the colours of the file,
+# so a glyph, which follows the theme, has to stand in for the icon itself.
+CARD_GLYPH = "\uef08"
+
 # What each reminder says, and the buttons under it: (label, session action).
 # Clicking the card itself runs the first button, so that one changes nothing.
 REMINDERS: Dict[str, Tuple[str, str, Tuple[Tuple[str, str], ...]]] = {
@@ -239,7 +245,7 @@ def _send_reminder(kind: str, minutes: int, session: Optional[int] = None) -> No
     if not notify:
         _send_notification(title, body)
         return
-    cmd = [notify, "-g", "\U000f04fe", "-u", "normal"]
+    cmd = [notify, "-g", CARD_GLYPH, "-u", "normal"]
     if kind in ("break", "resume"):
         cmd.append("--sticky")
     cmd += [title, body]
@@ -257,7 +263,7 @@ def _send_notification(title: str, body: str, urgency: str = "normal") -> None:
     """Send desktop notification using argv list (never shell=True)."""
     omarchy_notify = shutil.which("omarchy-notification-send")
     if omarchy_notify:
-        cmd = [omarchy_notify, "--urgency", urgency, title, body]
+        cmd = [omarchy_notify, "-g", CARD_GLYPH, "--urgency", urgency, title, body]
     else:
         notify_send = shutil.which("notify-send")
         if not notify_send:
@@ -391,6 +397,7 @@ class FocusGuardDaemon:
         self.limits_moved = False
         self.history_version = self.store.conn.execute("PRAGMA data_version").fetchone()[0]
         self.last_notify_at: Dict[str, float] = {}
+        self.more_time: Dict[str, float] = {}  # limit -> how far it was used when a setting gave it more time
         self.last_close_at: Dict[str, float] = {}
         self.least_left: Dict[str, float] = {}
         self.last_alert: Dict[str, Any] = {
@@ -758,7 +765,7 @@ class FocusGuardDaemon:
         self.coach.extra = {
             "snoozed": self.snoozed_until, "overrides": self.app_overrides, "notified": self.last_notify_at,
             "closeFrom": self.close_from, "heardOf": self.heard, "promised": self.promised, "givenBack": self.given_back,
-            "lastInFront": self.last_in_front, "limitLeft": self.limit_left, "leastLeft": self.least_left,
+            "lastInFront": self.last_in_front, "limitLeft": self.limit_left, "leastLeft": self.least_left, "moreTime": self.more_time,
             "began": self.began, "knownAt": self.known_at, "againAt": self.again_at, "dialogCount": self.dialogs, "broughtBy": self.brought_by, "sessionsOver": self.sessions_over,
             "labels": self.config.get("activities"),
         }
@@ -774,6 +781,7 @@ class FocusGuardDaemon:
                 })
             self.snoozed_until.update({str(k): float(v) for k, v in extra.get("snoozed", {}).items() if float(v) > now})
             self.least_left.update({str(k): float(v) for k, v in extra.get("leastLeft", {}).items()})
+            self.more_time.update({str(k): float(v) for k, v in (extra or self.coach.old_extra or {}).get("moreTime", {}).items()})
             if "heardOf" in extra:  # Until 1.8.1 a limit could count as told without a word: tell the user again.
                 self.close_from.update({str(k): (float(told), float(at)) for k, (told, at) in extra.get("closeFrom", {}).items()})
             for kept, name, kind in (
@@ -853,7 +861,7 @@ class FocusGuardDaemon:
         for was, now_is in zip(old, new):
             if was in new or now_is in old:
                 continue
-            for kept in (self.close_from, self.given_back, self.heard, self.began, self.last_in_front, self.limit_left, self.again_at,
+            for kept in (self.close_from, self.given_back, self.more_time, self.heard, self.began, self.last_in_front, self.limit_left, self.again_at,
                          self.brought_by, self.least_left, *self.promised.values()):
                 if was in kept:
                     kept[now_is] = kept.pop(was)
@@ -866,6 +874,42 @@ class FocusGuardDaemon:
             key, _, kind = note.rpartition("|")
             if key == limit_key and kind.startswith(kinds or ("",)):
                 del self.last_notify_at[note]
+
+    def _note_more_time(self, before: Dict[str, Any], now: float) -> None:
+        """Remember how far a limit was used when a setting gave it more time, for a limit that reminds once a day.
+
+        Once that time is used up as well, it says so again. See _more_time_used().
+        """
+        def left(rule: Dict[str, Any], config: Dict[str, Any], used: float) -> float:
+            day = float(rule.get("dailyMinutes") or 0) * 60.0
+            bank = PlayBank.compute(today["workSec"], today["playSec"], config)
+            parts = [bank["remaining_sec"]] if rule.get("usePlayBank") and bank["enabled"] else []
+            return max(0.0, min(parts + ([day - used] if day > 0 or not parts else [])))
+
+        today, _ = self._today_summary_with_live(now)
+        old, new = good_limits(before), self._limits()
+        old_keys, keys = self._limit_keys(old), self._limit_keys()
+        by_key = {old_keys[id(rule)]: rule for rule in old}
+        for at, rule in enumerate(new):
+            key = keys[id(rule)]
+            was = by_key.get(key) or (old[at] if len(old) == len(new) else None)  # without an id, as in _follow_limits()
+            if was is not None and "block" not in (rule.get("mode"), was.get("mode")) and f"{key}|exceeded" in self.last_notify_at:
+                used = self._rule_used_with_live(rule, now)
+                if left(rule, self.config, used) > left(was, before, used):
+                    self.more_time[key] = used
+        self._save_timers(now)
+
+    def _more_time_used(self, rule: Dict[str, Any], now: float) -> bool:
+        """Whether a used-up limit was given more time since it last said so, and that was used too. Asked once."""
+        used_then = self.more_time.pop(self.limit_keys[id(rule)], None)
+        return used_then is not None and self._rule_used_with_live(rule, now) - used_then > LIMIT_JUMP_SECONDS
+
+    def _save_timers(self, now: float) -> None:
+        """Save now, not in a few seconds: what was just said must not be said twice if the daemon is killed."""
+        try:
+            self.coach.save(now)
+        except sqlite3.OperationalError:
+            self.store.conn.rollback()  # Another process is writing. The next regular save has it.
 
     def _keep_warnings_told(self, now: float) -> None:
         """After the warning times changed: a limit that warned a moment ago does not warn again for a time already passed."""
@@ -1389,6 +1433,8 @@ class FocusGuardDaemon:
         last_sent = max(self.last_notify_at.get(f"{limit_key}|{bucket}", 0.0) for bucket in buckets)
         # Without a time to repeat after, a reminder comes once a day.
         due = now - last_sent >= cooldown if cooldown else last_sent < local_day_bounds(now)[0]
+        if not cooldown and status == "exceeded" and self._more_time_used(rule, now):
+            due = True
         last_call = to_last_call is not None and to_last_call <= 0.0
         if not (due or first_told or last_call):
             return to_last_call
@@ -1410,6 +1456,7 @@ class FocusGuardDaemon:
             text = f"{rule_name} is {state}. This window closes in {soon}, so save your work."
         _send_notification(f"FocusGuard: {rule_name}", text, urgency=urgency)
         _play_sound("warn" if status == "warn" else "limit", self.config.get("coach"))
+        self._save_timers(now)
         return None
 
     def _evaluate_limits(self, now_ts: Optional[float] = None) -> Optional[float]:
@@ -1598,6 +1645,7 @@ class FocusGuardDaemon:
                 "alert": self.last_alert,
                 "coach": self.coach.status(now),
                 "enabled": self._running,
+                "barIcon": bar_icon(self.config),
                 "afkTimeoutSeconds": int(self.config["afkTimeoutSeconds"]),
                 "configPath": str(self.config_path),
             }
@@ -1998,6 +2046,8 @@ class FocusGuardDaemon:
         changed = {k for k in ("categories", "studyKeywords", "limits", "playBank", "ml", "activities") if before.get(k) != self.config.get(k)}
         if changed:
             self._follow_limits(before.get("limits"))
+            if self._running and changed & {"limits", "playBank"}:
+                self._note_more_time(before, time.time())
             by_label = self._warn_again_after_labels(before.get("activities"), time.time())
             if by_label or changed & {"categories", "studyKeywords", "ml"}:
                 self.history_version, self.rules_changed = -1, True

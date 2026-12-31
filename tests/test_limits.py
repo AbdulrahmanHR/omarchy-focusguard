@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import random
+import sqlite3
 import sys
 import unittest
 from pathlib import Path
@@ -295,6 +296,95 @@ class TestSeveralLimits(LimitCase):
             desk.use("other", seconds=700)
             self.assertNear(desk.closed(since=opened)[0], opened + 600)
             self.assertIn("closes in 5 min", desk.said(since=opened)[0].text)
+
+
+class TestOnceADay(LimitCase):
+    """With "limitRepeatMinutes": 0, a limit that only reminds says once a day that it is used up."""
+
+    LIMIT = {"id": "g", "name": "Games", "pattern": "^steam$", "mode": "remind", "action": "notify", "dailyMinutes": 10}
+
+    def used_up(self, desk: Desk) -> int:
+        return len([e for e in desk.said("Games") if "reached" in e.text])
+
+    def test_more_minutes_are_used_up_again(self) -> None:
+        for minutes, told in ((30, 2), (12, 1), (8, 1), (10, 1)):  # at 15 minutes, only the first gives any time
+            with self.subTest(minutes=minutes), Desk(self.LIMIT, limitRepeatMinutes=0) as desk:
+                desk.use("steam", seconds=15 * 60)
+                self.assertEqual(self.used_up(desk), 1)
+                desk.edit(lambda cfg: cfg["limits"][0].update(dailyMinutes=minutes)).wait(40 * 60)
+                self.assertEqual(self.used_up(desk), told)
+
+    def test_a_larger_chill_bank_is_used_up_again(self) -> None:
+        limit = {**self.LIMIT, "matchType": "group", "pattern": "play", "dailyMinutes": 0, "usePlayBank": True}
+        for minutes, told in ((40, 2), (15, 1)):
+            with self.subTest(minutes=minutes), Desk(limit, limitRepeatMinutes=0) as desk:
+                desk.edit(lambda cfg: cfg["playBank"].update(dailyBasePlayMinutes=15))
+                desk.use("steam", seconds=20 * 60)
+                self.assertEqual(self.used_up(desk), 1)
+                desk.edit(lambda cfg: cfg["playBank"].update(dailyBasePlayMinutes=minutes)).wait(60 * 60)
+                self.assertEqual(self.used_up(desk), told)
+
+    def test_more_time_that_is_not_used_does_not_repeat_it(self) -> None:
+        for repeat in (0, 10):
+            with self.subTest(repeat=repeat), Desk(self.LIMIT, limitRepeatMinutes=repeat) as desk:
+                desk.use("steam", seconds=15 * 60)
+                for _ in range(5):
+                    desk.edit(lambda cfg: cfg["limits"][0].update(dailyMinutes=30)).edit(lambda cfg: cfg["limits"][0].update(dailyMinutes=10))
+                self.assertEqual(self.used_up(desk), 1)
+                self.assertEqual(self.used_up(desk.wait(4 * 60)), 1)
+
+    def test_more_time_changes_nothing_when_it_repeats_anyway(self) -> None:
+        with Desk(self.LIMIT, limitRepeatMinutes=10) as desk:
+            desk.use("steam", seconds=601).edit(lambda cfg: cfg["limits"][0].update(dailyMinutes=12)).wait(20 * 60)
+            self.assertEqual([round(e.at / 60) for e in desk.said("Games") if "reached" in e.text], [10, 20, 30])
+
+    def test_more_time_is_remembered_after_a_crash_and_without_an_id(self) -> None:
+        with Desk(self.LIMIT, limitRepeatMinutes=0) as desk:
+            desk.use("steam", seconds=15 * 60).edit(lambda cfg: cfg["limits"][0].update(dailyMinutes=30))
+            desk.restart(killed=True)
+            self.assertEqual(self.used_up(desk.wait(40 * 60)), 2)
+        with Desk({k: v for k, v in self.LIMIT.items() if k != "id"}, limitRepeatMinutes=0) as desk:
+            desk.use("steam", seconds=15 * 60).edit(lambda cfg: cfg["limits"][0].update(dailyMinutes=30, pattern="^steam"))
+            self.assertEqual(self.used_up(desk.wait(40 * 60)), 2)
+
+    def test_more_time_is_remembered_while_the_computer_is_off(self) -> None:
+        with Desk(self.LIMIT, limitRepeatMinutes=0) as desk:
+            desk.use("steam", seconds=15 * 60).edit(lambda cfg: cfg["limits"][0].update(dailyMinutes=30))
+            desk.restart(gap=45 * 60)
+            self.assertEqual(self.used_up(desk.wait(40 * 60)), 2)
+
+    def test_a_used_up_limit_that_becomes_a_block_with_odd_minutes(self) -> None:
+        for minutes in ("x", [1], None):
+            with self.subTest(minutes=minutes), Desk(self.LIMIT, limitRepeatMinutes=0) as desk:
+                desk.use("steam", seconds=15 * 60).edit(lambda cfg: cfg["limits"][0].update(mode="block", dailyMinutes=minutes))
+                desk.wait(60).edit(lambda cfg: cfg["limits"][0].update(mode="remind", dailyMinutes=30)).wait(60)
+
+    def test_a_busy_database_does_not_stop_it(self) -> None:
+        with Desk(self.LIMIT, limitRepeatMinutes=0) as desk:
+            desk.use("steam", seconds=590)
+            desk.daemon.store.conn.execute("PRAGMA busy_timeout=20")
+            other = sqlite3.connect(desk.dir / "activity.db", isolation_level=None)
+            self.addCleanup(other.close)
+            other.execute("BEGIN IMMEDIATE")
+            desk.daemon._save_timers(desk.now)
+            other.execute("CREATE TABLE written (x)")
+            other.execute("COMMIT")
+            self.assertEqual(self.used_up(desk.wait(600)), 1)
+
+    def test_other_changes_do_not_repeat_it(self) -> None:
+        with Desk(self.LIMIT, limitRepeatMinutes=0) as desk:
+            desk.use("steam", seconds=15 * 60)
+            desk.edit(lambda cfg: cfg["limits"][0].update(name="Games")).edit(lambda cfg: cfg.update(minDwellSeconds=2))
+            self.assertEqual(self.used_up(desk.wait(60 * 60)), 1)
+
+    def test_a_crash_right_after_it_does_not_repeat_it(self) -> None:
+        for seconds in (0, 2, 8, 30):
+            with self.subTest(seconds=seconds), Desk(self.LIMIT, limitRepeatMinutes=0) as desk:
+                desk.use("steam", seconds=600)
+                while not self.used_up(desk):
+                    desk.wait(0.5)
+                desk.wait(seconds).restart(killed=True)
+                self.assertEqual(self.used_up(desk.wait(300)), 1)
 
 
 class TestTheClockIsSet(LimitCase):
@@ -655,7 +745,11 @@ class TestAFileThatCannotBeRead(LimitCase):
         with Desk() as desk:
             desk.config_path.unlink()
             desk.restart()
-            self.assertEqual(desk.daemon.config["enforcementMode"], "enforce")
+            self.assertEqual((desk.daemon.config["enforcementMode"], desk.daemon.config_broken), ("remind", False))
+            self.assertTrue(desk.config_path.exists())
+            desk.use("steam", "Dungeon", 60 * 60)
+            self.assertEqual(desk.closed(), [], "a new installation only reminds")
+            self.assertTrue(desk.said("Gaming Limit"))
 
 
 class TestAppSessions(LimitCase):
