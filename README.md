@@ -196,7 +196,7 @@ Outside a session it speaks up in two cases: 30 minutes at the PC without focus,
 
 Each reminder has its own gentle sound. Volume, on/off, and a button to hear each one are in **Dashboard > Settings > Sounds**, and Do Not Disturb keeps them quiet. Each sound output (speakers, headphones, Bluetooth) remembers its own volume: set it once while that output is in use.
 
-Five sound profiles are built in: *Gentle*, *Airplane*, *Military* (drum, bugle, and radio signals), *Military with voice* (the same kind of signals plus short spoken orders), and *Nature documentary*. For your own, put sound files named `break`, `resume`, `nudge`, `stand`, `drift`, `warn`, and `limit` (`.wav`, `.ogg`, or `.flac`) in `~/.config/focusguard/sounds/<name>/`; any that are missing use the gentle one.
+Five sound profiles are built in: *Gentle*, *Airplane*, *Military* (drum, bugle, and radio signals), *Military with voice* (short orders shouted over a field radio), and *Nature documentary*. For your own, put sound files named `break`, `resume`, `nudge`, `stand`, `drift`, `warn`, and `limit` (`.wav`, `.ogg`, or `.flac`) in `~/.config/focusguard/sounds/<name>/`; any that are missing use the gentle one.
 
 Restarting the bar does not stop a session or reset a counter.
 
@@ -237,3 +237,5 @@ Open the **Dashboard > Settings > Your data**, pick a range and a file type, and
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+The voices in the sound profiles are synthetic, made with [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) and, in *Military with voice*, [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS). Both models are Apache-2.0; neither is part of FocusGuard.

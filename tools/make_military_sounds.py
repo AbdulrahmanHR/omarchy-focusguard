@@ -2,18 +2,18 @@
 """Make the two military sets.
 
   sounds/military/        drum, bugle and radio signals, no speech
-  sounds/military-voice/  a shorter signal, then a short order (with --voice)
+  sounds/military-voice/  a shorter signal, then a shouted order, all over a field radio (with --voice)
 
-Everything is original: the drums, the bugle-like motifs, and the radio noises are
-computed here, and the lines are spoken by Kokoro, a text-to-speech model that runs
-offline. Nothing is recorded or downloaded, and no real bugle call is copied.
+The drums, the bugle-like motifs, and the radio noises are original and computed here;
+no real bugle call is copied. The orders are the raw takes in tools/military-voice/,
+one file per event, spoken by Qwen3-TTS in an invented voice: make_military_takes.py
+has the description, the seeds and the model. Here they only get the sound of the radio.
 
-The signals need Python with numpy, and ffmpeg with libvorbis. The orders also need what
-make_airplane_sounds.py needs; that file holds the shared helpers.
+Needs Python with numpy, and ffmpeg with libvorbis. No speech model.
 
 Run from the plugin root, for example:
   python3 tools/make_military_sounds.py [event ...]
-  ~/.local/share/readaloud/venv/bin/python tools/make_military_sounds.py --voice [event ...]
+  python3 tools/make_military_sounds.py --voice [event ...]
 """
 
 import subprocess
@@ -28,21 +28,17 @@ from make_airplane_sounds import (
     LOUDNESS,
     RATE,
     band,
-    compress,
     echo,
     limit_peaks,
-    load_voice,
     loudness,
-    speak,
 )
 
-# How each place sounds: speech band in Hz, echo share, seconds of echo, drive, signal level.
+# How each place sounds: echo share, seconds of echo.
 ROOMS = {
-    # The drill instructor, outdoors.
-    "parade": {"band": (200, 5000), "echo": 0.13, "echo_sec": 0.55, "drive": 1.7, "signal": 0.38},
-    # The field radio.
-    "radio": {"band": (350, 3600), "echo": 0.03, "echo_sec": 0.12, "drive": 2.4, "signal": 0.38},
+    "parade": {"echo": 0.13, "echo_sec": 0.55},  # outdoors
+    "radio": {"echo": 0.03, "echo_sec": 0.12},
 }
+RADIO_BAND = (350, 3600)  # Hz that the field radio lets through
 HISS = 0.012  # faint noise while the radio is open
 
 # Bugle-like partials: share of each harmonic.
@@ -52,71 +48,32 @@ BRASS = (1.0, 0.62, 0.42, 0.26, 0.15, 0.08, 0.04)
 #   ("bugle", at, pitch in Hz, seconds, level)
 #   ("snare", at, level)        one stroke
 #   ("roll", at, seconds, level)  strokes growing up to that level
-#   ("drum", at, level)         one low, heavy stroke
 #   ("beep", at, pitch, seconds, level)
 #   ("squelch", at, level)      the click of a radio opening or closing
-# say_at: when the voice starts. after: signals counted from the end of the voice.
-# tail: seconds kept after the last of those.
-SOUNDS = {
-    # Three notes that step down and settle: stand down.
-    "break": {
-        "room": "parade",
-        "signals": [("bugle", 0.0, 587.3, 0.15, 0.9), ("bugle", 0.17, 440.0, 0.15, 0.9),
-                    ("bugle", 0.34, 493.9, 0.42, 1.0)],
-        "say_at": 0.90, "voice": "am_adam", "speed": 1.08,
-        "line": "Mission complete! Take a break. That's an order.",
-    },
-    # A drum roll into two rising notes: fall in.
-    "resume": {
-        "room": "parade",
-        "signals": [("roll", 0.0, 0.50, 0.75), ("snare", 0.52, 0.9),
-                    ("bugle", 0.52, 329.6, 0.14, 0.8), ("bugle", 0.68, 440.0, 0.32, 0.9)],
-        "say_at": 1.12, "voice": "am_adam", "speed": 1.12,
-        "line": "Break is over. Fall in! Those books won't read themselves.",
-    },
-    # Short-long, then short-long one step higher: come on, come on.
-    "nudge": {
-        "room": "parade",
-        "signals": [("bugle", 0.0, 349.2, 0.09, 0.8), ("bugle", 0.11, 523.3, 0.20, 0.9),
-                    ("bugle", 0.37, 392.0, 0.09, 0.8), ("bugle", 0.48, 587.3, 0.26, 0.9)],
-        "say_at": 0.92, "voice": "am_adam", "speed": 1.12,
-        "line": "Listen up! Do something useful. Scrolling is not training.",
-    },
-    # Rat-a-tat, then a jump up an octave: up you get.
-    "stand": {
-        "room": "parade",
-        "signals": [("snare", 0.0, 0.6), ("snare", 0.09, 0.6), ("snare", 0.18, 0.85),
-                    ("bugle", 0.32, 261.6, 0.12, 0.8), ("bugle", 0.46, 523.3, 0.30, 0.9)],
-        "say_at": 0.94, "voice": "am_adam", "speed": 1.1,
-        "line": "On your feet! Stand up and stretch. Your chair is dismissed.",
-    },
-    # Two quick drum taps, nothing else: it plays often.
-    "drift": {
-        "room": "parade",
-        "signals": [("snare", 0.0, 0.8), ("snare", 0.085, 1.15)],
-        "say_at": 0.24, "voice": "am_adam", "speed": 1.12, "tail": 0.16,
-        "line": "Eyes front!",
-    },
-    # The radio opens, two beeps, and closes with one more.
-    "warn": {
-        "room": "radio",
-        "signals": [("squelch", 0.0, 0.7), ("beep", 0.13, 880.0, 0.11, 0.6), ("beep", 0.30, 880.0, 0.11, 0.6)],
-        "say_at": 0.55, "voice": "am_adam", "speed": 1.05,
-        "line": "Your time is almost up. Bingo fuel! Return to base.",
-        "after": [("beep", 0.06, 1046.5, 0.09, 0.4), ("squelch", 0.18, 0.5)],
-    },
-    # A drop to a lower note, then held there, each on a drum stroke: halt. Then the radio.
-    "limit": {
-        "room": "radio",
-        "signals": [("snare", 0.0, 0.7), ("bugle", 0.0, 392.0, 0.14, 0.6),
-                    ("snare", 0.19, 0.7), ("bugle", 0.19, 293.7, 0.14, 0.6),
-                    ("snare", 0.38, 0.85), ("bugle", 0.38, 293.7, 0.44, 0.65),
-                    ("squelch", 0.88, 0.5)],
-        "say_at": 1.02, "voice": "am_adam", "speed": 1.0,
-        "line": "Limit reached. Cease fire! Stand down, soldier.",
-        "after": [("beep", 0.06, 1046.5, 0.09, 0.4), ("squelch", 0.18, 0.5)],
-    },
+#   ("drum", at, level)         one low, heavy stroke
+# In the voice set the radio opens with a click and closes with one; between them come
+# the signals and, from say_at, the take. Levels are against the voice.
+VOICED = {
+    # Three steps down: stand down.
+    "break": {"signals": [("bugle", 0.12, 587.3, 0.09, 0.3), ("bugle", 0.23, 440.0, 0.09, 0.3),
+                          ("bugle", 0.34, 293.7, 0.16, 0.3)], "say_at": 0.58},
+    # A short roll into two rising notes: fall in.
+    "resume": {"signals": [("roll", 0.10, 0.24, 0.3), ("bugle", 0.36, 329.6, 0.09, 0.3),
+                           ("bugle", 0.47, 493.9, 0.15, 0.3)], "say_at": 0.69},
+    # Short-long, going up: come on.
+    "nudge": {"signals": [("bugle", 0.12, 392.0, 0.07, 0.3), ("bugle", 0.21, 587.3, 0.17, 0.3)], "say_at": 0.45},
+    # Rat-a-tat and a jump up an octave: up you get.
+    "stand": {"signals": [("snare", 0.10, 0.25), ("snare", 0.17, 0.25), ("snare", 0.24, 0.35),
+                          ("bugle", 0.34, 587.3, 0.14, 0.3)], "say_at": 0.55},
+    # Two taps, nothing else: it plays often.
+    "drift": {"signals": [("snare", 0.09, 0.28), ("snare", 0.17, 0.38)], "say_at": 0.31},
+    # One radio beep.
+    "warn": {"signals": [("beep", 0.13, 880.0, 0.09, 0.25)], "say_at": 0.36},
+    # Two heavy strokes, the second under a low note: halt.
+    "limit": {"signals": [("drum", 0.10, 0.45), ("drum", 0.24, 0.5), ("bugle", 0.24, 220.0, 0.19, 0.35)],
+              "say_at": 0.50},
 }
+TAKES = Path(__file__).resolve().parent / "military-voice"
 
 # The set without speech. Each event has its own shape, so it is known without words:
 # falling, rising, short-long, a jump, two taps, a radio, a heavy stop.
@@ -229,49 +186,6 @@ def lay(track, signals, offset):
             track[first : first + len(piece)] += piece
 
 
-def order(spec, kokoro):
-    """The spoken line, made to sound like its place."""
-    room = ROOMS[spec["room"]]
-    voice = speak(kokoro, spec["line"], spec["voice"], spec["speed"])
-    voice = compress(band(voice, *room["band"]))
-    voice = np.tanh(room["drive"] * voice / np.abs(voice).max()) / np.tanh(room["drive"])
-    return band(voice, *room["band"])
-
-
-def mix(spec, voice):
-    """The signals and the voice on their own tracks, before the room and the loudness."""
-    room = ROOMS[spec["room"]]
-    lead = int(LEAD_SEC * RATE)
-    start = lead + int(spec["say_at"] * RATE)
-    stop = start + len(voice)
-    after = spec.get("after", [])
-    last = max([at + 0.1 for _, at, *_ in after], default=0)
-    tail = spec.get("tail", 0.15 + 0.5 * room["echo_sec"])
-    length = stop + int((last + tail) * RATE)
-
-    signals = np.zeros(length)
-    lay(signals, spec["signals"], lead)
-    # What still rings steps back while the voice speaks.
-    ramp = int(0.15 * RATE)
-    duck = np.ones(length)
-    duck[start - ramp : start] = np.linspace(1, 0.3, ramp)
-    duck[start:stop] = 0.3
-    signals *= room["signal"] * duck
-    closing = np.zeros(length)
-    lay(closing, after, stop)
-    signals += room["signal"] * closing
-
-    if spec["room"] == "radio":
-        first = lead + int([s for s in spec["signals"] if s[0] == "squelch"][-1][1] * RATE)
-        end = stop + int(last * RATE)
-        hiss = unit(band(np.random.default_rng(5).standard_normal(end - first), 500, 3000))
-        signals[first:end] += HISS * hiss * edges(end - first, 0.05, 0.05)
-
-    spoken = np.zeros(length)
-    spoken[start:stop] = voice
-    return signals, spoken
-
-
 def finish(out, lead_hz):
     """Bring to the shared loudness and add the faint swell that wakes the amplifier."""
     gain = 1.0
@@ -286,13 +200,32 @@ def finish(out, lead_hz):
     return done
 
 
-def render(spec, kokoro):
-    room = ROOMS[spec["room"]]
-    signals, spoken = mix(spec, order(spec, kokoro))
-    out = echo(signals + spoken, room["echo"], room["echo_sec"])
-    fade = int(min(0.2, spec.get("tail", 0.2)) * RATE)
-    out[-fade:] *= 0.5 + 0.5 * np.cos(np.linspace(0, np.pi, fade))
-    return finish(out, next((s[2] for s in spec["signals"] if s[0] == "bugle"), 220.0))
+def take(name):
+    """The spoken line, as the model said it."""
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(TAKES / f"{name}.flac"), "-f", "f32le", "-ar", str(RATE),
+                          "-ac", "1", "-"], capture_output=True, check=True).stdout
+    return np.frombuffer(raw, "<f4").astype(np.float64)
+
+
+def render_voiced(name):
+    """One sound of the set with speech."""
+    spec, room = VOICED[name], ROOMS["radio"]
+    voice = band(unit(take(name)), *RADIO_BAND)
+    lead = int(LEAD_SEC * RATE)
+    start = lead + int(spec["say_at"] * RATE)
+    stop = start + len(voice)
+    out = np.zeros(stop + int(0.45 * RATE))
+    lay(out, [("squelch", 0.0, 0.35), *spec["signals"]], lead)
+    if name != "warn":
+        # Drums and bugle come over the same radio; clicks and beeps are made inside it.
+        out = band(out, *RADIO_BAND)
+    out[start:stop] += unit(voice)
+    lay(out, [("squelch", 0.05, 0.3)], stop)
+    # The faint noise of the open radio.
+    end = stop + int(0.13 * RATE)
+    hiss = unit(band(np.random.default_rng(5).standard_normal(end - lead), 500, 3000))
+    out[lead:end] += HISS * hiss * edges(end - lead, 0.05, 0.05)
+    return finish(echo(out, room["echo"], room["echo_sec"]), 880.0)
 
 
 def render_signal(name):
@@ -315,15 +248,14 @@ def render_signal(name):
 def main():
     names = sys.argv[1:]
     spoken = "--voice" in names
-    names = [n for n in names if n != "--voice"] or list(SOUNDS)
+    names = [n for n in names if n != "--voice"] or list(SIGNALS)
     folder = Path(__file__).resolve().parent.parent / "sounds" / ("military-voice" if spoken else "military")
     folder.mkdir(parents=True, exist_ok=True)
-    unknown = [n for n in names if n not in SOUNDS]
+    unknown = [n for n in names if n not in SIGNALS]
     if unknown:
-        sys.exit(f"Unknown event: {', '.join(unknown)}. Known: {', '.join(SOUNDS)}")
-    kokoro = load_voice() if spoken else None
+        sys.exit(f"Unknown event: {', '.join(unknown)}. Known: {', '.join(SIGNALS)}")
     for name in names:
-        audio = render(SOUNDS[name], kokoro) if spoken else render_signal(name)
+        audio = render_voiced(name) if spoken else render_signal(name)
         subprocess.run(
             ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "f32le", "-ar", str(RATE), "-ac", "1",
              "-i", "-", "-c:a", "libvorbis", "-q:a", "6", "-map_metadata", "-1",
