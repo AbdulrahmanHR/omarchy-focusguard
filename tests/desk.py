@@ -56,13 +56,14 @@ class Desk:
         self.now = self.mono = self.began
         self.dir = Path(tempfile.mkdtemp(prefix="focusguard-desk-"))
         self.events: List[Event] = []
-        self.windows: List[Dict[str, str]] = []  # the last one is in front
+        self.windows: List[Dict[str, Any]] = []  # the last one is in front
         self._made = 0
         self.asks_first = False  # a window that is asked to close stays, and what comes of it is up to the test
         self.gone = False  # nobody is there, whether the daemon knows it yet or not
         self._left = 0.0  # when the last input was, once the desktop has said that there is none
         self.closed_address = ""  # of the last window that a limit closed
         self._closing: List[str] = []
+        self._asking: List[Dict[str, Any]] = []  # windows with "asks", the title of the dialog they open instead of closing
         base = {"enabled": True, "matchType": "app", "mode": "timer", "dailyMinutes": 10, "usePlayBank": False,
                 "schedule": None, "action": "close"}
         cfg = focusguard_core.load_default_config()
@@ -85,6 +86,7 @@ class Desk:
         self._patches = [mock.patch.object(self.mod, name, side_effect=stub) for name, stub in stubs.items()]
         self._patches.append(mock.patch.object(self.mod.subprocess, "Popen", side_effect=AssertionError("nothing may be started")))
         self._patches.append(mock.patch.object(self.mod.time, "time", lambda: self.now))
+        self._patches.append(mock.patch.object(self.mod.Gamepads, "connected", staticmethod(lambda: [])))
         self._patches.append(mock.patch.object(self.mod.FocusGuardDaemon, "_connect_hyprland", lambda daemon: self._connect(daemon)))
         for patch in self._patches:
             patch.start()
@@ -146,6 +148,15 @@ class Desk:
         """What the desktop does once the daemon has closed a window."""
         while self._closing:
             self._gone(self._closing.pop())
+        while self._asking:
+            window = self._asking.pop()
+            if not any(w["name"] == window["name"] + "?" for w in self.windows):
+                self.dialog(window, window["asks"], window["name"] + "?")
+
+    def dialog(self, window: Dict[str, Any], title: str, name: str) -> "Desk":
+        """Another window of the same process comes up in front."""
+        self._open(window["app"], title, name)["pid"] = window["pid"]
+        return self.use(window["app"], name=name)
 
     def _gone(self, address: str) -> None:
         self.windows = [w for w in self.windows if w["address"] != address]
@@ -172,8 +183,10 @@ class Desk:
 
     def _close(self, address: str, _pid: Optional[int]) -> bool:
         window = next((w for w in self.windows if w["address"] == address), None)
-        if window is not None and self.asks_first:
+        if window is not None and (self.asks_first or window.get("asks")):
             self.events.append(Event(self.at, "asked", str(self.daemon.last_alert["ruleName"]), window["name"]))
+            if window.get("asks"):
+                self._asking.append(window)
             return True
         if window is not None:
             self.events.append(Event(self.at, "close", str(self.daemon.last_alert["ruleName"]), window["name"]))
@@ -297,6 +310,10 @@ class Desk:
 
     def said(self, limit: Optional[str] = None, since: float = 0.0) -> List[Event]:
         return [e for e in self.events if e.kind == "note" and limit in (None, e.limit) and e.at >= since]
+
+    def asked(self, name: str, since: float = 0.0) -> List[float]:
+        """When this window was asked to close, and did or did not."""
+        return [e.at for e in self.events if e.kind in ("asked", "close") and e.text == name and e.at >= since]
 
     def closed(self, limit: Optional[str] = None, since: float = 0.0) -> List[float]:
         return [e.at for e in self.events if e.kind == "close" and limit in (None, e.limit) and e.at >= since]

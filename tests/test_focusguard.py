@@ -1448,7 +1448,7 @@ class TestDaemonLearning(unittest.TestCase):
             self.assertEqual(at(1501), 2)
             # What was used meanwhile is still owed.
             self.daemon.store.record_span(self.mod.time.time() - 9000, self.mod.time.time() - 8900, "code", "x", "Focus > Coding", "work", False)
-            self.assertEqual(at(1510), 3)
+            self.assertEqual(at(1561), 3)
 
     def test_a_limit_switched_off_and_on_warns_again(self) -> None:
         with self.limits_at({"id": "a", "name": "A", "matchType": "app", "pattern": "^zxqv$"}) as (at, _note), mock.patch.object(
@@ -1755,7 +1755,7 @@ class TestDaemonLearning(unittest.TestCase):
             self.daemon.active_app, self.daemon.active_title = "zxqv", "Zxqv"
             self.assertEqual(at(349), 2)
             self.assertEqual(at(351), 3)
-            self.assertEqual(at(400), 4, "from then on at once again")
+            self.assertEqual(at(411), 4, "from then on at once again")
 
     def test_a_block_warns_whoever_else_it_closed_before(self) -> None:
         block = {"id": "b", "name": "No games", "mode": "block", "enabled": False}

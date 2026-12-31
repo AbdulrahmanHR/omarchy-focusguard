@@ -70,7 +70,7 @@ Guidance for humans and coding agents working on `abdo.focusguard`.
     - *A warning counts only if it leaves time to react* (`REACT_SECONDS`), and only while someone was there: a notice sent after the user left is sent again, and the five minutes stand still while they are away or the computer sleeps.
     - *The five minutes do not come back:* what is used meanwhile has to be earned back first, a wait that is on goes on whatever is changed, and labels or sessions back and forth leave `MOVED_SECONDS`.
     - *Of several limits on a window*, only the first to close it speaks (`_first_to_close()`).
-    - *Close the window that was judged, or none:* never the one that has just come to the front, and give a "Save changes?" window that came of it the time to be answered (`_is_dialog()`).
+    - *Close the window that was judged, or none:* never the one that has just come to the front, and give a "Save changes?" window that came of it, and "Save as" after that, the time to be answered (`_is_dialog()`): three times, until none came up for half an hour. A window that stays is asked again once a minute.
     - *Limits that are not the user's only remind:* a config that cannot be read gives the defaults with `enforcementMode` `remind`, and the daemon does not save them (`config_broken`).
     - After any change here, run `python3 tests/desk.py -v` (an evening of notifications: 8 with limits enforced, 11 when they only remind) and more seeds of `TestRandomDays` in `tests/test_limits.py`.
 11. **Subprocess safety:** Pass argv lists (`shell=False` default) to `subprocess`—never shell interpolation.

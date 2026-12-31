@@ -63,7 +63,7 @@ from focusguard_apps import DesktopApps, is_game_process  # noqa: E402
 from focusguard_coach import SLEEP_SEC, Coach, clean_settings  # noqa: E402
 import focusguard_sound  # noqa: E402
 from focusguard_ml import PersonalClassifier, shows_pages  # noqa: E402
-from focusguard_presence import AWAY, Gamepads, Presence, gather  # noqa: E402
+from focusguard_presence import AWAY, CONFIRM_SEC, Gamepads, Presence, gather  # noqa: E402
 
 
 # How often the totals are re-sent while focus or chill time is running.
@@ -380,8 +380,10 @@ class FocusGuardDaemon:
         self.brought_by: Dict[str, Tuple[float, int]] = {}
         # App whose session ended -> what it counted as, until a limit has made up for the surprise.
         self.sessions_over: Dict[str, str] = {}
-        self.asked_to_close: Dict[str, Tuple[float, int, int]] = {}  # window -> when, at which look, and its process
-        self.dialogs: Dict[str, float] = {}  # process -> when a window of it that came up then got its five minutes
+        # Window that was asked to close and is still open, or a dialog that came of it -> up to when what comes
+        # up is its doing, not counting the time that takes; at which look it was asked; and its process.
+        self.asked_to_close: Dict[str, Tuple[float, int, int]] = {}
+        self.dialogs: Dict[str, Tuple[float, int]] = {}  # process -> when a dialog last came up, and how many did without half an hour between them
         self.labelled = self.rules_changed = False  # since the last look, by a command or in the config
         self.chosen = ""  # the window the user has just labelled
         self.limit_keys: Dict[int, str] = {}  # what each limit in the config is remembered under
@@ -642,7 +644,7 @@ class FocusGuardDaemon:
     def _go_on_waiting(self, now: float) -> None:
         """After a restart: what was left of a wait when they left is still left.
 
-        If nobody was there, or a wait has run out since, the shell may be about to say that nobody is.
+        If nobody was there, or a wait has run out since, or is about to, the shell may yet say that nobody is.
         Nothing is closed until then. It says nothing if somebody is, so that is for a minute at most.
         """
         self._watched_until, away_from, self.coach.away_from = self.coach.saved_at, self.coach.away_from, 0.0
@@ -650,7 +652,7 @@ class FocusGuardDaemon:
             self._put_off_closing(away_from, now)
             self._watched_until = now
         waits = [until for _, until in self.close_from.values()] + [until for waits in self.promised.values() for until, _ in waits.values()]
-        if away_from or any(self._watched_until < until < now + AGAIN_SECONDS for until in waits):
+        if away_from or any(self._watched_until < until < now + 2 * CONFIRM_SEC for until in waits):
             self._somebody_by = now + AGAIN_SECONDS
             self.coach.save(now)  # so that another restart does not put it off again
 
@@ -659,9 +661,9 @@ class FocusGuardDaemon:
         self.close_from.update({k: (told if told == NOT_TOLD else told - by, at - by) for k, (told, at) in self.close_from.items()})
         for waits in self.promised.values():
             waits.update({k: (at - by if at > 0.0 else at, look) for k, (at, look) in waits.items()})
-        for times in (self.again_at, self.dialogs, self.last_notify_at, self.last_close_at):
+        for times in (self.again_at, self.last_notify_at, self.last_close_at):
             times.update({k: at - by for k, at in times.items()})
-        for noted in (self.heard, self.brought_by, self.last_in_front, self.limit_left):
+        for noted in (self.heard, self.brought_by, self.last_in_front, self.limit_left, self.asked_to_close, self.dialogs):
             noted.update({k: (at - by, *what) for k, (at, *what) in noted.items()})
 
     def _store_away(self, since: float, until: float) -> None:
@@ -731,7 +733,7 @@ class FocusGuardDaemon:
         if addresses is None:
             return
         windows = [_bare_address(address) for address in addresses]
-        for known in (self.known_at, self.covered, self.promised):
+        for known in (self.known_at, self.covered, self.promised, self.asked_to_close, self.last_close_at):
             for window in [w for w in known if w not in windows and w != self._window()]:
                 del known[window]
         self._found_open(windows)
@@ -755,9 +757,9 @@ class FocusGuardDaemon:
         """Hand the coach the other running timers, which it saves with its own."""
         self.coach.extra = {
             "snoozed": self.snoozed_until, "overrides": self.app_overrides, "notified": self.last_notify_at,
-            "closeFrom": self.close_from, "heard": self.heard, "promised": self.promised, "givenBack": self.given_back,
+            "closeFrom": self.close_from, "heardOf": self.heard, "promised": self.promised, "givenBack": self.given_back,
             "lastInFront": self.last_in_front, "limitLeft": self.limit_left, "leastLeft": self.least_left,
-            "began": self.began, "knownAt": self.known_at, "againAt": self.again_at, "dialogs": self.dialogs, "broughtBy": self.brought_by, "sessionsOver": self.sessions_over,
+            "began": self.began, "knownAt": self.known_at, "againAt": self.again_at, "dialogCount": self.dialogs, "broughtBy": self.brought_by, "sessionsOver": self.sessions_over,
             "labels": self.config.get("activities"),
         }
 
@@ -772,16 +774,17 @@ class FocusGuardDaemon:
                 })
             self.snoozed_until.update({str(k): float(v) for k, v in extra.get("snoozed", {}).items() if float(v) > now})
             self.least_left.update({str(k): float(v) for k, v in extra.get("leastLeft", {}).items()})
-            if "heard" in extra:  # Until 1.8.1 a limit could count as told without a word: tell the user again.
+            if "heardOf" in extra:  # Until 1.8.1 a limit could count as told without a word: tell the user again.
                 self.close_from.update({str(k): (float(told), float(at)) for k, (told, at) in extra.get("closeFrom", {}).items()})
             for kept, name, kind in (
-                (self.given_back, "givenBack", float), (self.again_at, "againAt", float), (self.dialogs, "dialogs", float),
+                (self.given_back, "givenBack", float), (self.again_at, "againAt", float),
                 (self.sessions_over, "sessionsOver", str),
             ):
                 kept.update({str(k): kind(v) for k, v in extra.get(name, {}).items()})
             for kept, name, kinds in (
-                (self.heard, "heard", (float, int, int, list)), (self.began, "began", (str, bool, int, int)),
+                (self.heard, "heardOf", (float, int, int, list)), (self.began, "began", (str, bool, int, int)),
                 (self.last_in_front, "lastInFront", (float, float)), (self.known_at, "knownAt", (int, int)), (self.brought_by, "broughtBy", (float, int)),
+                (self.dialogs, "dialogCount", (float, int)),
             ):
                 kept.update({str(k): tuple(kind(v) for kind, v in zip(kinds, values)) for k, values in extra.get(name, {}).items()})
             self.promised.update({
@@ -1140,17 +1143,25 @@ class FocusGuardDaemon:
             self.heard[limit_key] = (at, self.looks, first, covered)
 
     def _is_dialog(self, window: str, now: float) -> bool:
-        """Whether this window came up because another one of its process was asked to close and has not: "Save changes?" """
-        asked = {
-            pid: look for other, (at, look, pid) in self.asked_to_close.items()
+        """Whether this window came up because another one of its process was asked to close and has not: "Save changes?", or "Save as" after that.
+
+        Three get their five minutes. After that there are none until no dialog came up for half an hour, or it would be a way to stay.
+        """
+        asked = [
+            (look, pid) for other, (at, look, pid) in self.asked_to_close.items()
             if other != window and now - at <= DIALOG_SECONDS + self._min_dwell_seconds()
-        }
+        ]
         if not asked or not window or window in self.covered or self.is_afk:
             return False
-        pid = self.active_pid or _query_pid(window)
-        if pid not in asked or 0 < self.known_at.get(window, (self.looks, 0))[0] < asked[pid] or now - self.dialogs.get(str(pid), 0.0) < STANDS_SECONDS:
+        opened, process = self.known_at.get(window, (self.looks, 0))[0], self.active_pid or _query_pid(window)
+        if not any(pid == process and not 0 < opened < look for look, pid in asked):
             return False
-        self.dialogs[str(pid)] = now
+        at, count = self.dialogs.get(str(process), (0.0, 0))
+        count = count + 1 if now - at < STANDS_SECONDS else 1
+        self.dialogs[str(process)] = (now, count)
+        if count > 3:
+            return False
+        self.asked_to_close[window] = (now + CLOSE_GRACE_SECONDS, self.looks, process)
         return True
 
     def _limits(self) -> List[Dict[str, Any]]:
@@ -1507,7 +1518,7 @@ class FocusGuardDaemon:
 
         if decision["should_close"] and closes_in <= 0:
             last_closed = self.last_close_at.get(window, 0.0)
-            if now - last_closed >= 3.0:
+            if now - last_closed >= AGAIN_SECONDS - 1.0:  # If it stays, it is asked again, and does not come up every few seconds.
                 if not self.active_address:
                     # Only if what is in front is what the limit is about. A process may have other windows.
                     app, title, address, pid = _query_active_window()
@@ -1517,7 +1528,7 @@ class FocusGuardDaemon:
                 if self.active_address and _close_window(self.active_address, self.active_pid):
                     key = self.limit_keys[id(matched)]
                     if pid:
-                        self.asked_to_close = {window: (now, self.looks, pid)}
+                        self.asked_to_close[window] = (now, self.looks, pid)
                     self.last_close_at[window] = now
                     self._note_heard(key, now)
                     if key in self.close_from:
@@ -1896,8 +1907,13 @@ class FocusGuardDaemon:
             self.overrides_by_key.pop(f"addr:{addr}", None)
             self.private_windows.pop(_bare_address(addr), None)
             self.window_labels.pop(f"addr:{addr}", None)
-            for windows in (self.known_at, self.covered, self.promised, self.asked_to_close):
+            up_to, _, process = self.asked_to_close.get(addr, (0.0, 0, 0))
+            for windows in (self.known_at, self.covered, self.promised, self.asked_to_close, self.last_close_at):
                 windows.pop(addr, None)
+            if up_to > now:  # A dialog was answered, and the next one may come of that.
+                self.asked_to_close.update({
+                    window: (max(at, now), look, pid) for window, (at, look, pid) in self.asked_to_close.items() if pid == process
+                })
             if self.pending_window is not None and self.pending_window.get("address") == addr:
                 if self._awaits_address:
                     self.pending_window["address"] = None  # It was only assumed to be this one.

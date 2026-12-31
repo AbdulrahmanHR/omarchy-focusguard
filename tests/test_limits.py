@@ -509,13 +509,89 @@ class TestTheSaveDialog(LimitCase):
                 self.assertIn("closes in 5 min", desk.said(since=asked[0].at + 1)[0].text)
                 desk.wait(20)
                 self.assertEqual(len([e for e in desk.events if e.kind == "asked"]) > 1, True)
-                # Once in half an hour, or it would be a way to stay.
-                desk.windows = [w for w in desk.windows if w["name"] != "dialog"]
-                desk.use("steam", seconds=5)
-                desk._open("steam", "Save changes?", "another")["pid"] = 42
-                before = len([e for e in desk.events if e.kind == "asked"])
-                desk.use("steam", name="another", seconds=10)
-                self.assertGreater(len([e for e in desk.events if e.kind == "asked"]), before)
+
+    BLOCK = {**GAMES, "mode": "block", "schedule": {"start": "18:05", "end": "23:00"}}
+
+    def unsaved(self, desk: Desk, *names: str) -> None:
+        """These documents are open and not saved, and it is time for the last one to close."""
+        for name in names:
+            desk.use("steam", name=name, seconds=5)
+            desk.front.update(pid=42, asks="Save changes?")
+        while not desk.asked(names[-1]):
+            desk.wait(5)
+
+    def test_what_comes_of_it_gets_them_too(self) -> None:
+        """ "Save as", and "Replace it?" above that."""
+        for limit in (GAMES, self.BLOCK):
+            for dwell in (3, 0):
+                for order in ("then", "before", "above"):
+                    with self.subTest(limit.get("mode"), dwell=dwell, order=order), Desk(limit, warningsMinutes=[], minDwellSeconds=dwell) as desk:
+                        self.unsaved(desk, "doc")
+                        document, asked = next(w for w in desk.windows if w["name"] == "doc"), len(desk.asked("doc"))
+                        desk.wait(100)
+                        if order == "then":
+                            desk.close().wait(1)
+                            asked += dwell == 0 and limit is self.BLOCK  # it was in front again
+                        desk.dialog(document, "Save as", "as")
+                        if order == "before":
+                            desk._gone(next(w["address"] for w in desk.windows if w["name"] == "doc?"))
+                        opened = desk.at
+                        desk.wait(290)
+                        self.assertEqual((desk.closed(), len(desk.asked("doc"))), ([], asked))
+                        self.assertIn("closes in 5 min", desk.said(since=opened)[0].text)
+                        desk.wait(20)
+                        self.assertEqual(len(desk.asked("as")), 1)
+
+    def test_each_document_asks(self) -> None:
+        for limit in (GAMES, self.BLOCK):
+            with self.subTest(limit.get("mode")), Desk(limit, warningsMinutes=[]) as desk:
+                self.unsaved(desk, "one", "two")
+                desk.wait(15).close().close()
+                while not desk.asked("one"):
+                    desk.wait(5)
+                asked = desk.at
+                desk.wait(280)
+                self.assertEqual((desk.closed(), len(desk.asked("one"))), ([], 1))
+                self.assertIn("closes in 5 min", desk.said(since=asked)[-1].text)
+
+    def test_nobody_answers(self) -> None:
+        """Three times five minutes, and then it is asked once a minute, for as long as they try."""
+        for limit in (GAMES, self.BLOCK):
+            with self.subTest(limit.get("mode")), Desk(limit, warningsMinutes=[]) as desk:
+                self.unsaved(desk, "doc")
+                began = desk.at
+                desk.wait(7200)
+                asked = desk.asked("doc", began)
+                self.assertGreaterEqual(min(b - a for a, b in zip(asked, asked[1:])), 59)
+                self.assertGreater(len(asked), 90)
+                shown = [closed - max(at for at in asked if at < closed) for closed in desk.asked("doc?", began)]
+                self.assertEqual([seconds > 200 for seconds in shown[:4]], [True, True, True, False])
+                self.assertLess(sum(shown), 15 * 60 + 5 * len(shown))
+                self.assertLess(max(shown[3:]), 5)
+
+    def test_a_window_that_ignores_it_is_asked_once_a_minute(self) -> None:
+        with Desk(GAMES) as desk:
+            desk.use("code").use("steam", seconds=590)
+            desk.asks_first = True
+            for _ in range(60):
+                desk.wait(5).use("code", seconds=5).use("steam")
+            asked = desk.asked("steam")
+            self.assertGreaterEqual(min(b - a for a, b in zip(asked, asked[1:])), 59)
+            self.assertGreater(len(asked), 7)
+
+    def test_opening_it_again_and_again(self) -> None:
+        """It closes at once: the window that was asked to close is gone, and no dialog can come of it."""
+        for limit in (GAMES, self.BLOCK):
+            with self.subTest(limit.get("mode")), Desk(limit, warningsMinutes=[]) as desk:
+                self.unsaved(desk, "doc")
+                desk.wait(20).close().close()
+                began, over = desk.at, 0.0
+                for n in range(100):
+                    opened = desk.at
+                    desk._open("steam", "Again", f"n{n}")["pid"] = 42
+                    desk.use("steam", name=f"n{n}", seconds=10)
+                    over += min([*desk.closed(since=opened), desk.at]) - opened
+                self.assertLess(over, 100 * 4 + (0 if limit is self.BLOCK else 300))  # a used-up limit has just said "in 5 min"
 
     def test_a_window_opened_after_the_other_has_closed_is_no_dialog(self) -> None:
         with Desk(GAMES) as desk:
@@ -1172,7 +1248,7 @@ class TestWhatIsSaved(LimitCase):
             desk.use("mpv", "Film", 20).do("app_override", app="mpv", group="work", minutes=1).use("code", seconds=70)  # it ends behind
             desk.do("session", action="start", focus=5).wait(400).leave(300)
             daemon = desk.daemon
-            daemon.dialogs["42"] = daemon.again_at["g"] = desk.now
+            daemon.dialogs["42"], daemon.again_at["g"] = (desk.now, 2), desk.now
             daemon.brought_by["g"] = (desk.now, daemon.looks)
             daemon.promised[desk.windows[0]["address"]] = {"b": (desk.now + 200, daemon.looks), "g": (-300.0, 3)}
             before = {name: json.loads(json.dumps(getattr(daemon, name))) for name in self.KEPT}
