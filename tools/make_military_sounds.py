@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Make the sounds in sounds/military/: a drum, bugle or radio signal, then a short order.
+"""Make the two military sets.
 
-Everything is original: the snare, the bugle-like motifs, and the radio noises are
+  sounds/military/        drum, bugle and radio signals, no speech
+  sounds/military-voice/  a shorter signal, then a short order (with --voice)
+
+Everything is original: the drums, the bugle-like motifs, and the radio noises are
 computed here, and the lines are spoken by Kokoro, a text-to-speech model that runs
 offline. Nothing is recorded or downloaded, and no real bugle call is copied.
 
-Needs what make_airplane_sounds.py needs; that file also holds the shared helpers.
+The signals need Python with numpy, and ffmpeg with libvorbis. The orders also need what
+make_airplane_sounds.py needs; that file holds the shared helpers.
 
 Run from the plugin root, for example:
-  ~/.local/share/readaloud/venv/bin/python tools/make_military_sounds.py [event ...]
+  python3 tools/make_military_sounds.py [event ...]
+  ~/.local/share/readaloud/venv/bin/python tools/make_military_sounds.py --voice [event ...]
 """
 
 import subprocess
@@ -47,6 +52,7 @@ BRASS = (1.0, 0.62, 0.42, 0.26, 0.15, 0.08, 0.04)
 #   ("bugle", at, pitch in Hz, seconds, level)
 #   ("snare", at, level)        one stroke
 #   ("roll", at, seconds, level)  strokes growing up to that level
+#   ("drum", at, level)         one low, heavy stroke
 #   ("beep", at, pitch, seconds, level)
 #   ("squelch", at, level)      the click of a radio opening or closing
 # say_at: when the voice starts. after: signals counted from the end of the voice.
@@ -112,6 +118,33 @@ SOUNDS = {
     },
 }
 
+# The set without speech. Each event has its own shape, so it is known without words:
+# falling, rising, short-long, a jump, two taps, a radio, a heavy stop.
+SIGNALS = {
+    # Slow steps down to a long low note: stand down.
+    "break": [("bugle", 0.0, 587.3, 0.24, 0.9), ("bugle", 0.28, 493.9, 0.24, 0.9),
+              ("bugle", 0.56, 440.0, 0.24, 0.9), ("bugle", 0.84, 293.7, 0.80, 1.0)],
+    # A growing drum roll into three rising notes: fall in.
+    "resume": [("roll", 0.0, 0.75, 0.8), ("snare", 0.77, 1.0),
+               ("bugle", 0.77, 329.6, 0.14, 0.8), ("bugle", 0.94, 440.0, 0.14, 0.9),
+               ("bugle", 1.11, 493.9, 0.50, 1.0)],
+    # Short-long, then short-long one step higher, no drum: come on, come on.
+    "nudge": [("bugle", 0.0, 349.2, 0.09, 0.8), ("bugle", 0.11, 523.3, 0.22, 0.9),
+              ("bugle", 0.42, 392.0, 0.09, 0.8), ("bugle", 0.53, 587.3, 0.32, 1.0)],
+    # Rat-a-tat, then one jump up an octave: up you get.
+    "stand": [("snare", 0.0, 0.7), ("snare", 0.09, 0.7), ("snare", 0.18, 1.0),
+              ("bugle", 0.34, 293.7, 0.10, 0.8), ("bugle", 0.46, 587.3, 0.38, 1.0)],
+    # Two quick taps, nothing else: it plays often.
+    "drift": [("snare", 0.0, 0.7), ("snare", 0.095, 1.0)],
+    # The radio opens, two beeps twice, and it closes.
+    "warn": [("squelch", 0.0, 0.8), ("beep", 0.14, 880.0, 0.10, 0.6), ("beep", 0.29, 880.0, 0.10, 0.6),
+             ("beep", 0.62, 880.0, 0.10, 0.6), ("beep", 0.77, 880.0, 0.10, 0.6), ("squelch", 0.96, 0.7)],
+    # Two heavy strokes, then a third under a low note that is held: halt.
+    "limit": [("drum", 0.0, 1.0), ("bugle", 0.0, 392.0, 0.18, 0.7),
+              ("drum", 0.30, 1.0), ("bugle", 0.30, 349.2, 0.18, 0.7),
+              ("drum", 0.60, 1.0), ("snare", 0.60, 0.7), ("bugle", 0.60, 220.0, 0.85, 0.9)],
+}
+
 
 def edges(length, rise, fall):
     """An envelope from 0 to 1 and back, with soft corners."""
@@ -144,6 +177,15 @@ def snare(seed):
     return unit(out * edges(length, 0.003, 0.03))
 
 
+def drum():
+    """A field drum: low, with a harder first moment so small speakers show it too."""
+    length = int(0.32 * RATE)
+    t = np.arange(length) / RATE
+    skin = np.sin(2 * np.pi * (95 * t + 1.6 * (1 - np.exp(-t / 0.025)))) * np.exp(-t / 0.085)
+    knock = np.sin(2 * np.pi * 310 * t) * np.exp(-t / 0.022)
+    return unit((skin + 0.6 * knock) * edges(length, 0.003, 0.05))
+
+
 def squelch():
     length = int(0.085 * RATE)
     noise = band(np.random.default_rng(11).standard_normal(length), 700, 2600)
@@ -164,6 +206,8 @@ def pieces(signal):
         yield at, level * bugle(pitch, seconds)
     elif what == "snare":
         yield at, rest[0] * snare(int(at * 1000))
+    elif what == "drum":
+        yield at, rest[0] * drum()
     elif what == "roll":
         seconds, level = rest
         step = 0.047
@@ -251,16 +295,35 @@ def render(spec, kokoro):
     return finish(out, next((s[2] for s in spec["signals"] if s[0] == "bugle"), 220.0))
 
 
+def render_signal(name):
+    """One sound of the set without speech."""
+    signals = SIGNALS[name]
+    room = ROOMS["radio" if name == "warn" else "parade"]
+    lead = int(LEAD_SEC * RATE)
+    stop = lead + int(max(at + len(samples) / RATE for signal in signals for at, samples in pieces(signal)) * RATE)
+    out = np.zeros(stop + int(0.30 * RATE))
+    lay(out, signals, lead)
+    if name == "warn":
+        hiss = unit(band(np.random.default_rng(5).standard_normal(stop - lead), 500, 3000))
+        out[lead:stop] += HISS * hiss * edges(stop - lead, 0.05, 0.05)
+    out = echo(out, room["echo"], room["echo_sec"])
+    fade = int(0.25 * RATE)
+    out[-fade:] *= 0.5 + 0.5 * np.cos(np.linspace(0, np.pi, fade))
+    return finish(out, next((s[2] for s in signals if s[0] in ("bugle", "beep")), 220.0))
+
+
 def main():
-    folder = Path(__file__).resolve().parent.parent / "sounds" / "military"
+    names = sys.argv[1:]
+    spoken = "--voice" in names
+    names = [n for n in names if n != "--voice"] or list(SOUNDS)
+    folder = Path(__file__).resolve().parent.parent / "sounds" / ("military-voice" if spoken else "military")
     folder.mkdir(parents=True, exist_ok=True)
-    names = sys.argv[1:] or list(SOUNDS)
     unknown = [n for n in names if n not in SOUNDS]
     if unknown:
         sys.exit(f"Unknown event: {', '.join(unknown)}. Known: {', '.join(SOUNDS)}")
-    kokoro = load_voice()
+    kokoro = load_voice() if spoken else None
     for name in names:
-        audio = render(SOUNDS[name], kokoro)
+        audio = render(SOUNDS[name], kokoro) if spoken else render_signal(name)
         subprocess.run(
             ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "f32le", "-ar", str(RATE), "-ac", "1",
              "-i", "-", "-c:a", "libvorbis", "-q:a", "6", "-map_metadata", "-1",
