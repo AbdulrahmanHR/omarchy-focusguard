@@ -94,13 +94,16 @@
   const DISC = "M12 0A12 12 0 0 1 12 24A12 12 0 0 1 12 0z";
   const MARKS = { peak: [{ d: PEAK }, { d: WATER, opacity: 0.6 }], badge: [{ d: DISC + PEAK + WATER }] };
 
+  // The part of the drawing that is shown: Peak has no disc around it, so it fills the space by itself.
+  const MARK_VIEWS = { peak: "2.9 3 18.2 18.2", badge: "0 0 24 24" };
+
   function mark(name, size) {
     const make = (tag, attrs) => {
       const node = document.createElementNS(SVG_NS, tag);
       for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
       return node;
     };
-    const svg = make("svg", { viewBox: "0 0 24 24", width: size, height: size, fill: "currentColor", "fill-rule": "evenodd", "aria-hidden": "true" });
+    const svg = make("svg", { viewBox: MARK_VIEWS[name], width: size, height: size, fill: "currentColor", "fill-rule": "evenodd", "aria-hidden": "true" });
     return append(svg, MARKS[name].map((part) => make("path", part)));
   }
 

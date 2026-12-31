@@ -20,8 +20,11 @@ Item {
   width: size
   height: size
 
-  // The bar fits an icon by what it paints. This makes that the whole canvas for
-  // both icons, so the mountain is as large in one as in the other.
+  // The part of the drawing that is shown, like the viewBox of the files: Peak has
+  // no disc around it, so it fills the space by itself.
+  readonly property rect view: icon === "badge" ? Qt.rect(0, 0, 24, 24) : Qt.rect(2.9, 3, 18.2, 18.2)
+
+  // The bar fits an icon by what it paints. This makes that the whole space.
   Rectangle {
     anchors.fill: parent
     color: "transparent"
@@ -32,7 +35,9 @@ Item {
     property string path: ""
     width: 24
     height: 24
-    scale: root.size / 24
+    x: -root.view.x * scale
+    y: -root.view.y * scale
+    scale: root.size / root.view.width
     transformOrigin: Item.TopLeft
     preferredRendererType: Shape.CurveRenderer
     ShapePath {

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.abdulrahmanhr.focusguard",
   "name": "FocusGuard",
-  "version": "1.8.4",
+  "version": "1.8.5",
   "author": "Abdulrahman Rahmouni",
   "license": "MIT",
   "description": "Tracks which window you use and sorts the time into focus and chill, on your computer only. Reminds you to focus, take breaks, and stop, and can close apps when a daily limit you allow runs out. Bar popup, focus sessions, and a local Dashboard.",

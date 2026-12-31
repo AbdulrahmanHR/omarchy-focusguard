@@ -360,6 +360,9 @@ class TestIcon(unittest.TestCase):
         ])
         app = (PLUGIN_DIR / "web/app.js").read_text("utf-8")
         self.assertEqual({k.lower(): d for k, d in re.findall(r'^  const (PEAK|WATER|DISC) = "([^"]*)";$', app, re.M)}, shapes)
+        views = {n: re.search(r'viewBox="([^"]+)"', (PLUGIN_DIR / f"assets/{n}.svg").read_text("utf-8")).group(1) for n in core.BAR_ICONS}
+        self.assertIn('  const MARK_VIEWS = { peak: "%(peak)s", badge: "%(badge)s" };\n' % views, app)
+        self.assertIn('icon === "badge" ? Qt.rect(%s) : Qt.rect(%s)\n' % tuple(views[n].replace(" ", ", ") for n in ("badge", "peak")), qml)
         self.assertIn("  const MARKS = { peak: [{ d: PEAK }, { d: WATER, opacity: 0.6 }], badge: [{ d: DISC + PEAK + WATER }] };\n", app)
 
     def test_every_part_knows_the_same_icons(self) -> None:
