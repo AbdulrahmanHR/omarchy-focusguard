@@ -405,7 +405,8 @@ class FocusGuardDaemon:
         self.presence = Presence(time.time(), lambda evidence: gather(evidence), self.gamepads)
         # Time stored before this was judged by an earlier run and stays as it is.
         self._watched_from = time.time()
-        self._away_from = 0.0
+        self._watched_until = 0.0  # by that earlier run
+        self._somebody_by = 0.0  # until when nothing is closed, as nobody has said yet whether anyone is there
         self.hypr_sock: Optional[socket.socket] = None
         self.hypr_buf = b""
         self.stdin_buf = b""
@@ -603,18 +604,22 @@ class FocusGuardDaemon:
         )
         away = self.presence.state == AWAY
         since = min(now, max(self.presence.since, self._watched_from))
-        if away and (not self.is_afk or since < self._away_from):
+        if away and (not self.is_afk or since < self.coach.away_from):
             if self.pending_window is not None and not self.pending_window["app"]:
                 self.pending_window = None  # Locking took the focus; the window is still the same.
             self._coach_tick(now)
             self._flush_span(now)
             self._store_away(since, now)
             self.coach.away_since(now, since)
-            self._away_from = since
+            self._put_off_closing(max(self.presence.since, self._watched_until), since)  # if they left before this run began
+            self.coach.away_from = since
             self._nobody_heard(since)
+            self.coach.save(now)
         elif self.is_afk and not away:
             self._flush_span(now)
-            self._put_off_closing(self._away_from, now)
+            self._put_off_closing(self.coach.away_from, now)
+            self.coach.away_from = 0.0
+            self.coach.save(now)
         self.is_afk = away
         self.last_presence = (self.presence.state, self.presence.reason)
         return (self.is_afk, self.last_presence) != before
@@ -629,9 +634,25 @@ class FocusGuardDaemon:
 
     def _put_off_closing(self, since: float, until: float) -> None:
         """Nobody could save anything in this time, so what was left of the time to do so is still left."""
+        until = max(since, until)
         self.close_from.update({k: (told, at + until - since) for k, (told, at) in self.close_from.items() if at > since})
         for waits in self.promised.values():
             waits.update({k: (at + until - since, look) for k, (at, look) in waits.items() if at > since})
+
+    def _go_on_waiting(self, now: float) -> None:
+        """After a restart: what was left of a wait when they left is still left.
+
+        If nobody was there, or a wait has run out since, the shell may be about to say that nobody is.
+        Nothing is closed until then. It says nothing if somebody is, so that is for a minute at most.
+        """
+        self._watched_until, away_from, self.coach.away_from = self.coach.saved_at, self.coach.away_from, 0.0
+        if away_from:
+            self._put_off_closing(away_from, now)
+            self._watched_until = now
+        waits = [until for _, until in self.close_from.values()] + [until for waits in self.promised.values() for until, _ in waits.values()]
+        if away_from or any(self._watched_until < until < now + AGAIN_SECONDS for until in waits):
+            self._somebody_by = now + AGAIN_SECONDS
+            self.coach.save(now)  # so that another restart does not put it off again
 
     def _clock_set_back(self, by: float) -> None:
         """What was a minute ago still is, and what is promised for in a minute comes in a minute."""
@@ -677,7 +698,7 @@ class FocusGuardDaemon:
         self.began.update({key: (covers, False, *looks) for key, (covers, _, *looks) in self.began.items()})
         self.coach.switch_off(now)
         self.gamepads.close()
-        self.is_afk, self.last_presence = False, ("active", "input")
+        self.is_afk, self.last_presence, self.coach.away_from = False, ("active", "input"), 0.0
         self._disconnect_hyprland()
         self.next_reconnect_ts = 0.0
         self._no_window()
@@ -778,6 +799,7 @@ class FocusGuardDaemon:
             pass
         self._warn_again_after_labels(extra.get("labels"), now)  # They may have changed while this was not running.
         self._keep_timers()
+        self._go_on_waiting(now)
 
     def _warn_again_after_labels(self, before: Any, now: Optional[float] = None) -> bool:
         """If any label counts as another than it did, no earlier warning lets a limit close a window.
@@ -1440,6 +1462,9 @@ class FocusGuardDaemon:
         else:
             closes_in = 0.0
 
+        if decision["should_close"] and closes_in <= 0.0 and now < self._somebody_by:
+            return min(wait for wait in (self._somebody_by - now, next_wakeup, app_ovr_wakeup) if wait is not None)
+
         matched = decision["matched_rule"]
         rule_id = str(matched.get("id") or "") if matched else ""
         rule_name = str(matched.get("name") or "") if matched else ""
@@ -1986,6 +2011,8 @@ class FocusGuardDaemon:
                 self.presence.input_changed(now, bool(msg.get("idle")), float(last) if known else None)
             else:
                 self.presence.force(now, bool(msg.get("afk")))
+            if not self.presence.idle:
+                self._somebody_by = 0.0
             self._check_presence(now)
             self._evaluate_limits(now)
             self._emit_status(now)

@@ -119,7 +119,8 @@ class Coach:
         self._group, self._afk = "neutral", False
         self._last_now: Optional[float] = None
         self._last_mono: Optional[float] = None
-        self._saved_at = 0.0
+        self.saved_at = 0.0  # last, by this run or the one it goes on with
+        self.away_from = 0.0  # since when nobody has been there, if so
         # What was counted lately, in case it turns out nobody was there:
         # [start, end, group, phase, session].
         self._recent: List[List[Any]] = []
@@ -211,7 +212,7 @@ class Coach:
             reminders.append(self._remind(now, "resume"))
             self._save(now)
         reminders += self._show_missed(now)
-        if reminders or changed or now - self._saved_at >= SAVE_SEC:
+        if reminders or changed or now - self.saved_at >= SAVE_SEC:
             self._save(now)
         return reminders
 
@@ -462,7 +463,7 @@ class Coach:
     _KEPT = (
         "phase", "session_id", "goal_sec", "done_sec", "drift_sec", "break_sec", "break_end", "break_work_sec",
         "since_focus", "focus_run", "since_pause", "away_run", "drift_run", "off_run", "drift_told",
-        "last_drift", "last_reminder", "extra",
+        "last_drift", "last_reminder", "extra", "away_from",
     )
 
     def save(self, now: float) -> None:
@@ -470,7 +471,7 @@ class Coach:
         self._save(now)
 
     def _save(self, now: float) -> None:
-        self._saved_at = now
+        self.saved_at = now
         if self.phase == "focus":
             self._write_session(now)
         self._conn.execute(
@@ -504,6 +505,7 @@ class Coach:
             last = state.get("last_drift")  # The wait for the next one may be longer than this.
             self.last_drift = float(last) if isinstance(last, (int, float)) and last <= now else 0.0
             return
+        self.saved_at = float(row[0])
         for key in self._KEPT:
             if key in state:
                 setattr(self, key, state[key])

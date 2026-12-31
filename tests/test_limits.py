@@ -757,6 +757,42 @@ class TestNobodyThere(LimitCase):
                 desk.wait(20)
                 self.assertEqual(len(desk.closed()), 1, "leaving puts it off, and buys nothing")
 
+    def test_a_restart_while_nobody_is_there(self) -> None:
+        """What was left of the wait is still left, also if they had left only just before, or the daemon was down for a while."""
+        block = {**GAMES, "mode": "block", "schedule": {"start": "18:10", "end": "23:00"}}
+        for limit in (GAMES, block):
+            for restarts in (((900, 2, False),), ((900, 2, True),), ((400, 2, True), (900, 2, False), (1300, 60, True)), ((60, 600, False),), ((100, 400, True),)):
+                with self.subTest(limit.get("mode"), restarts=restarts), Desk(limit, warningsMinutes=[]) as desk:
+                    desk.use("steam", seconds=630)  # told at 600, or as soon as the block is seen
+                    told = desk.said()[0].at
+                    self.assertIn("closes in 5 min", desk.said()[0].text)
+                    desk.leave(3000, *restarts)
+                    self.assertEqual(desk.closed(), [])
+                    back, had = desk.at, desk.at - 3000 - told
+                    unseen = restarts[0][0] if restarts[0][0] < 180 else 0  # up to the restart, nobody knew that they had left
+                    desk.wait(300 - had - unseen - 10)
+                    self.assertEqual(desk.closed(), [])
+                    desk.wait(unseen + 20)
+                    self.assertEqual(len(desk.closed(since=back)), 1)
+
+    def test_a_restart_closes_nothing_until_it_is_known_who_is_there(self) -> None:
+        with Desk(GAMES, warningsMinutes=[]) as desk:
+            desk.use("steam", seconds=890).restart(20)
+            self.assertEqual(desk.closed(), [])
+            desk.do("input", idle=False)
+            self.assertEqual(len(desk.closed()), 1)
+        with Desk(GAMES, warningsMinutes=[]) as desk:  # And if nobody says so, for a minute.
+            desk.use("steam", seconds=890).restart(20)
+            started = desk.at
+            desk.wait(55)
+            self.assertEqual(desk.closed(), [])
+            desk.wait(10)
+            self.assertNear(desk.closed()[0], started + 60)
+            for _ in range(6):  # Once, or it would be a way to stay.
+                desk.restart(killed=True)
+                desk.use("steam", seconds=5)
+            self.assertEqual(len(desk.closed()), 7)
+
     def test_the_wait_is_over_once_the_limit_has_closed_a_window(self) -> None:
         with Desk({**GAMES, "pattern": "^(steam|lutris)$"}, warningsMinutes=[]) as desk:
             desk.use("lutris").use("code").use("steam", seconds=880)

@@ -15,7 +15,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Dict, List, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 from unittest import mock
 
 BIN_DIR = Path(os.environ.get("FOCUSGUARD_BIN") or Path(__file__).resolve().parent.parent / "bin")
@@ -60,6 +60,7 @@ class Desk:
         self._made = 0
         self.asks_first = False  # a window that is asked to close stays, and what comes of it is up to the test
         self.gone = False  # nobody is there, whether the daemon knows it yet or not
+        self._left = 0.0  # when the last input was, once the desktop has said that there is none
         self.closed_address = ""  # of the last window that a limit closed
         self._closing: List[str] = []
         base = {"enabled": True, "matchType": "app", "mode": "timer", "dailyMinutes": 10, "usePlayBank": False,
@@ -105,6 +106,8 @@ class Desk:
         self.daemon._coach_tick(self.now, self.mono)
         self._wake = self.daemon._evaluate_limits(self.now)
         self._after()
+        if self._left:  # the shell only says so if nobody is there
+            self.do("input", idle=True, lastInput=self._left)
 
     def _connect(self, daemon: Any) -> None:
         """Once connected, the daemon asks which windows are open, and hears of every one that is opened later."""
@@ -248,13 +251,24 @@ class Desk:
         self.tick()
         return self
 
-    def leave(self, seconds: float) -> "Desk":
-        """Nobody at the computer for this long. The desktop says so after three quiet minutes."""
+    def leave(self, seconds: float, *restarts: Tuple[float, float, bool]) -> "Desk":
+        """Nobody at the computer for this long. The desktop says so after three quiet minutes.
+
+        The daemon may restart meanwhile: so many seconds after they left, for how long it is down, and whether it is killed.
+        """
         left, self.gone = self.now, seconds > 180
-        self.wait(min(seconds, 180))
-        if self.gone:
-            self.do("input", idle=True, lastInput=left).wait(seconds - 180)
-        self.gone = False
+        for at, gap, killed in (*restarts, (seconds, -1.0, False)):
+            if self.gone and not self._left:
+                self.wait(min(at, 180) - (self.now - left))
+                if at >= 180:
+                    self._left = left
+                    self.do("input", idle=True, lastInput=left)
+            self.wait(at - (self.now - left))
+            if gap >= 0:
+                if at + gap >= 180:
+                    self._left = left
+                self.restart(gap, killed)
+        self.gone, self._left = False, 0.0
         return self.do("input", idle=False)
 
     def sleep(self, seconds: float) -> "Desk":
