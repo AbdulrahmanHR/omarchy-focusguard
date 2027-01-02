@@ -20,6 +20,7 @@ from focusguard_core import (  # noqa: E402
     APP_LABEL_ID,
     CONFIG_PATH,
     EXPORTS_DIR,
+    ExportTooLarge,
     ActivityStore,
     Classifier,
     PlayBank,
@@ -145,11 +146,15 @@ def cmd_export(args: argparse.Namespace) -> int:
         ext = "json" if args.format == "aw-json" else "csv"
         out_path = EXPORTS_DIR / f"focusguard-{args.range}-{stamp}.{ext}"
 
-    with ActivityStore() as store:
-        if args.format == "aw-json":
-            saved = store.export_aw_json(start_ts, end_ts, out_path)
-        else:
-            saved = store.export_csv(start_ts, end_ts, out_path)
+    try:
+        with ActivityStore() as store:
+            if args.format == "aw-json":
+                saved = store.export_aw_json(start_ts, end_ts, out_path)
+            else:
+                saved = store.export_csv(start_ts, end_ts, out_path)
+    except ExportTooLarge as exc:
+        print(exc, file=sys.stderr)
+        return 1
 
     print(str(saved))
     return 0

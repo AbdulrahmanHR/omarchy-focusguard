@@ -10,8 +10,10 @@ Pure Python 3 standard library implementation:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as _dt
 import inspect
+import io
 import json
 import math
 import os
@@ -33,7 +35,7 @@ from http import HTTPStatus
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PLUGIN_DIR = SCRIPT_DIR.parent
@@ -98,7 +100,14 @@ DEFAULT_PORT = 47621
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 IDLE_TIMEOUT_SEC = 45.0
 WATCHDOG_POLL_SEC = 10.0
-CONNECTION_TIMEOUT_SEC = 60.0  # The page is heard from every 15 seconds.
+MAX_CONNECTIONS = 16  # A browser opens six at most.
+CONNECTION_SEC = 60.0  # From accepting a connection to the end of the answer, however slowly either side goes.
+EXPORT_SEC = 600.0  # The same for an export, of which there is one at a time.
+EXPORT_WAIT_SEC = 10.0
+MAX_WORKING = 2  # Requests that read or change the history at once; the others wait for their turn.
+TURN_WAIT_SEC = 30.0
+MAX_PAGES = 2000  # Per app, of which 40 are shown.
+EXPORT_PART_BYTES = 64 * 1024
 MAX_UNDO = 20  # Labels that can still be taken back exactly.
 
 # The page needs nothing from elsewhere, and no other site may show or load it.
@@ -654,7 +663,7 @@ def _query_apps(store: ActivityStore, ml: Optional[Any], cfg: Dict[str, Any], st
         GROUP BY app, title, group_name, activity, unsorted ORDER BY dur DESC
         """,
         (float(end_ts), float(start_ts), float(start_ts), float(end_ts)),
-    ).fetchall()
+    )
     names = app_names()
     apps: Dict[str, Dict[str, Any]] = {}
     for row in rows:
@@ -663,7 +672,9 @@ def _query_apps(store: ActivityStore, ml: Optional[Any], cfg: Dict[str, Any], st
         item = apps.setdefault(app, {"seconds": 0.0, "unsorted": 0.0, "parts": {}, "pages": {}})
         # Unread counters and spinners change a title, not the page.
         key = ml.window_key(app, title) if ml is not None else title.lower()
-        page = item["pages"].setdefault(key, {"title": title, "seconds": 0.0, "unsorted": 0.0, "parts": {}})
+        if key not in item["pages"] and len(item["pages"]) >= MAX_PAGES:
+            key = None  # The longest come first. The many short ones left share a page that is not listed.
+        page = item["pages"].setdefault(key, {"title": title if key is not None else "", "seconds": 0.0, "unsorted": 0.0, "parts": {}})
         unsorted = row["unsorted"] and not is_dashboard(app, title)
         for target in (item, page):
             target["seconds"] += seconds
@@ -1165,6 +1176,10 @@ def _socket_owner(local: Tuple[str, int], remote: Tuple[str, int]) -> Optional[i
     return None
 
 
+class Busy(Exception):
+    """Too much is going on for one more request of this kind."""
+
+
 class DashboardServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -1177,6 +1192,10 @@ class DashboardServer(ThreadingHTTPServer):
         self.stop_event = threading.Event()
         self._undo_lock = threading.Lock()
         self._undo: Dict[str, Dict[str, Any]] = {}
+        self._open_lock = threading.Lock()
+        self._open: Dict[Any, float] = {}  # Each connection, and when it is cut off.
+        self.export_lock = threading.Lock()
+        self.turns = threading.BoundedSemaphore(MAX_WORKING)
         super().__init__(server_address, DashboardRequestHandler)
         self.port = self.server_address[1]  # The real one when asked for port 0.
 
@@ -1184,6 +1203,46 @@ class DashboardServer(ThreadingHTTPServer):
         """Answer this user only: any account on the computer can reach 127.0.0.1."""
         # Looked up twice if need be: the list may change while it is read.
         return any(_socket_owner(client_address, (DEFAULT_HOST, self.port)) == os.getuid() for _ in range(2))
+
+    def process_request(self, request: Any, client_address: Tuple[str, int]) -> None:
+        """Give the connection a thread of its own, unless there are too many already."""
+        with self._open_lock:
+            full = len(self._open) >= MAX_CONNECTIONS
+            if not full:
+                self._open[request] = time.monotonic() + CONNECTION_SEC
+        if full:
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:  # No thread could be started.
+            self._forget(request)
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Tuple[str, int]) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._forget(request)
+
+    def _forget(self, request: Any) -> None:
+        with self._open_lock:
+            self._open.pop(request, None)
+
+    def allow_seconds(self, request: Any, seconds: float) -> None:
+        """Give an open connection this long from now."""
+        with self._open_lock:
+            if request in self._open:
+                self._open[request] = time.monotonic() + seconds
+
+    def service_actions(self) -> None:
+        """Cut off the connections whose time is up; serve_forever() calls this at every look."""
+        now = time.monotonic()
+        with self._open_lock:
+            late = [request for request, until in self._open.items() if until <= now]
+        for request in late:
+            with contextlib.suppress(OSError):  # It may just have ended by itself.
+                request.shutdown(socket.SHUT_RDWR)  # Wakes its thread, which then closes it.
 
     def touch(self) -> None:
         with self._activity_lock:
@@ -1211,8 +1270,31 @@ class DashboardServer(ThreadingHTTPServer):
 
 class DashboardRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    timeout = CONNECTION_TIMEOUT_SEC
+    timeout = CONNECTION_SEC
     server: DashboardServer
+
+    def handle(self) -> None:
+        """Answer one request per connection, so that none is held open between two."""
+        self.answered = False
+        self.until = time.monotonic() + CONNECTION_SEC
+        with contextlib.suppress(ConnectionError, TimeoutError):  # The other side left, or its time is up.
+            self.handle_one_request()
+
+    @contextlib.contextmanager
+    def _turn(self) -> Iterator[None]:
+        """Wait for one of the few places for requests that take memory and time."""
+        if not self.server.turns.acquire(timeout=TURN_WAIT_SEC):
+            raise Busy("FocusGuard is busy. Try again in a moment.")
+        try:
+            yield
+        finally:
+            self.server.turns.release()
+
+    def _store_to_read(self) -> ActivityStore:
+        """The history, for no longer than the connection lasts: nobody waits for the answer after that."""
+        store = ActivityStore()
+        store.conn.set_progress_handler(lambda: time.monotonic() > self.until, 10_000)
+        return store
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         # Quiet by default to avoid spamming journal/stderr
@@ -1239,6 +1321,16 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         port = self.server.port
         return origin.strip().lower() in {f"http://{host}:{port}" for host in ("127.0.0.1", "localhost", "[::1]")}
 
+    def _send_head(self, status: int, length: int, content_type: str, extra_headers: Optional[Dict[str, str]] = None) -> None:
+        self.answered = True
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        for k, v in {**PAGE_HEADERS, **(extra_headers or {})}.items():
+            self.send_header(k, v)
+        self.send_header("Connection", "close")
+        self.end_headers()
+
     def _send_bytes(
         self,
         status: int,
@@ -1246,14 +1338,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         content_type: str,
         extra_headers: Optional[Dict[str, str]] = None,
     ) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        for k, v in {**PAGE_HEADERS, **(extra_headers or {})}.items():
-            self.send_header(k, v)
-        if self.close_connection:
-            self.send_header("Connection", "close")
-        self.end_headers()
+        self._send_head(status, len(body), content_type, extra_headers)
         if body:
             self.wfile.write(body)
 
@@ -1267,9 +1352,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _send_error_json(self, status: int, message: str) -> None:
-        # Part of the body may be unread, and must not be taken for the next request:
-        # a site could hide one in there that looks like it comes from this computer.
-        self.close_connection = True
+        # Part of the body may be unread. It is never taken for the next request, as handle() reads
+        # only one: a site could hide one in there that looks like it comes from this computer.
+        if self.answered:
+            return  # Too late to say so; hanging up early shows that something is missing.
         self._send_json({"ok": False, "error": message}, status=status)
 
     def _read_json_body(self) -> Tuple[Optional[Any], Optional[Tuple[int, str]]]:
@@ -1321,17 +1407,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 ensure_config()  # Reads the labels in use, as they may have changed since.
                 self._send_json(activity_list(load_omarchy_theme()))
                 return
-            if path == "/api/apps":
-                self._handle_apps()
-                return
-            if path == "/api/overview":
-                self._handle_overview(qs)
-                return
-            if path == "/api/insights":
-                self._handle_insights(qs)
-                return
-            if path == "/api/coach":
-                self._handle_coach(qs)
+            heavy = {
+                "/api/apps": lambda qs: self._handle_apps(),
+                "/api/overview": self._handle_overview,
+                "/api/insights": self._handle_insights,
+                "/api/coach": self._handle_coach,
+            }.get(path)
+            if heavy is not None:
+                with self._turn():
+                    heavy(qs)
                 return
             if path == "/api/config":
                 config = ensure_config()
@@ -1353,6 +1437,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.NOT_FOUND, f"Not found: {path}")
         except ValueError as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+        except (ConnectionError, TimeoutError):
+            raise  # Nobody to tell: see handle().
+        except Busy as exc:
+            self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
         except Exception as exc:  # pragma: no cover - defensive API error boundary
             self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, f"Internal error: {exc}")
 
@@ -1391,20 +1479,16 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": focusguard_sound.play(name, volume, profile)})
                 return
             ensure_config()  # Reads the labels in use, as they may have changed since.
-            if path == "/api/ml/teach":
-                self._handle_ml_teach(body)
-                return
-            if path == "/api/ml/test":
-                self._handle_ml_test(body)
-                return
-            if path == "/api/ml/settings":
-                self._handle_ml_settings(body)
-                return
-            if path == "/api/ml/reset":
-                self._handle_ml_reset()
-                return
-            if path == "/api/data/clear":
-                self._handle_data_clear(body)
+            heavy = {
+                "/api/ml/teach": self._handle_ml_teach,
+                "/api/ml/test": self._handle_ml_test,
+                "/api/ml/settings": self._handle_ml_settings,
+                "/api/ml/reset": lambda body: self._handle_ml_reset(),
+                "/api/data/clear": self._handle_data_clear,
+            }.get(path)
+            if heavy is not None:
+                with self._turn():
+                    heavy(body)
                 return
             if path == "/api/config":
                 self._handle_config_save(body)
@@ -1412,6 +1496,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.NOT_FOUND, f"Not found: {path}")
         except ValueError as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+        except (ConnectionError, TimeoutError):
+            raise  # Nobody to tell: see handle().
+        except Busy as exc:
+            self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
         except Exception as exc:  # pragma: no cover - defensive API error boundary
             self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, f"Internal error: {exc}")
 
@@ -1449,7 +1537,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         daily_days = 30 if range_name == "month" else 7
         names = app_names(fresh=True)
 
-        with ActivityStore() as store:
+        with self._store_to_read() as store:
             ml = _make_ml(store)
             summary = store.query_summary(start_ts, end_ts)
             day_summary = summary if range_name == "today" else store.query_summary(day_start, day_end)
@@ -1483,7 +1571,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         """Every app seen lately, to choose from when making a rule, and the apps the user labelled."""
         cfg = ensure_config()
         names = app_names()
-        with ActivityStore() as store:
+        with self._store_to_read() as store:
             seen = [r[0] for r in store.conn.execute(
                 "SELECT app FROM spans WHERE is_afk = 0 AND app != '' GROUP BY app ORDER BY SUM(end_ts - start_ts) DESC LIMIT 200"
             )]
@@ -1507,7 +1595,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_coach(self, qs: Dict[str, List[str]]) -> None:
         days = self._days_param(qs)
-        with ActivityStore() as store:
+        with self._store_to_read() as store:
             result = store.query_coach(days)
         self._send_json(result)
 
@@ -1517,7 +1605,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         cfg = ensure_config()
         ml_cfg = cfg.get("ml") if isinstance(cfg.get("ml"), dict) else None
 
-        with ActivityStore() as store:
+        with self._store_to_read() as store:
             ml = _make_ml(store)
             if hasattr(store, "query_insights"):
                 result = store.query_insights(
@@ -1819,24 +1907,32 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         filename = f"focusguard-{range_name}-{stamp}.{ext}"
         content_type = "application/json; charset=utf-8" if fmt == "aw-json" else "text/csv; charset=utf-8"
 
-        with tempfile.TemporaryDirectory(prefix="focusguard-export-") as tmpdir:
-            out_path = Path(tmpdir) / filename
-            with ActivityStore() as store:
+        if not self.server.export_lock.acquire(timeout=EXPORT_WAIT_SEC):
+            raise Busy("Another export is still being made. Try again in a moment.")
+        try:
+            self.server.allow_seconds(self.connection, EXPORT_SEC)
+            self.until = time.monotonic() + EXPORT_SEC
+            # A file without a name, beside the history: on disk, private, and gone by itself.
+            with self._store_to_read() as store, tempfile.TemporaryFile(dir=store.db_path.parent) as spool:
+                text = io.TextIOWrapper(spool, encoding="utf-8", newline="")
                 if fmt == "aw-json":
-                    store.export_aw_json(start_ts, end_ts, out_path)
+                    store.write_aw_json(start_ts, end_ts, text)
                 else:
-                    store.export_csv(start_ts, end_ts, out_path)
-            payload = out_path.read_bytes()
-
-        self._send_bytes(
-            HTTPStatus.OK,
-            payload,
-            content_type,
-            extra_headers={
-                "Content-Disposition": f'attachment; filename="{filename}"',
-                "Cache-Control": "no-store",
-            },
-        )
+                    store.write_csv(start_ts, end_ts, text)
+                text.detach()  # Writes the rest, and leaves the file open.
+                length = spool.tell()
+                spool.seek(0)
+                self._send_head(
+                    HTTPStatus.OK,
+                    length,
+                    content_type,
+                    {"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
+                )
+                while part := spool.read(EXPORT_PART_BYTES):
+                    self.server.touch()  # A download goes on when the page is closed.
+                    self.wfile.write(part)
+        finally:
+            self.server.export_lock.release()
 
 
 def _health_check(port: int, timeout: float = 0.4) -> bool:

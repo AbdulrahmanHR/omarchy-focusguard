@@ -55,6 +55,7 @@ from focusguard_core import (  # noqa: E402
     range_bounds,
     read_label,
     opens_private_window,
+    MAX_TITLE,
     redact_title_if_private,
     rule_matches,
     save_config,
@@ -1781,7 +1782,7 @@ class FocusGuardDaemon:
         else:
             title_to_check = title
         redacted, was_redacted = redact_title_if_private(app, title_to_check, self.config)
-        return redacted if was_redacted else title
+        return redacted if was_redacted else title[:MAX_TITLE]
 
     def _redact_current(self) -> None:
         """Apply a changed privacy setting to the windows already being tracked."""

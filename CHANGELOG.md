@@ -5,6 +5,19 @@ All notable changes to FocusGuard will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.6] - 2027-01-02
+
+### Security
+- The Dashboard's server answers 16 connections at once at most, one request on each, and cuts a connection off after a minute (an export after ten). Besides one export, two requests at most work on the history at once, and reading stops when that time is up.
+- Exports are always readable only by you, also when they replace a file that others could read.
+- *Delete today* now also overwrites the deleted titles in the files of the database, where they used to stay for a while.
+- Titles are kept to 1000 characters, and a title full of spaces no longer takes long to recognise.
+
+### Fixed
+- Saving a long history no longer needs memory for all of it: exports are written and sent piece by piece, one download at a time, and up to 512 MB. A larger one is refused. An earlier export with the same name stays if the new one fails.
+- Looking at a month with very many different titles needs far less memory.
+- Labelling a page on a day with very many titles no longer keeps the tracker from saving, which could restart it.
+
 ## [1.8.5] - 2026-12-31
 
 ### Changed

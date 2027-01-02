@@ -49,14 +49,15 @@ _BROWSER_RE = re.compile(
     r"|epiphany|qutebrowser|waterfox|palemoon|torbrowser|tor)([.\-_ ].*)?$",
     re.IGNORECASE,
 )
+# Spaces are matched from the first one on only, or a long row of them takes very long.
 _SUFFIX_RE = re.compile(
-    r"\s+[-—–|]\s+(brave|chromium|google chrome|mozilla firefox|firefox|vivaldi|opera|librewolf|zen browser"
+    r"(?<!\s)\s+[-—–|]\s+(brave|chromium|google chrome|mozilla firefox|firefox|vivaldi|opera|librewolf|zen browser"
     r"|microsoft\W*edge|youtube|google search|google'da ara|بحث google)\s*$",
     re.IGNORECASE,
 )
 _READ_ONLY_FILE_RE = re.compile(r"(?i)\.(pdf|epub|djvu)\b")
 _LOG_IN_RE = re.compile(r"(?i)\b(log|sign) ?(in|out)\b")
-_PARTS_RE = re.compile(r"\s+[-—–|·:]\s+")
+_PARTS_RE = re.compile(r"(?<!\s)\s+[-—–|·:]\s+")
 _SITE_WEIGHT = 1.5
 _COUNTER_RE = re.compile(r"^\s*(\(\d+\+?\)|[^\w\s(\[\"'«]+)\s*")
 _STOPWORDS = frozenset(

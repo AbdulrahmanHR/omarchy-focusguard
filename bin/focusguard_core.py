@@ -36,6 +36,8 @@ CONFIG_PATH = CONFIG_DIR / "config.json"
 DATA_DIR = Path.home() / ".local" / "share" / "focusguard"
 DB_PATH = DATA_DIR / "activity.db"
 EXPORTS_DIR = DATA_DIR / "exports"
+MAX_TITLE = 1000  # Characters. A page can make its title as long as it likes.
+MAX_EXPORT_BYTES = 512 * 1024 * 1024  # Many years of history.
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "default-config.json"
 
 VALID_GROUPS = ("work", "play", "neutral")
@@ -97,12 +99,12 @@ def redact_title_if_private(
     title: str,
     config: Optional[Dict[str, Any]],
 ) -> Tuple[str, bool]:
-    """Redact title to PRIVATE_WINDOW_TITLE when private-window redaction is enabled."""
+    """Redact title to PRIVATE_WINDOW_TITLE when private-window redaction is enabled, and keep others to MAX_TITLE."""
     priv = (config or {}).get("privacy")
     redact_enabled = True if not isinstance(priv, dict) else bool(priv.get("redactPrivateWindows", True))
     if redact_enabled and is_private_window(app, title):
         return PRIVATE_WINDOW_TITLE, True
-    return title, False
+    return title[:MAX_TITLE], False
 
 
 def normalize_group(group: Optional[str]) -> Optional[str]:
@@ -1289,10 +1291,25 @@ class LimitEvaluator:
         return cand["should_close"], cand["closes"] and cand["status"] == "warn", cls._SEVERITY[cand["status"]], -left
 
 
-def _open_private(path: Path, newline: Optional[str] = None) -> Any:
-    """Open an export for writing; a new one can be read by the user only."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return open(path, "w", encoding="utf-8", newline=newline, opener=lambda name, flags: os.open(name, flags, 0o600))
+class ExportTooLarge(ValueError):
+    """An export would pass MAX_EXPORT_BYTES."""
+
+    def __init__(self) -> None:
+        super().__init__(f"This export is larger than {MAX_EXPORT_BYTES // (1024 * 1024)} MB. Choose a shorter time.")
+
+
+class _CappedText:
+    """Passes text on to a file until it has had MAX_EXPORT_BYTES."""
+
+    def __init__(self, fh: Any) -> None:
+        self._fh = fh
+        self._left = MAX_EXPORT_BYTES
+
+    def write(self, text: str) -> int:
+        self._left -= len(text.encode("utf-8", "surrogatepass"))
+        if self._left < 0:
+            raise ExportTooLarge()
+        return self._fh.write(text)
 
 
 def _csv_text(text: str) -> str:
@@ -1456,12 +1473,13 @@ class ActivityStore:
         self._conn.commit()
         return True
 
-    def _fetch_clamped_spans(self, start_ts: float, end_ts: float) -> List[sqlite3.Row]:
+    def _spans_between(self, start_ts: float, end_ts: float) -> Iterator[sqlite3.Row]:
+        """The spans that touch this time, read one by one: a long history never has to fit in memory."""
         return self._conn.execute(
             "SELECT start_ts, end_ts, app, title, category, group_name, is_afk, override_group, activity "
             "FROM spans WHERE end_ts > ? AND start_ts < ? ORDER BY start_ts ASC",
             (float(start_ts), float(end_ts)),
-        ).fetchall()
+        )
 
     def query_summary(self, start_ts: float, end_ts: float) -> Dict[str, Any]:
         rows = self._conn.execute(
@@ -1633,7 +1651,7 @@ class ActivityStore:
             "SELECT start_ts, end_ts, group_name FROM spans "
             "WHERE is_afk = 0 AND end_ts > ? AND start_ts < ?",
             (float(start_ts), float(end_ts)),
-        ).fetchall()
+        )
 
         for row in rows:
             s = max(float(row["start_ts"]), float(start_ts))
@@ -1679,7 +1697,7 @@ class ActivityStore:
             ORDER BY start_ts ASC
             """,
             (float(start_ts), float(end_ts)),
-        ).fetchall()
+        )
         out: List[Dict[str, Any]] = []
         for row in rows:
             s = max(float(row["start_ts"]), float(start_ts))
@@ -1800,7 +1818,7 @@ class ActivityStore:
             )
 
         # 2. Distraction triggers (work -> play transitions) & 3. Focus streaks
-        rows = self._fetch_clamped_spans(start_ts, end_ts)
+        rows = self._spans_between(start_ts, end_ts)
         trigger_counts: Dict[Tuple[str, str, str], int] = {}
         prev_non_afk: Optional[Tuple[str, float]] = None
 
@@ -2032,9 +2050,10 @@ class ActivityStore:
             + (" AND app = ? AND title = ?" if window else ""),
             (float(since_ts), float(until_ts), PRIVATE_WINDOW_TITLE, *(window or ())),
         ).fetchall()
+        # Decided before anything is written: the tracker cannot store while this transaction is open.
+        decided = [(row, classifier.decide(row["app"], row["title"], ml_model=ml_model, ml_config=ml_config)) for row in rows]
         changed = 0
-        for row in rows:
-            d = classifier.decide(row["app"], row["title"], ml_model=ml_model, ml_config=ml_config)
+        for row, d in decided:
             if (d["category"], d["group"], d["activity"]) == (row["category"], row["group_name"], row["activity"]):
                 continue
             changed += self._conn.execute(
@@ -2132,12 +2151,14 @@ class ActivityStore:
 
     def clear_history(self, scope: str = "all", now_ts: Optional[float] = None) -> int:
         """Delete activity spans for 'today' or 'all'. Returns deleted row count."""
+        self._conn.execute("PRAGMA secure_delete = ON")  # Overwrites the titles in the file, too.
         if scope == "today":
             day_start, _ = local_day_bounds(now_ts)
             cur = self._conn.execute("DELETE FROM spans WHERE end_ts > ?", (float(day_start),))
             self._conn.execute("DELETE FROM coach_sessions WHERE start_ts >= ?", (float(day_start),))
             self._conn.execute("DELETE FROM coach_prompts WHERE ts >= ?", (float(day_start),))
             self._conn.commit()
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             return int(cur.rowcount)
         if scope == "all":
             cur = self._conn.execute("DELETE FROM spans")
@@ -2175,108 +2196,127 @@ class ActivityStore:
 
     def export_aw_json(self, start_ts: float, end_ts: float, out_path: Union[str, Path]) -> Path:
         """Export activity in ActivityWatch bucket JSON format (window + afk buckets)."""
-        out = Path(out_path)
+        return self._export(self.write_aw_json, start_ts, end_ts, Path(out_path))
+
+    def export_csv(self, start_ts: float, end_ts: float, out_path: Union[str, Path]) -> Path:
+        """Export activity spans as CSV."""
+        return self._export(self.write_csv, start_ts, end_ts, Path(out_path))
+
+    @staticmethod
+    def _export(write: Callable[[float, float, Any], None], start_ts: float, end_ts: float, out: Path) -> Path:
+        """Write beside the file and then take its place, so that an earlier export stays if this one fails."""
+        if out.exists() and not out.is_file():  # Such as a pipe.
+            with open(out, "w", encoding="utf-8", newline="") as fh:
+                write(start_ts, end_ts, fh)
+            return out
+        target = out.resolve()
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".focusguard-", suffix=".tmp", dir=target.parent)  # Only the user can read it.
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+                write(start_ts, end_ts, fh)
+            os.replace(tmp_name, target)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_name)
+            raise
+        return out
+
+    @contextlib.contextmanager
+    def _one_moment(self) -> Iterator[None]:
+        """Everything read in here is from the same moment, whatever is stored meanwhile."""
+        if self._conn.in_transaction:
+            yield
+            return
+        self._conn.execute("BEGIN")
+        try:
+            yield
+        finally:
+            self._conn.rollback()
+
+    def write_aw_json(self, start_ts: float, end_ts: float, fh: Any) -> None:
+        """Write the ActivityWatch JSON to a text file, event by event, up to MAX_EXPORT_BYTES."""
         hostname = socket.gethostname()
         created = _dt.datetime.now(_dt.timezone.utc).isoformat()
-        rows = self._fetch_clamped_spans(start_ts, end_ts)
 
-        window_events: List[Dict[str, Any]] = []
-        afk_events: List[Dict[str, Any]] = []
+        def events(windows: bool) -> Iterator[Dict[str, Any]]:
+            for row in self._spans_between(start_ts, end_ts):
+                s = max(float(row["start_ts"]), float(start_ts))
+                e = min(float(row["end_ts"]), float(end_ts))
+                dur = round(e - s, 3)
+                if dur <= 0 or (windows and row["is_afk"]):
+                    continue
+                yield {
+                    "timestamp": _dt.datetime.fromtimestamp(s, tz=_dt.timezone.utc).isoformat(),
+                    "duration": dur,
+                    "data": {
+                        "app": row["app"],
+                        "title": row["title"],
+                        "category": row["category"],
+                        "group": row["group_name"],
+                    } if windows else {"status": "afk" if row["is_afk"] else "not-afk"},
+                }
 
-        for row in rows:
+        buckets = {
+            f"{name}_{hostname}": {
+                "id": f"{name}_{hostname}",
+                "type": kind,
+                "client": "focusguard",
+                "hostname": hostname,
+                "created": created,
+                "events": [],
+            }
+            for name, kind in (("aw-watcher-window", "currentwindow"), ("aw-watcher-afk", "afkstatus"))
+        }
+        # The frame is written around the events, as they may be too many to hold at once.
+        empty = '"events": []'
+        before, between, after = json.dumps({"buckets": buckets}, indent=2, ensure_ascii=False).split(empty)
+        out = _CappedText(fh)
+        with self._one_moment():
+            for frame, windows in ((before, True), (between, False)):
+                out.write(frame + empty[:-1])
+                lead = ""
+                for event in events(windows):
+                    text = json.dumps(event, indent=2, ensure_ascii=False)
+                    out.write(f"{lead}\n{text}".replace("\n", "\n" + " " * 8))
+                    lead = ","
+                out.write("\n" + " " * 6 + "]" if lead else "]")
+        out.write(after + "\n")
+
+    def write_csv(self, start_ts: float, end_ts: float, fh: Any) -> None:
+        """Write the spans as CSV to a text file opened with newline="", up to MAX_EXPORT_BYTES."""
+        writer = csv.writer(_CappedText(fh))
+        writer.writerow(
+            [
+                "start_iso",
+                "end_iso",
+                "duration_sec",
+                "app",
+                "title",
+                "category",
+                "group",
+                "activity",
+                "is_afk",
+                "override_group",
+            ]
+        )
+        for row in self._spans_between(start_ts, end_ts):
             s = max(float(row["start_ts"]), float(start_ts))
             e = min(float(row["end_ts"]), float(end_ts))
             dur = round(e - s, 3)
             if dur <= 0:
                 continue
-            ts_iso = _dt.datetime.fromtimestamp(s, tz=_dt.timezone.utc).isoformat()
-            afk_events.append(
-                {
-                    "timestamp": ts_iso,
-                    "duration": dur,
-                    "data": {"status": "afk" if row["is_afk"] else "not-afk"},
-                }
-            )
-            if not row["is_afk"]:
-                window_events.append(
-                    {
-                        "timestamp": ts_iso,
-                        "duration": dur,
-                        "data": {
-                            "app": row["app"],
-                            "title": row["title"],
-                            "category": row["category"],
-                            "group": row["group_name"],
-                        },
-                    }
-                )
-
-        win_bucket_id = f"aw-watcher-window_{hostname}"
-        afk_bucket_id = f"aw-watcher-afk_{hostname}"
-        payload = {
-            "buckets": {
-                win_bucket_id: {
-                    "id": win_bucket_id,
-                    "type": "currentwindow",
-                    "client": "focusguard",
-                    "hostname": hostname,
-                    "created": created,
-                    "events": window_events,
-                },
-                afk_bucket_id: {
-                    "id": afk_bucket_id,
-                    "type": "afkstatus",
-                    "client": "focusguard",
-                    "hostname": hostname,
-                    "created": created,
-                    "events": afk_events,
-                },
-            }
-        }
-        with _open_private(out) as fh:
-            json.dump(payload, fh, indent=2, ensure_ascii=False)
-            fh.write("\n")
-        return out
-
-    def export_csv(self, start_ts: float, end_ts: float, out_path: Union[str, Path]) -> Path:
-        """Export activity spans as CSV."""
-        out = Path(out_path)
-        rows = self._fetch_clamped_spans(start_ts, end_ts)
-
-        with _open_private(out, newline="") as fh:
-            writer = csv.writer(fh)
             writer.writerow(
                 [
-                    "start_iso",
-                    "end_iso",
-                    "duration_sec",
-                    "app",
-                    "title",
-                    "category",
-                    "group",
-                    "activity",
-                    "is_afk",
-                    "override_group",
+                    _dt.datetime.fromtimestamp(s, tz=_dt.timezone.utc).isoformat(),
+                    _dt.datetime.fromtimestamp(e, tz=_dt.timezone.utc).isoformat(),
+                    dur,
+                    _csv_text(row["app"]),
+                    _csv_text(row["title"]),
+                    _csv_text(row["category"]),
+                    row["group_name"],
+                    _csv_text(labels().text(shown_activity(row["activity"], row["group_name"]))),
+                    bool(row["is_afk"]),
+                    row["override_group"] or "",
                 ]
             )
-            for row in rows:
-                s = max(float(row["start_ts"]), float(start_ts))
-                e = min(float(row["end_ts"]), float(end_ts))
-                dur = round(e - s, 3)
-                if dur <= 0:
-                    continue
-                writer.writerow(
-                    [
-                        _dt.datetime.fromtimestamp(s, tz=_dt.timezone.utc).isoformat(),
-                        _dt.datetime.fromtimestamp(e, tz=_dt.timezone.utc).isoformat(),
-                        dur,
-                        _csv_text(row["app"]),
-                        _csv_text(row["title"]),
-                        _csv_text(row["category"]),
-                        row["group_name"],
-                        _csv_text(labels().text(shown_activity(row["activity"], row["group_name"]))),
-                        bool(row["is_afk"]),
-                        row["override_group"] or "",
-                    ]
-                )
-        return out

@@ -10,9 +10,11 @@ import json
 import sqlite3
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -52,6 +54,7 @@ from focusguard_core import (  # noqa: E402
     rule_matches,
     save_config,
 )
+import focusguard_ml  # noqa: E402
 from focusguard_ml import PersonalClassifier, extract_features  # noqa: E402
 
 
@@ -234,6 +237,109 @@ class TestActivityStore(unittest.TestCase):
             self.store.record_span(i * 60.0, i * 60.0 + 50, "brave", title, "Uncategorized", "neutral", False)
         with self.store.export_csv(0, 9000, Path(self.tmp.name) / "o.csv").open(encoding="utf-8", newline="") as fh:
             self.assertEqual([row["title"] for row in csv.DictReader(fh)], ["'" + t for t in titles[:-1]] + [titles[-1]])
+
+    def fill(self, count: int) -> None:
+        self.store.conn.executemany(
+            "INSERT INTO spans (start_ts, end_ts, app, title, category, group_name, is_afk) VALUES (?, ?, 'code', ?, 'Work > Coding', 'work', ?)",
+            ((i * 10.0, i * 10.0 + 9, f"File {i} " + "x" * 200, i % 5 == 0) for i in range(count)),
+        )
+        self.store.conn.commit()
+
+    def test_a_json_export_looks_like_json_dump_wrote_it(self) -> None:
+        """It is written piece by piece, and holds odd titles and empty lists too."""
+        out = Path(self.tmp.name) / "o.json"
+        odd = ('"events": []', "two\nlines \\n", "قرآن \u2028 😀", "")
+        for count in range(len(odd) + 1):
+            for afk in (True, False):
+                with self.subTest(count=count, afk=afk):
+                    self.store.clear_history()
+                    for i, title in enumerate(odd[:count]):
+                        self.store.record_span(i * 60.0, i * 60.0 + 50, f"app{i}", title, "Uncategorized", "neutral", afk and i % 2 == 0)
+                    text = self.store.export_aw_json(0, 9000, out).read_text(encoding="utf-8")
+                    data = json.loads(text)
+                    self.assertEqual(text, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+                    windows, presence = (b["events"] for b in data["buckets"].values())
+                    self.assertEqual(len(presence), count)
+                    self.assertEqual([e["data"]["title"] for e in windows], [t for i, t in enumerate(odd[:count]) if not (afk and i % 2 == 0)])
+
+    def test_an_export_never_holds_the_history_in_memory(self) -> None:
+        self.fill(20000)
+        out = Path(self.tmp.name) / "o"
+        for export in (self.store.export_csv, self.store.export_aw_json):
+            with self.subTest(export.__name__):
+                tracemalloc.start()
+                try:
+                    export(0, 1e9, out)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertGreater(out.stat().st_size, 5_000_000)
+                self.assertLess(peak, 500_000)
+
+    def test_an_export_has_a_largest_size(self) -> None:
+        self.fill(200)
+        out = Path(self.tmp.name) / "o"
+        for export in (self.store.export_csv, self.store.export_aw_json):
+            with self.subTest(export.__name__):
+                size = export(0, 1e9, out).stat().st_size
+                with mock.patch.object(focusguard_core, "MAX_EXPORT_BYTES", size):
+                    self.assertEqual(export(0, 1e9, out).stat().st_size, size)
+                with mock.patch.object(focusguard_core, "MAX_EXPORT_BYTES", size - 1):
+                    with self.assertRaisesRegex(ValueError, "Choose a shorter time"):
+                        export(0, 1e9, out)
+                self.assertEqual(out.stat().st_size, size, "the earlier export stays")
+                self.assertEqual([p for p in out.parent.iterdir() if p.name.startswith(".focusguard-")], [])
+                self.assertFalse(self.store.conn.in_transaction)
+
+    def test_an_export_is_private_and_goes_where_it_is_told(self) -> None:
+        self.fill(3)
+        here = Path(self.tmp.name)
+        (here / "open.csv").write_text("before")
+        (here / "open.csv").chmod(0o644)
+        (here / "link.csv").symlink_to(here / "open.csv")
+        self.assertEqual(self.store.export_csv(0, 9000, here / "link.csv"), here / "link.csv")
+        self.assertTrue((here / "link.csv").is_symlink())
+        self.assertEqual((here / "open.csv").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len((here / "open.csv").read_text().splitlines()), 4)
+        os.mkfifo(here / "pipe")
+        reader = subprocess.Popen(["cat", here / "pipe"], stdout=subprocess.PIPE)
+        self.store.export_csv(0, 9000, here / "pipe")
+        self.assertEqual(reader.communicate(timeout=5)[0], (here / "open.csv").read_bytes())
+
+    def test_deleted_titles_are_gone_from_the_files(self) -> None:
+        now = time.time()
+        for scope in ("today", "all"):
+            with self.subTest(scope):
+                for i in range(200):
+                    self.store.record_span(now - 1 - i / 1000, now - i / 1000, "brave", f"Secret {i} " + "y" * 300, "Uncategorized", "neutral", False)
+                self.store.clear_history(scope)
+                for end in ("", "-wal"):
+                    self.assertNotIn(b"Secret", Path(f"{self.db_path}{end}").read_bytes())
+
+    def test_a_title_cannot_be_endless(self) -> None:
+        for space in (" ", "\u00a0", "\t"):
+            title = "Video" + space * 200_000 + "- YouTube"
+            kept, private = focusguard_core.redact_title_if_private("brave", title, None)
+            self.assertEqual((len(kept), private), (focusguard_core.MAX_TITLE, False))
+            began = time.perf_counter()
+            self.assertIn("video", focusguard_ml.clean_title(title).lower())
+            focusguard_ml.PersonalClassifier(self.store.conn).judge("brave", title)
+            self.assertLess(time.perf_counter() - began, 2, "stored titles may be longer")
+
+    def test_both_lists_of_a_json_export_are_from_the_same_moment(self) -> None:
+        self.fill(3)
+        out, dumps, other = Path(self.tmp.name) / "o.json", json.dumps, ActivityStore(self.db_path)
+        self.addCleanup(other.close)
+
+        def store_meanwhile(event, **how):
+            if "timestamp" in event:
+                other.record_span(500.0, 560.0, "brave", "Later", "Uncategorized", "neutral", False)
+            return dumps(event, **how)
+
+        with mock.patch.object(focusguard_core.json, "dumps", side_effect=store_meanwhile):
+            self.store.export_aw_json(0, 9000, out)
+        windows, presence = (b["events"] for b in json.loads(out.read_text())["buckets"].values())
+        self.assertEqual((len(windows), len(presence)), (2, 3))
 
     def test_queries_and_exports(self) -> None:
         day_start = dt.datetime(2026, 5, 10, 9, 0, 0).timestamp()
@@ -2957,6 +3063,8 @@ class TestPrivateWindowRedaction(unittest.TestCase):
                 self.assertNotIn("pp", daemon.private_windows)
                 answers["ok"] = True
                 self.assertEqual(daemon._redact("brave-browser", "Secret - Brave", "pp"), PRIVATE_WINDOW_TITLE)
+                endless = "x" * 5000
+                self.assertEqual(daemon._redact("brave-browser", endless, "ll"), endless[:focusguard_core.MAX_TITLE])
                 # Turning the setting on hides the title already on screen.
                 daemon.active_app, daemon.active_title, daemon.active_address = "brave-browser", "Secret - Brave", "pp"
                 daemon._redact_current()

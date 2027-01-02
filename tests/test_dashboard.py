@@ -18,6 +18,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1310,6 +1312,194 @@ class TestServer(TempDirCase):
         for owner in (os.getuid() + 1, None):
             with mock.patch.object(self.dash, "_socket_owner", return_value=owner):
                 self.assertEqual(self.raw(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"), b"")
+
+    def open_connections(self, count: int) -> list:
+        conns = [socket.create_connection(("127.0.0.1", self.server.port), timeout=5) for _ in range(count)]
+        for conn in conns:
+            self.addCleanup(conn.close)
+        return conns
+
+    def wait_until(self, check) -> None:
+        until = time.monotonic() + 5
+        while not check():
+            self.assertLess(time.monotonic(), until, "waited too long")
+            time.sleep(0.005)
+
+    def test_only_so_many_connections_get_a_thread(self) -> None:
+        most = self.dash.MAX_CONNECTIONS
+        conns = self.open_connections(most)
+        self.wait_until(lambda: len(self.server._open) == most)
+        threads = threading.active_count()
+        for extra in self.open_connections(20):
+            with contextlib.suppress(ConnectionResetError):
+                self.assertEqual(extra.recv(100), b"", "one too many is closed at once")
+        self.assertEqual((len(self.server._open), threading.active_count()), (most, threads))
+        for conn in conns:
+            conn.close()
+        self.wait_until(lambda: not self.server._open)
+        self.assertEqual(self.request("GET", "/api/health")[0], 200)
+
+    def test_a_connection_cannot_be_kept_open(self) -> None:
+        """Neither by silence nor by sending a byte now and then, in the head or in the body."""
+        with mock.patch.object(self.dash, "CONNECTION_SEC", 0.4):
+            began = time.monotonic()
+            silent, head, body = conns = self.open_connections(3)
+            head.sendall(b"GET /api/health HTTP/1.1\r\nX: ")
+            body.sendall(b"POST /api/heartbeat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000\r\n\r\n")
+            self.wait_until(lambda: len(self.server._open) == 3)
+            while self.server._open:
+                self.assertLess(time.monotonic() - began, 4)
+                for conn in (head, body):
+                    with contextlib.suppress(OSError):
+                        conn.sendall(b"1")
+                time.sleep(0.02)
+        self.assertGreaterEqual(time.monotonic() - began, 0.4)
+        self.assertEqual(self.request("GET", "/api/health")[0], 200)
+
+    def test_one_answer_per_connection(self) -> None:
+        ask = b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        out = self.raw(ask + ask)
+        self.assertEqual(out.count(b"HTTP/1.1 "), 1)
+        self.assertIn(b"Connection: close", out)
+
+    def download(self, query: str):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("GET", f"/api/export?range=all&{query}")
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+
+    def fill(self, count: int) -> None:
+        with ActivityStore(self.db_path) as store:
+            store.conn.executemany(
+                "INSERT INTO spans (start_ts, end_ts, app, title, category, group_name) VALUES (?, ?, 'code', ?, 'Work > Coding', 'work')",
+                ((i * 10.0, i * 10.0 + 9, f"File {i} قرآن " + "x" * 200) for i in range(count)),
+            )
+            store.conn.commit()
+
+    def test_a_download_is_whole_and_never_held_in_memory(self) -> None:
+        ensure_config(self.cfg_path, DEFAULTS)
+        self.fill(20000)
+        before = set(self.dir.iterdir())
+        for fmt in ("csv", "aw-json"):
+            with self.subTest(fmt):
+                largest = []
+                send = self.dash.DashboardRequestHandler._send_head
+
+                def head(handler, *args, **kwargs):
+                    largest.append(tracemalloc.get_traced_memory()[1])
+                    send(handler, *args, **kwargs)
+
+                tracemalloc.start()
+                try:
+                    with mock.patch.object(self.dash.DashboardRequestHandler, "_send_head", head):
+                        status, data = self.download(f"format={fmt}")
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(status, 200)
+                self.assertLess(largest[0], 2_000_000)
+                self.assertGreater(len(data), 5_000_000)
+                with ActivityStore(self.db_path) as store:
+                    saved = (store.export_csv if fmt == "csv" else store.export_aw_json)(0, 1e10, self.dir / "o").read_bytes()
+                (self.dir / "o").unlink()
+                if fmt == "csv":
+                    self.assertEqual(data, saved)
+                else:  # Made at another moment, which it names.
+                    drop = lambda raw: [line for line in raw.splitlines() if b'"created"' not in line]
+                    self.assertEqual(drop(data), drop(saved))
+        self.assertLessEqual(set(self.dir.iterdir()), before | {self.cfg_path}, "nothing is left behind")
+
+    def test_a_download_that_is_too_large_says_so(self) -> None:
+        ensure_config(self.cfg_path, DEFAULTS)
+        self.fill(50)
+        with mock.patch.object(core, "MAX_EXPORT_BYTES", 1000):
+            for fmt in ("csv", "aw-json"):
+                status, out = self.request("GET", f"/api/export?range=all&format={fmt}")
+                self.assertEqual(status, 400)
+                self.assertIn("Choose a shorter time", out["error"])
+        self.assertEqual(self.download("format=csv")[0], 200)
+
+    def test_one_export_at_a_time(self) -> None:
+        ensure_config(self.cfg_path, DEFAULTS)
+        with mock.patch.object(self.dash, "EXPORT_WAIT_SEC", 0.01), self.server.export_lock:
+            self.assertEqual(self.request("GET", "/api/export")[0], 503)
+        self.assertEqual(self.download("format=csv")[0], 200)
+
+    def test_slow_reads_end_with_their_connection(self) -> None:
+        ensure_config(self.cfg_path, DEFAULTS)
+        self.fill(1000)
+        for path in ("/api/overview?range=month", "/api/insights", "/api/coach", "/api/apps"):
+            with self.subTest(path), mock.patch.object(self.dash, "CONNECTION_SEC", 0.3), mock.patch.object(
+                self.dash, "ActivityStore", side_effect=lambda: self.slow_store()
+            ):
+                conn = self.open_connections(1)[0]
+                began = time.monotonic()
+                conn.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+                with contextlib.suppress(ConnectionResetError):
+                    while conn.recv(65536):
+                        pass
+                self.wait_until(lambda: not self.server._open)
+                self.assertLess(time.monotonic() - began, 3)
+        self.assertEqual(self.request("GET", "/api/overview")[0], 200)
+
+    def slow_store(self):
+        """A history whose first question never ends by itself."""
+        store = ActivityStore(self.db_path)
+        real = store.conn
+
+        class Endless:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def execute(self, *args):
+                real.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) FROM n").fetchone()
+
+        store._conn = Endless()
+        return store
+
+    def test_few_requests_work_on_the_history_at_once(self) -> None:
+        ensure_config(self.cfg_path, DEFAULTS)
+        for _ in range(self.dash.MAX_WORKING):
+            self.assertTrue(self.server.turns.acquire(blocking=False))
+        with mock.patch.object(self.dash, "TURN_WAIT_SEC", 0.01):
+            for ask in (("GET", "/api/insights"), ("GET", "/api/overview"), ("POST", "/api/ml/teach", {"app": "x", "label": "work"})):
+                status, out = self.request(*ask)
+                self.assertEqual((status, out["error"]), (503, "FocusGuard is busy. Try again in a moment."))
+            self.assertEqual(self.request("POST", "/api/heartbeat", {})[0], 200)
+        for _ in range(self.dash.MAX_WORKING):
+            self.server.turns.release()
+        with concurrent.futures.ThreadPoolExecutor(10) as pool:
+            asked = list(pool.map(lambda p: self.request("GET", p)[0], ["/api/overview", "/api/insights", "/api/coach", "/api/apps"] * 3))
+        self.assertEqual(asked, [200] * 12)
+
+    def test_an_error_halfway_is_not_written_into_the_answer(self) -> None:
+        ensure_config(self.cfg_path, DEFAULTS)
+        self.fill(5000)
+        with mock.patch.object(self.server, "touch", side_effect=[None, None, OSError(5, "disk")]):
+            out = self.raw(b"GET /api/export?range=all HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        self.assertEqual(out.count(b"HTTP/1.1 "), 1)
+        self.assertLess(len(out), 200_000)
+
+    def test_many_titles_keep_the_totals_right(self) -> None:
+        now = _dt.datetime.now().timestamp()
+        with ActivityStore(self.db_path) as store:
+            for i in range(30):
+                store.record_span(now - 100 - i * 10, now - 91 - i * 10 + i / 100, "app", "page " + "abcdefghijklmnopqrstuvwxyzABCDEF"[i] * 5, "Uncategorized", "neutral", False)
+            whole = self.dash._query_apps(store, None, {}, 0, now)[0]
+            with mock.patch.object(self.dash, "MAX_PAGES", 10):
+                some = self.dash._query_apps(store, None, {}, 0, now)[0]
+        self.assertEqual((some["seconds"], some["unsortedSec"]), (whole["seconds"], whole["unsortedSec"]))
+        self.assertEqual(some["pages"], whole["pages"][:10])
+
+    def test_a_download_nobody_reads_ends(self) -> None:
+        ensure_config(self.cfg_path, DEFAULTS)
+        self.fill(60000)
+        with mock.patch.object(self.dash, "EXPORT_SEC", 1.5):
+            conn = self.open_connections(1)[0]
+            conn.sendall(b"GET /api/export?range=all HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            self.wait_until(lambda: self.server.export_lock.locked())
+            self.wait_until(lambda: not self.server._open)
+        self.assertFalse(self.server.export_lock.locked())
 
     def test_a_server_of_someone_else_is_not_opened(self) -> None:
         with mock.patch.object(self.server, "verify_request", return_value=True), mock.patch.object(

@@ -360,6 +360,13 @@ class TestGather(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 2.0)
         self.assertEqual((seen["playback"], seen["windows"], seen["inhibitors"]), ([], [{"pid": 0}], None))
 
+    def test_an_answer_without_end_is_dropped(self):
+        seen = presence._ask({"big": ["yes", "[" * 1000], "half": ["sh", "-c", "echo 1; exec sleep 30"], "good": ["echo", "[1]"]},
+                             time.monotonic() + 1.0)
+        self.assertEqual(seen, {"good": [1]})
+        large = {"large": [sys.executable, "-c", "import json; print(json.dumps(['x' * 1000] * 1000))"]}
+        self.assertEqual(presence._ask(large, time.monotonic() + 10), {"large": ["x" * 1000] * 1000})
+
     def test_a_player_that_is_not_running_is_never_asked(self):
         asked = []
 

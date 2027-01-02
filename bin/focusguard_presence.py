@@ -15,6 +15,7 @@ import fcntl
 import json
 import os
 import re
+import select
 import shutil
 import struct
 import subprocess
@@ -32,6 +33,7 @@ LONG_AWAY_SEC = 600.0  # ...but after this long
 LONG_AWAY_LOOK_SEC = 300.0  # only this often
 LOCK_SEC = 0.5  # the lock takes the focus a moment before it is in place
 READ_SEC = 2.0  # all the questions of one look together
+MAX_ANSWER = 4 * 1024 * 1024  # bytes, to one question
 
 SCREENSAVER = "org.omarchy.screensaver"
 _GAME = re.compile(r"^(steam_app_.*|steam_proton|gamescope|.*\.exe|.*\.x86(_64)?|.*retroarch|.*moonlight.*|geforcenow)$", re.I)
@@ -350,8 +352,21 @@ _QUESTIONS = {
 }
 
 
+def _read_all(pipe: Any, seconds: float) -> bytes:
+    """What a command says until it ends, if that is soon and not more than MAX_ANSWER: players choose their own titles."""
+    until, said = time.monotonic() + seconds, bytearray()
+    while select.select([pipe], [], [], max(0.0, until - time.monotonic()))[0]:
+        part = os.read(pipe.fileno(), 65536)
+        if not part:
+            return bytes(said)
+        said += part
+        if len(said) > MAX_ANSWER:
+            raise ValueError("The answer is too long.")
+    raise TimeoutError("No answer in time.")
+
+
 def _ask(questions: Dict[str, List[str]], deadline: float) -> Dict[str, Any]:
-    """Run commands side by side and parse their JSON. One that fails or hangs is left out."""
+    """Run commands side by side and parse their JSON. One that fails, hangs, or says too much is left out."""
     started = {}
     for key, cmd in questions.items():
         if shutil.which(cmd[0]):
@@ -364,7 +379,7 @@ def _ask(questions: Dict[str, List[str]], deadline: float) -> Dict[str, Any]:
     out = {}
     for key, proc in started.items():
         try:
-            out[key] = json.loads(proc.communicate(timeout=max(0.05, deadline - time.monotonic()))[0])
+            out[key] = json.loads(_read_all(proc.stdout, max(0.05, deadline - time.monotonic())))
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         finally:
@@ -374,7 +389,7 @@ def _ask(questions: Dict[str, List[str]], deadline: float) -> Dict[str, Any]:
                 except OSError:
                     pass
                 proc.wait()
-                proc.stdout.close()
+            proc.stdout.close()
     return out
 
 
