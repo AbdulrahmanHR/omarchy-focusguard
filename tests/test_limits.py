@@ -1520,6 +1520,170 @@ class TestNoDodging(LimitCase):
             self.assertNear(desk.closed()[0], told + 300)
 
 
+class TestTitlesThatNeverSettle(LimitCase):
+    """A tab leaves a game's page for one whose title changes faster than a title needs to settle."""
+
+    WIKI = "Minecraft Wiki - Brave"
+
+    def turn(self, desk: Desk, *titles: str, times: int, each: float = 2.0) -> Desk:
+        for i in range(times):
+            if not desk.windows:
+                break
+            desk.turn(titles[i % len(titles)], each)
+        return desk
+
+    def test_the_page_that_was_left_stops_counting(self) -> None:
+        for name, titles in {
+            "a chat flashes": ["Team chat", "(1) New message"],
+            "always another": [f"{n} jobs running in {'abcdefghij'[n % 10] * 4}" for n in range(300)],
+        }.items():
+            for each in (0.5, 2.0):
+                with self.subTest(name, each=each), Desk(GAMING) as desk:
+                    desk.use("brave", self.WIKI, 300)
+                    self.turn(desk, *titles, times=int(600 / each), each=each)
+                    self.assertEqual(desk.closed(), [])
+                    self.assertAlmostEqual(desk.left(), 300, delta=3)
+                    self.assertNotEqual(desk.daemon.active_title, self.WIKI)
+
+    def test_a_page_left_just_before_the_end_is_not_closed(self) -> None:
+        for before in (0.5, 2.0, 2.9):
+            for titles in (["Python Tutorial - Brave"], ["Team chat", "(1) New message"]):
+                with self.subTest(before=before, titles=titles), Desk(GAMING) as desk:
+                    desk.use("brave", self.WIKI, 600 - before)
+                    self.turn(desk, *titles, times=30)
+                    self.assertEqual(desk.closed(), [])
+                    self.assertFalse([e for e in desk.said() if e.at >= 600 - before], "nothing closes, so nothing is said")
+                    desk.turn(self.WIKI, 20)
+                    self.assertEqual(len(desk.closed()), 1, "but going back to it does")
+
+    def test_a_game_cannot_hide_behind_its_title(self) -> None:
+        for titles in (["(1) Minecraft Wiki - Brave", self.WIKI], ["New message!", self.WIKI],
+                       [f"Minecraft {'abcdefghij'[n % 10] * 3} - Brave" for n in range(100)]):
+            with self.subTest(titles[:2]), Desk(GAMING) as desk:
+                desk.use("brave", self.WIKI, 300)
+                self.turn(desk, *titles, times=400)
+                self.assertEqual(len(desk.closed()), 1)
+                self.assertAlmostEqual(desk.closed()[0], 600, delta=12)
+
+    def test_tabs_the_user_only_passes_do_not_count(self) -> None:
+        tabs = ["Alpha page", "Bcd", "Cats", "Dogs", "Trees", self.WIKI, "News today", "Maps"]
+        for first in range(len(tabs)):
+            with self.subTest(first=first), Desk({**GAMING, "mode": "block"}) as desk:
+                desk.use("brave", "Python Tutorial - Brave", 300)
+                self.turn(desk, *tabs[first:], *tabs[:first], times=16, each=1.5)
+                desk.turn("Python Tutorial - Brave", 60)
+                self.assertEqual((desk.closed(), desk.said()), ([], []))
+
+    def test_several_games_among_the_tabs_change_nothing(self) -> None:
+        """In any order, in the same window or after coming from another, with a block or a limit that is used up."""
+        games = [self.WIKI, "Minecraft Servers - Brave", "Minecraft Mods - Brave"]
+        others = ["Alpha page", "Netflix", "GitHub - pull request", "Pictures : reddit", "Gmail - Inbox", "Dogs"]
+        for seed in range(60):
+            rng, tabs = random.Random(seed), games + others
+            rng.shuffle(tabs)
+            block, switch = seed % 2 == 0, seed % 4 < 2
+            with self.subTest(seed=seed), Desk({**GAMING, "mode": "block"} if block else {**GAMING, "dailyMinutes": 1}) as desk:
+                if not block:
+                    desk.use("brave", self.WIKI, 58).turn("Python Tutorial - Brave", 30)
+                desk.use("brave", "Python Tutorial - Brave", 60)
+                if switch:
+                    desk.use("code", "essay.py", 60).use("brave")
+                self.turn(desk, *tabs, times=18, each=rng.choice((0.7, 1.5, 2.5)))
+                if desk.windows:
+                    desk.turn("Python Tutorial - Brave", 60)
+                self.assertEqual(desk.closed(), [])
+
+    def test_a_tab_passed_on_the_way_to_another_window_closes_nothing(self) -> None:
+        others = ("Alpha page", "Netflix", "GitHub - pull request", "Gmail - Inbox", "Dogs")
+        for block in (True, False):
+            for then in ("spinner", "hopping", "back"):
+                with self.subTest(block=block, then=then), Desk({**GAMING, "mode": "block"} if block else {**GAMING, "dailyMinutes": 1}) as desk:
+                    if not block:
+                        desk.use("brave", self.WIKI, 58).turn("Python Tutorial - Brave", 30)
+                    desk.use("code", "essay.py", 5).use("brave", "Python Tutorial - Brave", 60)
+                    self.turn(desk, self.WIKI, *others, times=6, each=1.5)
+                    desk.turn(self.WIKI, 0.5).use("foot", "\u280b build")
+                    if then == "spinner":
+                        self.turn(desk, "\u2819 build", "\u2839 build", times=60, each=0.5)
+                    elif then == "hopping":
+                        for n in range(15):
+                            desk.use(("code", "foot")[n % 2], seconds=2)
+                    else:
+                        self.turn(desk, "\u2819 build", "\u2839 build", times=8, each=0.5)
+                        desk.use("brave", seconds=1).turn("Python Tutorial - Brave", 30)
+                    self.assertEqual(desk.closed(), [])
+
+    def test_a_page_the_model_only_guesses_is_not_closed_for_the_last_one(self) -> None:
+        with Desk({**GAMES, "matchType": "group", "pattern": "play"}) as desk:
+            desk.use("brave", self.WIKI, 598)
+            with mock.patch.object(desk.daemon, "_may_close", side_effect=lambda _rule: desk.daemon.active_title == self.WIKI):
+                desk.turn("Pictures : reddit", 60)
+                self.assertEqual(desk.closed(), [])
+
+    def test_the_bar_does_not_promise_time_that_is_over(self) -> None:
+        with Desk({**GAMING, "dailyMinutes": 1}) as desk:
+            desk.use("brave", "Python Tutorial - Brave", 30)
+            self.turn(desk, self.WIKI, "New message!", times=100)
+            self.assertEqual(desk.closed(), [])
+            self.assertLess(desk.left(), 0)
+            self.assertEqual(desk.daemon.last_alert["remainingSec"], 0)
+
+    def test_a_block_still_closes_a_game_that_never_settles(self) -> None:
+        with Desk({**GAMING, "mode": "block"}) as desk:
+            desk.use("brave", "Python Tutorial - Brave", 60)
+            self.turn(desk, *(f"Minecraft {'abcdefghij'[n % 10] * 3} - Brave" for n in range(60)), times=60, each=1.0)
+            self.assertEqual(len(desk.closed()), 1)
+            self.assertLess(desk.closed()[0], 85)
+
+    def test_a_flashing_page_is_found_after_many_tabs(self) -> None:
+        with Desk(GAMING) as desk:
+            desk.use("brave", self.WIKI, 300)
+            self.turn(desk, *(f"Tab {'abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz'[n:n + 5]}" for n in range(40)), times=40, each=0.1)
+            self.turn(desk, "Team chat", "(1) New message", times=300)
+            self.assertEqual(desk.closed(), [])
+            self.assertAlmostEqual(desk.left(), 300, delta=5)
+
+    def test_a_counter_does_not_hide_a_title_from_its_limit(self) -> None:
+        with Desk({**GAMES, "matchType": "title", "pattern": "^Minecraft", "dailyMinutes": 5}) as desk:
+            desk.use("brave", self.WIKI, 200)
+            self.turn(desk, *(f"({n}) {self.WIKI}" for n in range(1, 50)), times=300, each=1.0)
+            self.assertEqual(len(desk.closed()), 1)
+            self.assertAlmostEqual(desk.closed()[0], 300, delta=5)
+
+    def test_a_label_for_an_hour_ends_while_titles_change(self) -> None:
+        for wait in (48, 50, 51, 52, 53, 55):
+            with self.subTest(wait=wait), Desk({**GAMES, "matchType": "group", "pattern": "play"}) as desk:
+                desk.use("brave", "Python Tutorial - Brave", 30).do("app_override", app="brave", group="playing", minutes=1).wait(wait)
+                self.turn(desk, "Alpha page", "GitHub - pull request", "Gmail - Inbox", "Bcd", times=4, each=2.5)
+                desk.turn("Python Tutorial - Brave", 900)
+                self.assertEqual((desk.closed(), desk.daemon.active_group), ([], "work"))
+
+    def test_the_clock_set_back_while_titles_change(self) -> None:
+        for after in (1, 4, 8):
+            with self.subTest(after=after), Desk(GAMING) as desk:
+                desk.use("brave", self.WIKI, 300).turn("Pictures : reddit", 1)
+                self.turn(desk, "Team chat", "(1) New message", times=after, each=1.0)
+                desk.now -= 3600
+                self.turn(desk, "Team chat", "(1) New message", times=30)
+                self.assertNotEqual(desk.daemon.active_title, self.WIKI)
+                self.assertEqual(desk.closed(), [])
+
+    def test_a_spinner_is_not_another_page(self) -> None:
+        with Desk(GAMING) as desk:
+            desk.use("brave", "\u280b Python Tutorial - Brave", 60)
+            self.turn(desk, "\u2819 Python Tutorial - Brave", "\u2839 Python Tutorial - Brave", times=100, each=0.5)
+            desk.daemon._flush_span(desk.now)
+            titles = {row[0] for row in desk.daemon.store.conn.execute("SELECT title FROM spans")}
+            self.assertEqual(len(titles), 1)
+
+    def test_going_to_a_window_with_a_spinner_counts(self) -> None:
+        with Desk(GAMES) as desk:
+            desk.use("steam", seconds=300).use("foot", "spin 0")
+            self.turn(desk, *(f"spin {n}" for n in range(200)), times=200)
+            self.assertEqual((desk.closed(), desk.daemon.active_app), ([], "foot"))
+            self.assertAlmostEqual(desk.left(), 300, delta=3)
+
+
 class TestRandomDays(LimitCase):
     """Hours of somebody doing anything at all, watched by a judge who knows only what is on the screen and what time is left.
 

@@ -224,6 +224,15 @@ class Desk:
         if title and title != window["title"]:
             window["title"] = title
             self.daemon._handle_hypr_line(f"windowtitlev2>>{window['address']},{title}", self.now)
+            self._tell_front()
+        self.tick()
+        return self.wait(seconds)
+
+    def turn(self, title: str, seconds: float = 0.0) -> "Desk":
+        """The window in front changes its title, and Hyprland says so in this order."""
+        self.front["title"] = title
+        self.daemon._handle_hypr_line(f"windowtitlev2>>{self.front['address']},{title}", self.now)
+        self._tell_front()
         self.tick()
         return self.wait(seconds)
 

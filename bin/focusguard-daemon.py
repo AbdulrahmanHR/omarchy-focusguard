@@ -7,6 +7,7 @@ listens to Hyprland's IPC socket2 using selectors.DefaultSelector().
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import json
 import os
@@ -21,7 +22,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -91,6 +92,8 @@ STANDS_SECONDS = 1800.0
 REMINDED_SECONDS = 90000.0
 # This much time earned or given back is worth a new warning.
 REARM_SECONDS = 120.0
+UNSETTLED_DWELLS = 3  # times minDwellSeconds, after which a window or page counts although its title does not settle
+MAX_PAGES_PASSED = 30  # Pages to remember while the title in front does not settle.
 LIMIT_JUMP_SECONDS = 5.0  # less than this moved into or out of a limit is only rounding
 NOT_TOLD = -1.0  # in place of when the user heard about a limit: something changed since
 DIALOG_SECONDS = 10.0  # a new window this soon after another of its process was asked to close is about that
@@ -350,6 +353,9 @@ class FocusGuardDaemon:
         self._opened_private = False
         self._heard: set = set()  # reminder kinds whose latest sound was played
         self.pending_window: Optional[Dict[str, Any]] = None
+        self.last_title, self.title_at = ("", ""), 0.0  # the title in front, counted yet or not, and since when
+        self.settled = True  # whether the title that counts stayed for minDwellSeconds
+        self.on_it: Optional[Tuple[Tuple[str, str], float]] = None  # a limit that is due, its window, and since when it is about all titles there
         self._latest_address = ""
         self._awaits_address = 0.0  # since when it is still to come which window the last "activewindow" was about
 
@@ -673,6 +679,13 @@ class FocusGuardDaemon:
             times.update({k: at - by for k, at in times.items()})
         for noted in (self.heard, self.brought_by, self.last_in_front, self.limit_left, self.asked_to_close, self.dialogs):
             noted.update({k: (at - by, *what) for k, (at, *what) in noted.items()})
+        self.title_at -= by
+        self.on_it = self.on_it and (self.on_it[0], self.on_it[1] - by)
+        if self.pending_window is not None:
+            self.pending_window["seenAt"] -= by
+            self.pending_window["firstSeenAt"] -= by
+            pages = self.pending_window["pages"]
+            pages.update({page: (at - by, title) for page, (at, title) in pages.items()})
 
     def _store_away(self, since: float, until: float) -> None:
         """Turn what was stored for this time into time away, so that every total follows."""
@@ -726,6 +739,7 @@ class FocusGuardDaemon:
         app, title, address, self.active_pid = _query_active_window()
         self.active_address = self._latest_address = _bare_address(address)
         self.active_app, self.active_title = app, self._redact(app, title, self.active_address)
+        self.settled = True
         self._refresh_classification()
         if app or title:
             self._found_open([self._window()])
@@ -1508,6 +1522,13 @@ class FocusGuardDaemon:
         first = self._first_to_close(matches, warnings, now) if decision["should_close"] or decision["closes"] and decision["status"] == "warn" else None
         if first is not None:
             decision, closes_in = first
+        if not decision["should_close"]:
+            self.on_it = None
+        elif not self._is_on_it(decision["matched_rule"], now) and (closes_in <= 0.0 or self._closes_in(decision["matched_rule"], now) is None):
+            # Neither closed nor announced: in a moment it is clear what the window shows.
+            limit = decision["matched_rule"]
+            self.last_alert = {"level": "warn", "ruleId": str(limit.get("id") or ""), "ruleName": str(limit.get("name") or ""), "remainingSec": 0}
+            return min(wait for wait in (max(0.5, self._min_dwell_seconds()), next_wakeup or None, app_ovr_wakeup) if wait is not None)
         if decision["should_close"]:
             if self._closes_in(decision["matched_rule"], now) is None:
                 closes_in, first_told = self._start_wait(decision["matched_rule"], now), True
@@ -1804,13 +1825,15 @@ class FocusGuardDaemon:
         now: float,
     ) -> bool:
         title, _ = redact_title_if_private(app, title, self.config)
+        if (app, title) != self.last_title:
+            self.last_title, self.title_at = (app, title), now
         if app == self.active_app and title == self.active_title:
             self.pending_window = None
             return False
 
         min_dwell = self._min_dwell_seconds()
         if min_dwell <= 0.0:
-            self.pending_window = None
+            self.pending_window, self.settled = None, True
             self._flush_span(now)
             self.active_app = app
             self.active_title = title
@@ -1822,15 +1845,35 @@ class FocusGuardDaemon:
         previous = self.pending_window
         same_window = previous is not None and addr is not None and previous.get("address") == addr
         self.pending_window = {
-            "firstSeenAt": previous["firstSeenAt"] if same_window else now,
+            "firstSeenAt": now,
+            "pages": {},  # Each page since then: when it first came, and its title.
             "app": app,
             "title": title,
             "address": addr if addr is not None else self._latest_address,
             "pid": pid,
             "seenAt": now,
             "addressKnown": bool(same_window and previous.get("addressKnown")),
+            "before": None,
         }
+        if addr is not None:
+            self._join_stay(previous)
+        else:  # Hyprland says "activewindow" for a new title in the same window too. Which one it is comes next.
+            self.pending_window["before"] = previous and {**previous, "before": None}
         return False
+
+    def _join_stay(self, before: Optional[Dict[str, Any]]) -> None:
+        """Count the time in the window that is to become active from when the user came to it, whatever its title did since."""
+        pending = self.pending_window
+        assert pending is not None
+        pending["before"] = None
+        addr, page = pending["address"], self.ml_model.window_key(str(pending["app"]), str(pending["title"]))
+        if addr and addr == self.active_address and page == self.ml_model.window_key(self.active_app, self.active_title):
+            return  # Only a counter or a spinner changed: nobody has left that page.
+        if before is not None and addr is not None and before.get("address") == addr:
+            pending["firstSeenAt"], pending["pages"] = before["firstSeenAt"], before["pages"]
+        pending["pages"].setdefault(page, (pending["seenAt"], pending["title"]))
+        if len(pending["pages"]) > MAX_PAGES_PASSED:
+            del pending["pages"][next(iter(pending["pages"]))]
 
     def _commit_pending_window(self, now_ts: Optional[float] = None) -> bool:
         if self.pending_window is None:
@@ -1839,13 +1882,15 @@ class FocusGuardDaemon:
         min_dwell = self._min_dwell_seconds()
         seen_at = float(self.pending_window["seenAt"])
         if now - seen_at < min_dwell:
-            # A title that never settles (a spinner) must not keep a window
-            # the user has clearly switched to from counting.
+            # A title that never settles (a spinner, or a chat that flashes) must not keep
+            # a window or a page the user has clearly left counting.
             first_seen = float(self.pending_window.get("firstSeenAt", seen_at))
-            switched = self.pending_window.get("address") != self.active_address
-            if not switched or now - first_seen < min_dwell * 3:
+            if now - first_seen < min_dwell * UNSETTLED_DWELLS or not self._is_page_in_use(now - min_dwell, now):
                 return False
             seen_at = first_seen
+            self.settled = False
+        else:
+            self.settled = True
 
         pending = self.pending_window
         self.pending_window = None
@@ -1859,6 +1904,76 @@ class FocusGuardDaemon:
         self.span_start_ts = seen_at
         self._refresh_classification(now)
         return True
+
+    @contextlib.contextmanager
+    def _as_if(self, title: str, now: float, pending: Optional[Dict[str, Any]] = None) -> Iterator[None]:
+        """In here the window that counts, or the pending one, counts with this title."""
+        self._sync_expired_app_overrides(now)  # Deciding forgets those that ran out, and what is put back below must not be one.
+        names = ("active_title", "active_category", "active_group", "active_activity", "active_override", "active_reason",
+                 "active_app", "active_address", "active_pid")
+        before = {name: getattr(self, name) for name in names}
+        try:
+            self.active_title = title
+            if pending is not None:
+                self.active_app, self.active_address, self.active_pid = str(pending["app"]), str(pending["address"] or ""), pending["pid"]
+            self._refresh_classification(now)
+            yield
+        finally:
+            for name, value in before.items():
+                setattr(self, name, value)
+
+    def _counts_as(self, title: str, now: float, pending: Dict[str, Any]) -> Tuple[str, str, Optional[str]]:
+        """Category, group, and activity the pending window would have with this title."""
+        with self._as_if(title, now, pending):
+            return self.active_category, self.active_group, self.active_activity
+
+    def _is_page_in_use(self, since: float, now: float) -> bool:
+        """Whether a title that does not settle is where the user is now, and not a tab they only pass.
+
+        It is if the same page was there before that time too, or if all since then count as the same.
+        This is only about counting: see _is_on_it() for closing.
+        """
+        pending = self.pending_window
+        assert pending is not None
+        app, title, pages = str(pending["app"]), str(pending["title"]), pending["pages"]
+        first = pages.get(self.ml_model.window_key(app, title))
+        if first is not None and first[0] <= since:
+            return True
+        counts = self._counts_as(title, now, pending)
+        for at, seen in reversed(pages.values()):
+            if self._counts_as(seen, now, pending) != counts:
+                return False
+            if at <= since:
+                break
+        return True
+
+    def _is_on_it(self, rule: Dict[str, Any], now: float) -> bool:
+        """Whether this limit is about what the window shows at this moment, and has been for long enough to close it.
+
+        The title in front may not count yet. One that counts without having settled may be a tab
+        on the way to another, so then the limit has to be about all titles for a while.
+        """
+        dwell, pending, on_it = self._min_dwell_seconds(), self.pending_window, True
+        if pending is not None:
+            if self.active_address and (pending["app"], pending["address"]) == (self.active_app, self.active_address):
+                app, title = self.active_app, str(pending["title"])
+                # Else only a counter or a spinner changed.
+                if self.ml_model.window_key(app, title) != self.ml_model.window_key(app, self.active_title):
+                    with self._as_if(title, now):
+                        on_it = self._may_close(rule) and rule_matches(
+                            rule, app, title, self.active_category, self.active_group, self.active_activity
+                        )
+            else:  # The user has gone to another window. What this one showed last may be a tab they only passed.
+                on_it = self.settled
+        if not on_it:
+            self.on_it = None
+            return False
+        here = (self.limit_keys[id(rule)], self._window())
+        if self.on_it is None or self.on_it[0] != here:
+            self.on_it = (here, now)
+        if now - self.title_at >= dwell:
+            self.settled = True
+        return self.settled or now - self.on_it[1] >= dwell * UNSETTLED_DWELLS
 
     def _handle_hypr_line(self, line: str, now_ts: Optional[float] = None) -> bool:
         """Process one Hyprland socket2 event line. Returns True if active state changed."""
@@ -1923,6 +2038,8 @@ class FocusGuardDaemon:
                 if addr != self.pending_window.get("address"):
                     self.pending_window["address"] = addr
                     self.pending_window["pid"] = None
+                if self.pending_window["before"] is not None or not self.pending_window["pages"]:
+                    self._join_stay(self.pending_window["before"])
         elif event == "windowtitlev2":
             if "," in payload:
                 addr, title = payload.split(",", 1)
@@ -1974,7 +2091,7 @@ class FocusGuardDaemon:
                     # Another window with the same app and title came to the front.
                     self.pending_window = {
                         "firstSeenAt": now, "seenAt": now, "app": self.active_app, "title": self.active_title,
-                        "address": None, "pid": None, "addressKnown": False,
+                        "address": None, "pid": None, "addressKnown": False, "pages": {}, "before": None,
                     }
                 # The next window is already in front, but not counted as in use
                 # yet: a limit must not take it for the one that is gone.

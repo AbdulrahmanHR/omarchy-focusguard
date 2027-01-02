@@ -5,6 +5,12 @@ All notable changes to FocusGuard will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.7] - 2027-01-02
+
+### Fixed
+- Leaving a page for one whose title keeps changing, such as a chat that flashes "New message", now stops the time of the page you left. It went on counting, and a limit could close the browser for it. The same goes for going to another window with such a title, such as a terminal with a spinner.
+- A limit no longer closes a browser that has just moved on to a page the limit is not about.
+
 ## [1.8.6] - 2027-01-02
 
 ### Security
